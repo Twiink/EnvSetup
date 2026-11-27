@@ -11,12 +11,7 @@ import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 import packageJson from '../../../package.json'
-import type {
-  AppPlatform,
-  ImportedPlugin,
-  PluginLifecycle,
-  PluginManifest,
-} from './contracts'
+import type { AppPlatform, ImportedPlugin, PluginLifecycle, PluginManifest } from './contracts'
 import { isLocalizedTextInput } from '../../shared/locale'
 
 const execFileAsync = promisify(execFile)
@@ -159,7 +154,11 @@ function compareVersions(left: string, right: string): number {
   return left.localeCompare(right)
 }
 
-export function validatePluginManifest(input: unknown, appVersion = DEFAULT_APP_VERSION): PluginManifest {
+export function validatePluginManifest(
+  input: unknown,
+  appVersion = DEFAULT_APP_VERSION,
+  platform: string = process.platform,
+): PluginManifest {
   const manifest = ensureObject(input, 'Plugin manifest must be an object.')
   const {
     id,
@@ -193,8 +192,8 @@ export function validatePluginManifest(input: unknown, appVersion = DEFAULT_APP_
     throw new Error('Plugin manifest requires supported platforms.')
   }
 
-  if (!platforms.includes(process.platform as AppPlatform)) {
-    throw new Error(`Plugin ${id} does not support ${process.platform}.`)
+  if (!platforms.includes(platform as AppPlatform)) {
+    throw new Error(`Plugin ${id} does not support ${platform}.`)
   }
 
   if (!Array.isArray(permissions) || permissions.some((value) => typeof value !== 'string')) {
@@ -243,6 +242,7 @@ export async function importPluginFromDirectory(
   options?: {
     registryDir?: string
     appVersion?: string
+    platform?: AppPlatform
   },
 ): Promise<ImportedPlugin> {
   const directoryStat = await stat(dir)
@@ -251,7 +251,7 @@ export async function importPluginFromDirectory(
   }
 
   const manifestRaw = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8')) as unknown
-  const manifest = validatePluginManifest(manifestRaw, options?.appVersion)
+  const manifest = validatePluginManifest(manifestRaw, options?.appVersion, options?.platform)
   await assertEntryExists(dir, manifest.entry)
   assertExecutablePluginEntry(manifest.entry)
 
@@ -265,6 +265,7 @@ export async function importPluginFromZip(
   options?: {
     registryDir?: string
     appVersion?: string
+    platform?: AppPlatform
   },
 ): Promise<ImportedPlugin> {
   const pluginDir = await extractZipArchive(zipPath, stagingDir)
@@ -276,7 +277,9 @@ async function readImportedPlugin(
   appVersion?: string,
 ): Promise<ImportedPlugin | undefined> {
   try {
-    const manifestRaw = JSON.parse(await readFile(join(pluginDir, 'manifest.json'), 'utf8')) as unknown
+    const manifestRaw = JSON.parse(
+      await readFile(join(pluginDir, 'manifest.json'), 'utf8'),
+    ) as unknown
     const manifest = validatePluginManifest(manifestRaw, appVersion)
     await assertEntryExists(pluginDir, manifest.entry)
     assertExecutablePluginEntry(manifest.entry)
@@ -337,7 +340,9 @@ function isPluginLifecycle(value: unknown): value is PluginLifecycle {
   return 'install' in value && 'verify' in value
 }
 
-export async function loadPluginLifecycle(importedPlugin: ImportedPlugin): Promise<PluginLifecycle> {
+export async function loadPluginLifecycle(
+  importedPlugin: ImportedPlugin,
+): Promise<PluginLifecycle> {
   const entryPath = importedPlugin.storagePath
     ? join(importedPlugin.storagePath, importedPlugin.manifest.entry)
     : importedPlugin.entryPath
@@ -347,7 +352,9 @@ export async function loadPluginLifecycle(importedPlugin: ImportedPlugin): Promi
   const pluginLifecycle = loadedModule.default ?? loadedModule
 
   if (!isPluginLifecycle(pluginLifecycle)) {
-    throw new Error(`Imported plugin ${importedPlugin.manifest.id} does not export a valid lifecycle`)
+    throw new Error(
+      `Imported plugin ${importedPlugin.manifest.id} does not export a valid lifecycle`,
+    )
   }
 
   return pluginLifecycle

@@ -19,7 +19,10 @@
   "defaults": {
     "mysql.mysqlManager": "package",
     "mysql.mysqlVersion": "8.4.8",
-    "mysql.installRootDir": "./.envsetup-data/toolchain"
+    "mysql.installRootDir": "~/.local/share",
+    "mysql.dataDir": "~/Library/Application Support/MySQL",
+    "mysql.port": 3306,
+    "mysql.autoStart": true
   },
   "overrides": {
     "mysql.mysqlManager": {
@@ -40,6 +43,31 @@
       "type": "path",
       "editable": true,
       "required": true,
+      "affects": ["mysql-env"],
+      "dependsOn": {
+        "field": "mysql.mysqlManager",
+        "equals": "mysql"
+      }
+    },
+    "mysql.dataDir": {
+      "type": "path",
+      "editable": true,
+      "required": true,
+      "affects": ["mysql-env"]
+    },
+    "mysql.port": {
+      "type": "number",
+      "editable": true,
+      "required": true,
+      "range": {
+        "min": 1024,
+        "max": 65535
+      },
+      "affects": ["mysql-env"]
+    },
+    "mysql.autoStart": {
+      "type": "boolean",
+      "editable": true,
       "affects": ["mysql-env"]
     }
   },

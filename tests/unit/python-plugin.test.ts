@@ -45,7 +45,7 @@ describe('python env plugin', () => {
     expect(result.downloads[0].tool).toBe('python')
     expect(result.downloads[0].url).toContain('www.python.org')
     expect(result.commands.length).toBeGreaterThan(0)
-    expect(result.commands.join('\n')).toContain('pkgutil')
+    expect(result.commands.join('\n')).toContain('/usr/sbin/installer -pkg')
   })
 
   it('returns dry-run install result with conda manager on darwin', async () => {
@@ -74,9 +74,9 @@ describe('python env plugin', () => {
     })
 
     expect(result.status).toBe('installed_unverified')
-    expect(result.downloads[0].url).toContain('embed-amd64.zip')
-    expect(result.commands.join('\n')).toContain('Expand-Archive')
-    expect(result.commands.join('\n')).toContain('get-pip.py')
+    expect(result.downloads[0].url).toContain('amd64.exe')
+    expect(result.commands.join('\n')).toContain('InstallAllUsers=0')
+    expect(result.commands.join('\n')).toContain('Include_pip=1')
   })
 
   it('returns dry-run install result with conda on win32', async () => {
@@ -178,7 +178,7 @@ describe('python env plugin', () => {
 
     expect(execFileMock).toHaveBeenCalledWith(
       'sh',
-      ['-c', "'/tmp/toolchain/python-3.12.10/bin/python3' -m pip --version"],
+      ['-c', "'/Library/Frameworks/Python.framework/Versions/3.12/bin/python3' -m pip --version"],
       expect.any(Function),
     )
   })
@@ -238,15 +238,12 @@ describe('python env plugin', () => {
     expect(result.downloads[0].tool).toBe('python')
     expect(result.downloads[0].kind).toBe('installer')
     expect(result.downloads[0].url).toContain('macos11.pkg')
-    expect(result.commands.join('\n')).toContain('pkgutil --expand-full')
-    expect(result.commands.join('\n')).toContain('export PYTHON_ROOT=')
-    expect(result.commands.join('\n')).toContain('export PYTHON_BIN_DIR=')
-    expect(result.commands.join('\n')).toContain('export PYTHON_MAJOR_MINOR=')
-    expect(result.commands.join('\n')).toContain("python3 - <<'PY'")
-    expect(result.commands.join('\n')).toContain('Python_Framework.pkg/Payload')
-    expect(result.commands.join('\n')).toContain('Python.framework')
-    expect(result.commands.join('\n')).not.toContain("payload_bytes[:4] == b'pbzx'")
-    expect(result.commands.join('\n')).toContain('DYLD_ROOT_PATH')
+    expect(result.commands.join('\n')).toContain('/usr/sbin/installer -pkg')
+    expect(result.commands.join('\n')).toContain('-applyChoiceChangesXML')
+    expect(result.commands.join('\n')).toContain(
+      '/Library/Frameworks/Python.framework/Versions/3.12',
+    )
+    expect(result.commands.join('\n')).toContain('ssl.create_default_context')
     expect(result.envChanges.length).toBeGreaterThan(0)
   })
 
@@ -264,7 +261,9 @@ describe('python env plugin', () => {
     expect(result.commands.join('\n')).toContain('/AddToPath=0')
     expect(result.commands.join('\n')).toContain('$condaCandidates = @(')
     expect(result.commands.join('\n')).toContain('condabin\\conda.bat')
-    expect(result.commands.join('\n')).toContain('install -y -c conda-forge python=3.12.10')
+    expect(result.commands.join('\n')).toContain(
+      'install -y --override-channels -c conda-forge python=3.12.10',
+    )
   })
 
   it('pkg manager throws on win32', async () => {

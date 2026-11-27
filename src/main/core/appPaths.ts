@@ -3,6 +3,7 @@
  */
 
 import { mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 export type AppPaths = {
@@ -34,7 +35,8 @@ function resolveDefaultAppDataDir(): string {
     return configuredDefaultAppDataDir
   }
 
-  return join(process.cwd(), '.envsetup-data')
+  // 工作目录随启动方式变化（从 Finder 启动时是 `/`），兜底目录放在用户主目录下。
+  return join(homedir(), '.envsetup-data')
 }
 
 function resolveOptionalDirOverride(envKey: string): string | undefined {

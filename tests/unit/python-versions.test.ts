@@ -75,5 +75,16 @@ describe('pythonVersions', () => {
       const result = await listPythonVersions(fakeFetch)
       expect(result).toEqual(['3.13.4', '3.12.10'])
     })
+
+    it('does not offer source-only releases as complete native installers', async () => {
+      const fakeFetch = vi.fn(async (url: string, options?: RequestInit) =>
+        options?.method === 'HEAD'
+          ? { ok: !url.includes('/3.12.12/') }
+          : { ok: true, json: async () => [{ cycle: '3.12', latest: '3.12.12', eol: false }] },
+      ) as unknown as typeof fetch
+      const result = await listPythonVersions(fakeFetch)
+      expect(result).not.toContain('3.12.12')
+      expect(result).toContain('3.12.10')
+    })
   })
 })

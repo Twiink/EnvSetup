@@ -15,6 +15,7 @@ import type {
   PythonPluginParams,
   RedisPluginParams,
 } from './contracts'
+import { toShellDoubleQuoted } from './shellProfile'
 
 export type PlatformStrategy = {
   platform: AppPlatform
@@ -67,14 +68,11 @@ function resolveHomebrewFormulaBinDir(formula: string): string {
 }
 
 function resolveVersionSeries(version: string, segments = 2): string {
-  return version
-    .split('.')
-    .slice(0, segments)
-    .join('.')
+  return version.split('.').slice(0, segments).join('.')
 }
 
-function resolveGitHomebrewFormula(input: GitPluginParams): string {
-  return input.gitManager === 'homebrew' && input.gitVersion ? `git@${input.gitVersion}` : 'git'
+function resolveGitHomebrewFormula(_input: GitPluginParams): string {
+  return 'git'
 }
 
 function resolveMysqlHomebrewFormula(input: MysqlPluginParams): string {
@@ -100,7 +98,7 @@ export function resolveNodeInstallPaths(input: NodePluginParams): NodeInstallPat
     standaloneNodeDir,
     standaloneNodeBinDir:
       input.platform === 'win32' ? standaloneNodeDir : pathApi.join(standaloneNodeDir, 'bin'),
-    nvmDir: pathApi.join(input.installRootDir, 'nvm'),
+    nvmDir: pathApi.normalize(input.installRootDir),
     nvmNodeMirror: 'https://nodejs.org/dist',
     nvmWindowsSymlinkDir: pathApi.join(input.installRootDir, 'node-current'),
   }
@@ -117,14 +115,29 @@ export function buildNodeEnvChanges(input: NodePluginParams): EnvChange[] {
       scope: 'user',
       description: 'Set npm cache directory.',
     },
-    {
-      kind: 'env',
-      key: 'npm_config_prefix',
-      value: input.npmGlobalPrefix,
-      scope: 'user',
-      description: 'Set npm global prefix directory.',
-    },
   ]
+
+  if (input.nodeManager === 'node' || input.platform === 'win32') {
+    envChanges.push(
+      {
+        kind: 'env',
+        key: 'npm_config_prefix',
+        value: input.npmGlobalPrefix,
+        scope: 'user',
+        description: 'Set npm global prefix directory.',
+      },
+      {
+        kind: 'path',
+        key: 'PATH',
+        value:
+          input.platform === 'win32'
+            ? input.npmGlobalPrefix
+            : posix.join(input.npmGlobalPrefix, 'bin'),
+        scope: 'user',
+        description: 'Expose globally installed npm commands.',
+      },
+    )
+  }
 
   if (input.nodeManager === 'node') {
     envChanges.push({
@@ -198,10 +211,11 @@ export function buildNvmInitSnippet(
   nvmDir: string,
   nodeMirror = 'https://nodejs.org/dist',
 ): string {
+  // 路径来自用户输入，可能含空格或 `$`、`"` 等字符，写入前统一转义。
   return [
     '# envsetup: node-env:start',
-    `export NVM_DIR="${nvmDir}"`,
-    `export NVM_NODEJS_ORG_MIRROR="${nodeMirror}"`,
+    `export NVM_DIR=${toShellDoubleQuoted(nvmDir)}`,
+    `export NVM_NODEJS_ORG_MIRROR=${toShellDoubleQuoted(nodeMirror)}`,
     '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"',
     '# envsetup: node-env:end',
   ].join('\n')
@@ -278,19 +292,28 @@ export function buildGitEnvChanges(input: GitPluginParams): EnvChange[] {
 export type JavaInstallPaths = {
   installRootDir: string
   standaloneJdkDir: string
+  standaloneJdkHomeDir: string
   standaloneJdkBinDir: string
   sdkmanDir: string
 }
 
 export function resolveJavaInstallPaths(input: JavaPluginParams): JavaInstallPaths {
   const pathApi = getPathApi(input.platform)
-  const standaloneJdkDir = pathApi.join(input.installRootDir, `java-${input.javaVersion}`)
+  const standaloneJdkDir = pathApi.join(
+    input.installRootDir,
+    `java-${input.javaVersion}${input.platform === 'darwin' ? '.jdk' : ''}`,
+  )
+  const standaloneJdkHomeDir =
+    input.platform === 'darwin'
+      ? pathApi.join(standaloneJdkDir, 'Contents', 'Home')
+      : standaloneJdkDir
 
   return {
     installRootDir: input.installRootDir,
     standaloneJdkDir,
-    standaloneJdkBinDir: pathApi.join(standaloneJdkDir, 'bin'),
-    sdkmanDir: pathApi.join(input.installRootDir, 'sdkman'),
+    standaloneJdkHomeDir,
+    standaloneJdkBinDir: pathApi.join(standaloneJdkHomeDir, 'bin'),
+    sdkmanDir: pathApi.normalize(input.installRootDir),
   }
 }
 
@@ -304,7 +327,7 @@ export function buildJavaEnvChanges(input: JavaPluginParams): EnvChange[] {
       {
         kind: 'env',
         key: 'JAVA_HOME',
-        value: installPaths.standaloneJdkDir,
+        value: installPaths.standaloneJdkHomeDir,
         scope: 'user',
         description: 'Set JAVA_HOME to the standalone JDK directory.',
       },
@@ -341,13 +364,29 @@ export function buildJavaEnvChanges(input: JavaPluginParams): EnvChange[] {
       )
     } else {
       // Windows 上的 SDKMAN 实际通过 Git Bash 执行，因此这里只需要保留核心环境变量。
-      envChanges.push({
-        kind: 'env',
-        key: 'SDKMAN_DIR',
-        value: installPaths.sdkmanDir,
-        scope: 'user',
-        description: 'Store SDKMAN under the user-managed install root directory.',
-      })
+      envChanges.push(
+        {
+          kind: 'env',
+          key: 'SDKMAN_DIR',
+          value: installPaths.sdkmanDir,
+          scope: 'user',
+          description: 'Store SDKMAN under the user-managed install root directory.',
+        },
+        {
+          kind: 'env',
+          key: 'JAVA_HOME',
+          value: win32.join(installPaths.sdkmanDir, 'candidates', 'java', 'current'),
+          scope: 'user',
+          description: 'Expose the active SDKMAN JDK.',
+        },
+        {
+          kind: 'path',
+          key: 'PATH',
+          value: win32.join(installPaths.sdkmanDir, 'candidates', 'java', 'current', 'bin'),
+          scope: 'user',
+          description: 'Expose Java in PowerShell and cmd.',
+        },
+      )
     }
   }
 
@@ -355,10 +394,11 @@ export function buildJavaEnvChanges(input: JavaPluginParams): EnvChange[] {
 }
 
 export function buildSdkmanInitSnippet(sdkmanDir: string): string {
+  const initScript = toShellDoubleQuoted(`${sdkmanDir}/bin/sdkman-init.sh`)
   return [
     '# envsetup: java-env:start',
-    `export SDKMAN_DIR="${sdkmanDir}"`,
-    `[[ -s "${sdkmanDir}/bin/sdkman-init.sh" ]] && source "${sdkmanDir}/bin/sdkman-init.sh"`,
+    `export SDKMAN_DIR=${toShellDoubleQuoted(sdkmanDir)}`,
+    `[[ -s ${initScript} ]] && source ${initScript}`,
     '# envsetup: java-env:end',
   ].join('\n')
 }
@@ -377,8 +417,12 @@ export type PythonInstallPaths = {
 
 export function resolvePythonInstallPaths(input: PythonPluginParams): PythonInstallPaths {
   const pathApi = getPathApi(input.platform)
-  const standalonePythonDir = pathApi.join(input.installRootDir, `python-${input.pythonVersion}`)
-  const condaDir = pathApi.join(input.installRootDir, 'miniconda3')
+  const series = input.pythonVersion.split('.').slice(0, 2)
+  const standalonePythonDir =
+    input.platform === 'darwin'
+      ? `/Library/Frameworks/Python.framework/Versions/${series.join('.')}`
+      : pathApi.join(input.installRootDir, `Python${series.join('')}`)
+  const condaDir = pathApi.normalize(input.installRootDir)
   const condaEnvName = input.condaEnvName ?? 'base'
 
   return {
@@ -404,6 +448,14 @@ export function buildPythonEnvChanges(input: PythonPluginParams): EnvChange[] {
       scope: 'user',
       description: 'Expose the standalone Python install directory in PATH.',
     })
+    if (input.platform === 'win32')
+      envChanges.push({
+        kind: 'path',
+        key: 'PATH',
+        value: win32.join(installPaths.standalonePythonDir, 'Scripts'),
+        scope: 'user',
+        description: 'Expose Python package command-line tools in PATH.',
+      })
   }
 
   if (input.pythonManager === 'conda') {
@@ -413,7 +465,11 @@ export function buildPythonEnvChanges(input: PythonPluginParams): EnvChange[] {
           (target): EnvChange => ({
             kind: 'profile',
             key: 'python-env:init',
-            value: buildCondaInitSnippet(installPaths.condaDir),
+            value: buildCondaInitSnippet(
+              installPaths.condaDir,
+              input.condaEnvName ?? 'base',
+              target.endsWith('.zshrc') ? 'zsh' : 'bash',
+            ),
             scope: 'user',
             target,
             description: 'Load conda automatically in new terminal sessions.',
@@ -424,7 +480,7 @@ export function buildPythonEnvChanges(input: PythonPluginParams): EnvChange[] {
       envChanges.push({
         kind: 'path',
         key: 'PATH',
-        value: `${installPaths.condaDir}${strategy.pathSeparator}${installPaths.condaDir}\\Scripts`,
+        value: `${installPaths.condaEnvDir}${strategy.pathSeparator}${installPaths.condaEnvDir}\\Scripts${strategy.pathSeparator}${installPaths.condaEnvDir}\\Library\\bin${strategy.pathSeparator}${installPaths.condaDir}\\condabin`,
         scope: 'user',
         description: 'Expose Miniconda and Scripts directory in PATH.',
       })
@@ -434,10 +490,16 @@ export function buildPythonEnvChanges(input: PythonPluginParams): EnvChange[] {
   return envChanges
 }
 
-export function buildCondaInitSnippet(condaDir: string): string {
+export function buildCondaInitSnippet(
+  condaDir: string,
+  envName = 'base',
+  shell: 'bash' | 'zsh' = 'bash',
+): string {
+  // 命令替换内部是新的引号上下文，conda 路径需要单独加引号，否则路径含空格时会被拆开。
   return [
     '# envsetup: python-env:start',
-    `eval "$(${condaDir}/bin/conda shell.bash hook 2> /dev/null)"`,
+    `eval "$(${toShellDoubleQuoted(`${condaDir}/bin/conda`)} shell.${shell} hook 2> /dev/null)"`,
+    `conda activate ${toShellDoubleQuoted(envName)}`,
     '# envsetup: python-env:end',
   ].join('\n')
 }

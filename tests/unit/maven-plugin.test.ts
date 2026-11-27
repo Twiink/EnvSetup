@@ -10,6 +10,11 @@ const { execFileMock } = vi.hoisted(() => ({
   }),
 }))
 
+
+vi.mock('../../src/main/core/packageInstall', () => ({
+  preparePackageInstall: vi.fn(async (_tool, _input, rollbackCommands) => ({ reuseExisting: false, rollbackCommands, context: {} })),
+}))
+
 vi.mock('node:child_process', () => ({
   execFile: execFileMock,
 }))

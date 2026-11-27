@@ -19,7 +19,7 @@
   "defaults": {
     "maven.mavenManager": "maven",
     "maven.mavenVersion": "3.9.11",
-    "maven.installRootDir": "./.envsetup-data/toolchain"
+    "maven.installRootDir": "~/.local/share"
   },
   "overrides": {
     "maven.mavenManager": {
@@ -39,7 +39,11 @@
       "type": "path",
       "editable": true,
       "required": true,
-      "affects": ["maven-env"]
+      "affects": ["maven-env"],
+      "dependsOn": {
+        "field": "maven.mavenManager",
+        "equals": "maven"
+      }
     }
   },
   "checks": ["maven"],

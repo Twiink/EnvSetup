@@ -250,6 +250,8 @@ vi.mock('../../src/main/core/task', () => ({
         status: 'not_started',
         params: {
           installRootDir: '/tmp/toolchain',
+          nodeManager: 'nvm',
+          nodeVersion: '20.11.1',
           npmCacheDir: '/tmp/npm-cache',
           npmGlobalPrefix: '/tmp/npm-global',
         },
@@ -316,10 +318,18 @@ vi.mock('../../src/main/core/template', () => ({
       description: { 'zh-CN': '描述', en: 'Desc' },
       platforms: ['darwin'],
       plugins: [{ pluginId: 'node-env', version: '0.1.0' }],
-      defaults: {},
+      defaults: { 'node.npmCacheDir': '~/.envsetup-data/npm-cache' },
       overrides: {},
       checks: [],
-      fields: {},
+      fields: {
+        'node.npmCacheDir': {
+          key: 'node.npmCacheDir',
+          value: '~/.envsetup-data/npm-cache',
+          type: 'path',
+          editable: true,
+          required: true,
+        },
+      },
     },
   ]),
   mapTemplateValuesToPluginParams: vi.fn((pluginId, values) => ({ ...values, pluginId })),
@@ -398,6 +408,7 @@ describe('registerIpcHandlers', () => {
     expect(handlers.has('task:retry-plugin')).toBe(true)
     expect(handlers.has('environment:cleanup')).toBe(true)
     expect(handlers.has('environment:cleanup-batch')).toBe(true)
+    expect(handlers.has('environment:cleanup-plan')).toBe(true)
     expect(handlers.has('environment:preview-changes')).toBe(true)
     expect(handlers.has('environment:apply-changes')).toBe(true)
     expect(handlers.has('snapshot:list')).toBe(true)
@@ -450,6 +461,49 @@ describe('registerIpcHandlers', () => {
     expect(result.id).toBe('task-created')
   })
 
+  it('resolves template path fields against home before creating the task', async () => {
+    const taskMod = await import('../../src/main/core/task')
+    const { homedir } = await import('node:os')
+    const payload = {
+      templateId: 'tpl-1',
+      values: { 'node.nodeManager': 'nvm', 'node.npmCacheDir': '~/custom-cache' },
+      locale: 'zh-CN',
+    }
+
+    await handlers.get('task:create')?.({}, payload)
+
+    const expectedValues = {
+      'node.nodeManager': 'nvm',
+      'node.npmCacheDir': join(homedir(), 'custom-cache'),
+    }
+    expect(taskMod.createTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: expectedValues,
+        plugins: [expect.objectContaining({ params: { ...expectedValues, pluginId: 'node-env' } })],
+      }),
+    )
+  })
+
+  it('resolves template path fields before running precheck', async () => {
+    const precheckMod = await import('../../src/main/core/precheck')
+    const { homedir } = await import('node:os')
+
+    await handlers.get('task:precheck')?.(
+      {},
+      {
+        templateId: 'tpl-1',
+        values: { 'node.npmCacheDir': './relative-cache' },
+        locale: 'zh-CN',
+      },
+    )
+
+    expect(precheckMod.buildRuntimePrecheckInput).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'tpl-1' }),
+      { 'node.npmCacheDir': join(homedir(), 'relative-cache') },
+      { downloadCacheDir: '/tmp/cache' },
+    )
+  })
+
   it('starts task in background, returns running state immediately, then finalizes on success', async () => {
     const snapshotMod = await import('../../src/main/core/snapshot')
     const taskMod = await import('../../src/main/core/task')
@@ -460,7 +514,7 @@ describe('registerIpcHandlers', () => {
       baseDir: '/tmp/snapshots',
       taskId: 'task-1',
       type: 'auto',
-      trackedPaths: ['/tmp/toolchain', '/tmp/npm-cache', '/tmp/npm-global'],
+      trackedPaths: ['/tmp/toolchain'],
     })
     expect(taskMod.executeTask).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -484,6 +538,16 @@ describe('registerIpcHandlers', () => {
       )
       expect(snapshotMod.markSnapshotDeletable).toHaveBeenCalledWith('/tmp/snapshots', 'snapshot-1')
     })
+  })
+
+  it('does not start installation when its rollback snapshot fails', async () => {
+    const snapshotMod = await import('../../src/main/core/snapshot')
+    const taskMod = await import('../../src/main/core/task')
+    vi.mocked(snapshotMod.createSnapshot).mockRejectedValueOnce(new Error('disk full'))
+    await expect(handlers.get('task:start')?.({}, 'task-without-snapshot')).rejects.toThrow(
+      'Cannot start installation without a rollback snapshot',
+    )
+    expect(taskMod.executeTask).not.toHaveBeenCalled()
   })
 
   it('attaches rollback suggestions when background execution fails', async () => {
@@ -555,6 +619,7 @@ describe('registerIpcHandlers', () => {
     expect(taskMod.executeTask).toHaveBeenCalledWith(
       expect.objectContaining({
         task: expect.objectContaining({ id: 'task-1' }),
+        pluginFilter: 'node-env',
         tasksDir: '/tmp/tasks',
         dryRun: true,
         emitTaskDone: false,
@@ -578,13 +643,75 @@ describe('registerIpcHandlers', () => {
 
     const result = await handlers.get('environment:cleanup')?.({}, detection)
 
-    expect(envMod.cleanupDetectedEnvironment).toHaveBeenCalledWith(detection)
+    expect(envMod.cleanupDetectedEnvironment).toHaveBeenCalledWith(detection, { dryRun: true })
     expect(result).toEqual({ ok: true, detection })
   })
 
-  it('creates cleanup snapshot before batch cleanup and returns snapshot id', async () => {
+  it('only plans batch cleanup in dry-run mode and skips the backup snapshot', async () => {
     const envMod = await import('../../src/main/core/environment')
     const snapshotMod = await import('../../src/main/core/snapshot')
+    const detections = [
+      {
+        id: 'node:manager_root:NVM_DIR:/tmp/.nvm',
+        tool: 'node',
+        kind: 'manager_root',
+        path: '/tmp/.nvm',
+        source: 'NVM_DIR',
+        cleanupSupported: true,
+        cleanupPath: '/tmp/.nvm',
+        cleanupEnvKey: 'NVM_DIR',
+      },
+    ]
+
+    const result = await handlers.get('environment:cleanup-batch')?.({}, detections)
+
+    expect(snapshotMod.createSnapshot).not.toHaveBeenCalled()
+    expect(envMod.cleanupDetectedEnvironments).toHaveBeenCalledWith(detections, { dryRun: true })
+    expect(result).not.toHaveProperty('snapshotId')
+  })
+
+  it('returns a cleanup plan without removing anything', async () => {
+    const envMod = await import('../../src/main/core/environment')
+    const snapshotMod = await import('../../src/main/core/snapshot')
+    const detections = [
+      {
+        id: 'node:manager_root:NVM_DIR:/tmp/.nvm',
+        tool: 'node',
+        kind: 'manager_root',
+        path: '/tmp/.nvm',
+        source: 'NVM_DIR',
+        cleanupSupported: true,
+        cleanupPath: '/tmp/.nvm',
+      },
+      {
+        id: 'node:global:/usr/bin/node',
+        tool: 'node',
+        path: '/usr/bin/node',
+        cleanupSupported: false,
+      },
+    ]
+
+    await handlers.get('environment:cleanup-plan')?.({}, detections)
+
+    expect(snapshotMod.createSnapshot).not.toHaveBeenCalled()
+    expect(envMod.cleanupDetectedEnvironments).toHaveBeenCalledWith([detections[0]], {
+      dryRun: true,
+    })
+  })
+
+  it('rejects batch cleanup when no detection supports cleanup', async () => {
+    await expect(
+      handlers.get('environment:cleanup-batch')?.({}, [
+        { id: 'node:global:/usr/bin/node', tool: 'node', cleanupSupported: false },
+      ]),
+    ).rejects.toThrow('No cleanup-supported environments were provided')
+  })
+
+  it('creates cleanup snapshot before real batch cleanup and returns snapshot id', async () => {
+    const envMod = await import('../../src/main/core/environment')
+    const snapshotMod = await import('../../src/main/core/snapshot')
+    const executionModeMod = await import('../../src/main/core/executionMode')
+    vi.mocked(executionModeMod.resolveDryRun).mockReturnValueOnce(false)
     const detections = [
       {
         id: 'node:manager_root:NVM_DIR:/tmp/.nvm',
@@ -609,7 +736,7 @@ describe('registerIpcHandlers', () => {
       trackedPaths: ['/tmp/.nvm'],
     })
     expect(snapshotMod.updateSnapshotMeta).toHaveBeenCalledWith('/tmp/snapshots', snapshotStub)
-    expect(envMod.cleanupDetectedEnvironments).toHaveBeenCalledWith(detections)
+    expect(envMod.cleanupDetectedEnvironments).toHaveBeenCalledWith(detections, { dryRun: false })
     expect(result).toEqual({
       snapshotId: 'snapshot-1',
       results: [
@@ -632,17 +759,39 @@ describe('registerIpcHandlers', () => {
     expect(result.envCount).toBe(1)
   })
 
-  it('apply changes handler delegates to applyEnvChanges', async () => {
+  it('apply changes handler delegates to applyEnvChanges with the plugin block id', async () => {
     const envMod = await import('../../src/main/core/envPersistence')
+    const executionModeMod = await import('../../src/main/core/executionMode')
+    vi.mocked(executionModeMod.resolveDryRun).mockReturnValueOnce(false)
     const payload = {
       changes: [{ kind: 'env', key: 'A', value: '1', scope: 'user', description: 'a' }],
+      blockId: 'node-env',
     }
     const result = await handlers.get('environment:apply-changes')?.({}, payload)
     expect(envMod.applyEnvChanges).toHaveBeenCalledWith({
       changes: payload.changes,
       platform: runtimePlatform,
+      blockId: 'node-env',
+      dryRun: false,
     })
     expect(result.applied).toHaveLength(1)
+  })
+
+  it('apply changes handler only plans changes in dry-run mode', async () => {
+    const envMod = await import('../../src/main/core/envPersistence')
+    const payload = {
+      changes: [{ kind: 'env', key: 'A', value: '1', scope: 'user', description: 'a' }],
+    }
+    await handlers.get('environment:apply-changes')?.({}, payload)
+    expect(envMod.applyEnvChanges).toHaveBeenCalledWith(
+      expect.objectContaining({ changes: payload.changes, dryRun: true }),
+    )
+  })
+
+  it('apply changes handler rejects a payload without a changes array', async () => {
+    await expect(handlers.get('environment:apply-changes')?.({}, {})).rejects.toThrow(
+      'changes must be an array',
+    )
   })
 
   it('lists snapshots from snapshot meta', async () => {
@@ -675,6 +824,8 @@ describe('registerIpcHandlers', () => {
         templateId: 'tpl-1',
         values: {
           installRootDir: '/tmp/toolchain',
+          nodeManager: 'nvm',
+          nodeVersion: '20.11.1',
           npmCacheDir: '/tmp/npm-cache',
           npmGlobalPrefix: '/tmp/npm-global',
         },
@@ -689,7 +840,7 @@ describe('registerIpcHandlers', () => {
       taskId: 'task-created',
       type: 'manual',
       label: 'before retry',
-      trackedPaths: ['/tmp/toolchain', '/tmp/npm-cache', '/tmp/npm-global'],
+      trackedPaths: ['/tmp/toolchain'],
     })
   })
 

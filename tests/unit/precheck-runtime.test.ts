@@ -2,10 +2,23 @@
  * precheck-runtime 模块的单元测试。
  */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { chmod, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { NetworkCheckResult, ResolvedTemplate } from '../../src/main/core/contracts'
-import { buildRuntimePrecheckInput, runPrecheck } from '../../src/main/core/precheck'
+import {
+  buildRuntimePrecheckInput,
+  isWritablePath,
+  runPrecheck,
+} from '../../src/main/core/precheck'
+
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>()
+  return { ...actual, homedir: vi.fn(() => actual.homedir()) }
+})
 
 vi.mock('../../src/main/core/environment', () => ({
   detectTemplateEnvironments: vi.fn(async () => []),
@@ -14,6 +27,7 @@ vi.mock('../../src/main/core/environment', () => ({
 
 vi.mock('../../src/main/core/networkCheck', () => ({
   runTemplateNetworkChecks: vi.fn(async () => []),
+  collectTemplateDownloadArtifacts: vi.fn(() => []),
 }))
 
 function makeNodeTemplate(): ResolvedTemplate {
@@ -80,5 +94,48 @@ describe('buildRuntimePrecheckInput', () => {
     expect(result.level).toBe('block')
     expect(result.items.some((item) => item.code === 'NETWORK_UNAVAILABLE')).toBe(true)
     expect(result.networkChecks).toEqual(checks)
+  })
+})
+
+describe('isWritablePath', () => {
+  let sandboxHome: string
+
+  beforeEach(async () => {
+    sandboxHome = await realpath(await mkdtemp(join(tmpdir(), 'envsetup-precheck-home-')))
+    vi.mocked(homedir).mockReturnValue(sandboxHome)
+  })
+
+  afterEach(async () => {
+    vi.mocked(homedir).mockReset()
+    await chmod(sandboxHome, 0o700).catch(() => undefined)
+    await rm(sandboxHome, { recursive: true, force: true })
+  })
+
+  it('resolves tilde and relative paths against the home directory', async () => {
+    await expect(isWritablePath('~/.envsetup-data/toolchain/node')).resolves.toBe(true)
+    await expect(isWritablePath('./.envsetup-data/toolchain/node')).resolves.toBe(true)
+  })
+
+  // root 用户和 Windows 上 access(W_OK) 不受目录权限位限制，无法构造只读目录。
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'reports a read-only home as not writable even when the working directory is writable',
+    async () => {
+      const readOnlyHome = join(sandboxHome, 'readonly-home')
+      await mkdir(readOnlyHome)
+      await chmod(readOnlyHome, 0o500)
+      vi.mocked(homedir).mockReturnValue(readOnlyHome)
+
+      try {
+        await expect(isWritablePath('./.envsetup-data/toolchain')).resolves.toBe(false)
+      } finally {
+        await chmod(readOnlyHome, 0o700)
+      }
+    },
+  )
+
+  it('falls back to checking the home directory when the template declares no paths', async () => {
+    const template = { ...makeNodeTemplate(), plugins: [] }
+    const input = await buildRuntimePrecheckInput(template, {})
+    expect(input.writable).toBe(true)
   })
 })

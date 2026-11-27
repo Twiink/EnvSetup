@@ -4,7 +4,8 @@
 
 import { constants } from 'node:fs'
 import { access } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname } from 'node:path'
 
 import type {
   AppLocale,
@@ -18,8 +19,10 @@ import type {
 import { DEFAULT_LOCALE } from '../../shared/locale'
 import { detectTemplateEnvironments, findExecutable } from './environment'
 import { getPrecheckMessage } from './i18n'
-import { runTemplateNetworkChecks } from './networkCheck'
+import { collectTemplateDownloadArtifacts, runTemplateNetworkChecks } from './networkCheck'
+import { inspectRuntimeRequirements } from './runtimeRequirements'
 import { mapTemplateValuesToPluginParams } from './template'
+import { resolveUserPath } from './userPaths'
 
 function isSupportedArchForPlatform(platform: 'darwin' | 'win32', arch: string): boolean {
   if (platform === 'darwin') {
@@ -30,11 +33,8 @@ function isSupportedArchForPlatform(platform: 'darwin' | 'win32', arch: string):
 }
 
 export async function isWritablePath(targetPath: string): Promise<boolean> {
-  const normalizedPath = targetPath.startsWith('~/')
-    ? resolve(process.env.HOME ?? process.cwd(), targetPath.slice(2))
-    : resolve(targetPath)
-
-  let candidate = normalizedPath
+  // 与任务参数使用同一套规则：`~` 和相对路径都按用户主目录解析，不依赖工作目录。
+  let candidate = resolveUserPath(targetPath)
 
   while (true) {
     try {
@@ -66,11 +66,16 @@ export async function buildRuntimePrecheckInput(
 
   // 汇总插件声明的可写路径，预检阶段会逐个验证是否可写。
   const writablePaths: string[] = []
+  const currentPlatform = process.platform === 'win32' ? 'win32' : 'darwin'
 
   for (const plugin of template.plugins) {
     const pluginParams = mapTemplateValuesToPluginParams(plugin.pluginId, values)
 
-    if (typeof pluginParams.installRootDir === 'string') {
+    const tool = plugin.pluginId.replace(/-env$/, '')
+    const manager = pluginParams[`${tool}Manager`]
+    const managedRoot = ['package', 'homebrew', 'scoop'].includes(String(manager))
+    const nativeMacPython = tool === 'python' && currentPlatform === 'darwin' && manager !== 'conda'
+    if (typeof pluginParams.installRootDir === 'string' && !managedRoot && !nativeMacPython) {
       writablePaths.push(pluginParams.installRootDir)
     }
     if (typeof pluginParams.npmCacheDir === 'string') {
@@ -79,14 +84,15 @@ export async function buildRuntimePrecheckInput(
     if (typeof pluginParams.npmGlobalPrefix === 'string') {
       writablePaths.push(pluginParams.npmGlobalPrefix)
     }
+    if (typeof pluginParams.dataDir === 'string') writablePaths.push(pluginParams.dataDir)
   }
 
-  // 模板未声明安装路径时，退回到当前工作目录做兜底校验。
+  // 模板未声明安装路径时，退回到用户主目录做兜底校验；工作目录可能是只读的 `/`。
   if (writablePaths.length === 0) {
-    writablePaths.push(process.cwd())
+    writablePaths.push(homedir())
   }
 
-  const currentPlatform = process.platform === 'win32' ? 'win32' : 'darwin'
+  const requirements = await inspectRuntimeRequirements(template, values, currentPlatform)
 
   // 模板声明的 checks 表示“希望环境里不存在的工具”，这里把冲突项单独记录下来。
   const failedTemplateChecks = template.checks.filter((toolId) =>
@@ -100,26 +106,38 @@ export async function buildRuntimePrecheckInput(
     gitBashMissing = bashExe === undefined
   }
 
-  const networkChecks = await runTemplateNetworkChecks(template, values, {
+  const networkOptions = {
     platform: currentPlatform,
     gitBashMissing,
     downloadCacheDir: options.downloadCacheDir,
-  })
+  } as const
+  try {
+    collectTemplateDownloadArtifacts(template, values, networkOptions)
+  } catch (error) {
+    requirements.versionErrors.push(error instanceof Error ? error.message : String(error))
+  }
+  const networkChecks = requirements.versionErrors.length
+    ? []
+    : await runTemplateNetworkChecks(template, values, networkOptions)
   const networkAvailable = networkChecks.every((check) => check.reachable)
 
   return {
-    platformSupported: template.platforms.includes(currentPlatform),
+    platformSupported:
+      (process.platform === 'darwin' || process.platform === 'win32') &&
+      template.platforms.includes(currentPlatform),
     archSupported: isSupportedArchForPlatform(currentPlatform, process.arch),
     writable: (
       await Promise.all(writablePaths.map((p) => isWritablePath(p).catch(() => false)))
     ).every(Boolean),
-    dependencySatisfied: true,
-    versionCompatible: true,
+    dependencySatisfied: requirements.dependencyErrors.length === 0,
+    versionCompatible: requirements.versionErrors.length === 0,
+    dependencyErrors: requirements.dependencyErrors,
+    versionErrors: requirements.versionErrors,
     existingEnvConflict: detections.length > 0,
     detections,
     networkAvailable,
     networkChecks,
-    elevationRequired: false,
+    elevationRequired: requirements.elevationRequired,
     failedTemplateChecks: failedTemplateChecks.length > 0 ? failedTemplateChecks : undefined,
     gitBashMissing,
   }
@@ -160,7 +178,10 @@ export async function runPrecheck(
     items.push({
       code: 'PLUGIN_DEPENDENCY_MISSING',
       level: 'block',
-      message: getPrecheckMessage('PLUGIN_DEPENDENCY_MISSING', locale),
+      message: [
+        getPrecheckMessage('PLUGIN_DEPENDENCY_MISSING', locale),
+        ...(input.dependencyErrors ?? []),
+      ].join('\n'),
     })
   }
 
@@ -168,7 +189,10 @@ export async function runPrecheck(
     items.push({
       code: 'VERSION_INCOMPATIBLE',
       level: 'block',
-      message: getPrecheckMessage('VERSION_INCOMPATIBLE', locale),
+      message: [
+        getPrecheckMessage('VERSION_INCOMPATIBLE', locale),
+        ...(input.versionErrors ?? []),
+      ].join('\n'),
     })
   }
 

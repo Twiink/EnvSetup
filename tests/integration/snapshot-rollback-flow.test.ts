@@ -2,7 +2,7 @@
  * 覆盖快照创建、推荐与回滚恢复的集成流程。
  */
 
-import { mkdtemp, rm } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -15,7 +15,7 @@ import {
   markSnapshotDeletable,
   updateSnapshotMeta,
 } from '../../src/main/core/snapshot'
-import { suggestRollbackSnapshots } from '../../src/main/core/rollback'
+import { executeRollback, suggestRollbackSnapshots } from '../../src/main/core/rollback'
 
 let tmpDir: string
 let snapshotsDir: string
@@ -40,6 +40,36 @@ function makeTask(overrides: Partial<InstallTask> = {}): InstallTask {
 }
 
 describe('snapshot-rollback integration flow', () => {
+  it('preserves restored files when the same root is also provided in installPaths', async () => {
+    const installDir = join(tmpDir, 'tool')
+    await mkdir(installDir)
+    const originalFile = join(installDir, 'original.txt')
+    const addedFile = join(installDir, 'added.txt')
+    await writeFile(originalFile, 'original content')
+    const snapshot = await createSnapshot({
+      baseDir: snapshotsDir,
+      taskId: 'restore-existing',
+      type: 'auto',
+      trackedPaths: [installDir],
+    })
+    // This regression only restores the isolated files, never host profiles or registry entries.
+    snapshot.shellConfigs = {}
+    snapshot.missingShellConfigs = []
+    delete snapshot.environment.userVariables
+    await writeFile(
+      join(snapshotsDir, 'snapshots', `snapshot-${snapshot.id}.json`),
+      JSON.stringify(snapshot),
+    )
+    await writeFile(originalFile, 'changed content')
+    await writeFile(addedFile, 'new installation')
+
+    const result = await executeRollback(snapshotsDir, snapshot.id, [], [installDir])
+
+    expect(result.success).toBe(true)
+    expect(await readFile(originalFile, 'utf8')).toBe('original content')
+    await expect(access(addedFile)).rejects.toThrow()
+  })
+
   async function makeSnapshot(taskId: string, type: 'auto' | 'manual' = 'auto') {
     const snapshot = await createSnapshot({
       baseDir: snapshotsDir,

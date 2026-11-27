@@ -5,6 +5,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { execFile } from 'node:child_process'
 
+vi.mock('../../src/main/core/packageInstall', () => ({
+  preparePackageInstall: vi.fn(async (_tool, _input, rollbackCommands) => ({
+    reuseExisting: false,
+    rollbackCommands,
+    context: {},
+  })),
+}))
+
 vi.mock('node:child_process', () => ({
   execFile: vi.fn((_file, _args, callback) => {
     callback(null, { stdout: 'git version 2.47.1', stderr: '' })
@@ -77,9 +85,9 @@ describe('git env plugin', () => {
     expect(result.downloads[0].url).toContain('raw.githubusercontent.com/Homebrew/install')
     expect(result.commands).toHaveLength(1)
     expect(result.commands.join('\n')).toContain('NONINTERACTIVE=1')
-    expect(result.commands.join('\n')).toContain('version-install "$GIT_FORMULA"')
-    expect(result.commands.join('\n')).toContain("GIT_FORMULA='git@2.33.0'")
-    expect(result.rollbackCommands?.join('\n')).toContain('uninstall --formula git@2.33.0')
+    expect(result.commands.join('\n')).toContain('install --formula "$GIT_FORMULA"')
+    expect(result.commands.join('\n')).toContain("GIT_FORMULA='git'")
+    expect(result.rollbackCommands?.join('\n')).toContain('uninstall --formula git')
   })
 
   it('returns dry-run result for scoop mode on win32', async () => {
@@ -123,7 +131,7 @@ describe('git env plugin', () => {
     )
   })
 
-  it('removes the whole Scoop bootstrap root on rollback when Scoop was absent before install', async () => {
+  it('preserves the shared Scoop bootstrap root while rolling back a new Git package', async () => {
     vi.mocked(execFile).mockClear()
     vi.mocked(downloadArtifacts).mockResolvedValueOnce([
       {
@@ -175,17 +183,11 @@ describe('git env plugin', () => {
       'Retrying fresh Scoop bootstrap after incomplete git install.',
     )
     expect(result.commands.join('\n')).toContain('$attemptDiagnostics += $diag')
-    expect(result.rollbackCommands?.join('\n')).toContain(
+    expect(result.rollbackCommands?.join('\n')).not.toContain(
       'Remove-Item -LiteralPath $r -Recurse -Force',
     )
+    expect(result.rollbackCommands?.join('\n')).toContain('scoop uninstall git')
     expect(result.rollbackCommands?.join('\n')).toContain(
-      `& cmd.exe /d /c ('rd /s /q "' + $r + '"') *> $null`,
-    )
-    expect(result.rollbackCommands?.join('\n')).toContain('Start-Sleep -Milliseconds 250')
-    expect(result.rollbackCommands?.join('\n')).toContain(
-      'Scoop rollback did not remove the bootstrap root',
-    )
-    expect(result.rollbackCommands?.join('\n')).not.toContain(
       "foreach ($shimName in @('git.cmd', 'git.exe', 'git.ps1'))",
     )
   })

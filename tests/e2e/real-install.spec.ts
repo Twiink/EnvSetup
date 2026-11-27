@@ -5,6 +5,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { createServer } from 'node:net'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import {
@@ -14,6 +15,7 @@ import {
   type ElectronApplication,
   type Page,
 } from '@playwright/test'
+import { stopDatabasesInPaths } from '../../src/main/core/databaseService'
 
 const isRealRun = process.env.ENVSETUP_REAL_RUN === '1'
 const isMac = process.platform === 'darwin'
@@ -23,12 +25,57 @@ const gitPackageVersion = isMac ? '2.33.0' : '2.49.1'
 const mysqlPackageVersion = '8.4.8'
 const redisPackageVersion = '7.4.7'
 const mavenPackageVersion = '3.9.11'
+const pageInstallRoots = new WeakMap<Page, string>()
+const appInstallRoots = new WeakMap<ElectronApplication, string>()
+
+async function freeDatabasePort(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const server = createServer().once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      if (!address || typeof address === 'string') {
+        server.close()
+        reject(new Error('Cannot allocate a database test port'))
+        return
+      }
+      server.close((error) => (error ? reject(error) : resolve(String(address.port))))
+    })
+  })
+}
+
+async function testPathOverrides(page: Page, tool: string): Promise<Record<string, string>> {
+  const root = pageInstallRoots.get(page)
+  if (!root) throw new Error('Missing isolated install root')
+  const overrides = { [`${tool}.installRootDir`]: root }
+  if (tool === 'node') {
+    overrides['node.npmCacheDir'] = `${root}-cache`
+    overrides['node.npmGlobalPrefix'] = `${root}-global`
+  }
+  if (tool === 'mysql' || tool === 'redis') {
+    overrides[`${tool}.dataDir`] = `${root}-${tool}-data`
+    overrides[`${tool}.port`] = await freeDatabasePort()
+  }
+  return overrides
+}
+
+async function configureTestPaths(page: Page, tool: string): Promise<void> {
+  for (const [key, value] of Object.entries(await testPathOverrides(page, tool))) {
+    const input = page.locator(`input[id="${key}"]`)
+    if (await input.isVisible()) await input.fill(value)
+  }
+}
+
+async function closeRealRunApp(app: ElectronApplication): Promise<void> {
+  const root = appInstallRoots.get(app)
+  try {
+    if (root) await stopDatabasesInPaths([`${root}-mysql-data`, `${root}-redis-data`])
+  } finally {
+    await app.close()
+  }
+}
 
 function resolveVersionSeries(version: string, segments = 2): string {
-  return version
-    .split('.')
-    .slice(0, segments)
-    .join('.')
+  return version.split('.').slice(0, segments).join('.')
 }
 
 function resolveMysqlHomebrewFormula(version?: string): string {
@@ -257,6 +304,8 @@ async function launchRealRunApp(
     },
   })
   const page = await app.firstWindow()
+  pageInstallRoots.set(page, installRoot)
+  appInstallRoots.set(app, installRoot)
   await page.evaluate(() => localStorage.setItem('envsetup.locale', 'zh-CN'))
   await page.reload()
   return { app, page, dataDir }
@@ -273,6 +322,10 @@ async function createAndStartTask(
   pluginStatuses: string[]
   pluginExecutionModes: Array<string | null>
 }> {
+  overrides = {
+    ...overrides,
+    ...(await testPathOverrides(page, templateId.replace(/-template$/, ''))),
+  }
   return page.evaluate(
     async ({ templateId, overrides }) => {
       const bootstrap = await window.envSetup.loadBootstrap()
@@ -392,8 +445,8 @@ async function executeRollbackViaApp(page: Page, snapshotId: string, installRoot
   )
 }
 
-async function isHomebrewGitInstalled(version?: string): Promise<boolean> {
-  return isHomebrewFormulaInstalled(version ? `git@${version}` : 'git')
+async function isHomebrewGitInstalled(): Promise<boolean> {
+  return isHomebrewFormulaInstalled('git')
 }
 
 async function isHomebrewFormulaInstalled(formula: string): Promise<boolean> {
@@ -434,6 +487,7 @@ async function runNodeInstallFlow(page: Page, managerLabel: string) {
   await page.getByRole('button', { name: 'Node.js 开发环境' }).click()
   await page.locator('select[id="node.nodeManager"]').selectOption({ label: managerLabel })
   await page.locator('select[id="node.nodeVersion"]').selectOption({ index: 0 })
+  await configureTestPaths(page, 'node')
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
   await page.getByRole('button', { name: '创建任务' }).click()
@@ -449,6 +503,7 @@ async function runJavaInstallFlow(page: Page, managerLabel: string) {
   await page.getByRole('button', { name: 'Java 开发环境' }).click()
   await page.locator('select[id="java.javaManager"]').selectOption({ label: managerLabel })
   await page.locator('select[id="java.javaVersion"]').selectOption({ index: 0 })
+  await configureTestPaths(page, 'java')
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
   await page.getByRole('button', { name: '创建任务' }).click()
@@ -466,6 +521,7 @@ async function runPythonInstallFlow(page: Page, managerLabel: string, timeout = 
   await page.getByRole('button', { name: 'Python 开发环境' }).click()
   await page.locator('select[id="python.pythonManager"]').selectOption({ label: managerLabel })
   await page.locator('select[id="python.pythonVersion"]').selectOption({ index: 0 })
+  await configureTestPaths(page, 'python')
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
   await page.getByRole('button', { name: '创建任务' }).click()
@@ -482,6 +538,7 @@ async function runGitInstallFlow(page: Page, managerLabel: string) {
   if (await gitVersionSelect.isVisible().catch(() => false)) {
     await gitVersionSelect.selectOption({ index: 0 })
   }
+  await configureTestPaths(page, 'git')
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
   await page.getByRole('button', { name: '创建任务' }).click()
@@ -504,6 +561,7 @@ async function runMysqlInstallFlow(page: Page, managerLabel?: string) {
   if (await mysqlVersionSelect.isVisible().catch(() => false)) {
     await mysqlVersionSelect.selectOption({ index: 0 })
   }
+  await configureTestPaths(page, 'mysql')
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
   await page.getByRole('button', { name: '创建任务' }).click()
@@ -526,6 +584,7 @@ async function runRedisInstallFlow(page: Page, managerLabel?: string) {
   if (await redisVersionSelect.isVisible().catch(() => false)) {
     await redisVersionSelect.selectOption({ index: 0 })
   }
+  await configureTestPaths(page, 'redis')
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
   await page.getByRole('button', { name: '创建任务' }).click()
@@ -544,9 +603,11 @@ async function runMavenInstallFlow(page: Page, managerLabel?: string, selectVers
   if (managerLabel) {
     await page.locator('select[id="maven.mavenManager"]').selectOption({ label: managerLabel })
   }
-  if (selectVersion) {
-    await page.locator('select[id="maven.mavenVersion"]').selectOption({ index: 0 })
+  const versionSelect = page.locator('select[id="maven.mavenVersion"]')
+  if (selectVersion && (await versionSelect.isVisible())) {
+    await versionSelect.selectOption({ index: 0 })
   }
+  await configureTestPaths(page, 'maven')
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
   await page.getByRole('button', { name: '创建任务' }).click()
@@ -742,10 +803,10 @@ const realRollbackCases: RealRollbackCase[] = [
             'git.installRootDir': installRoot,
           }),
           verifyInstalledState: async () => {
-            expect(await isHomebrewGitInstalled(gitPackageVersion)).toBe(true)
+            expect(await isHomebrewGitInstalled()).toBe(true)
           },
           verifyRolledBackState: async () => {
-            expect(await isHomebrewGitInstalled(gitPackageVersion)).toBe(false)
+            expect(await isHomebrewGitInstalled()).toBe(false)
           },
         },
       ]
@@ -834,7 +895,7 @@ test.describe('real install', () => {
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -847,7 +908,7 @@ test.describe('real install', () => {
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -864,7 +925,7 @@ test.describe('real install', () => {
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -877,7 +938,7 @@ test.describe('real install', () => {
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -894,7 +955,7 @@ test.describe('real install', () => {
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -907,7 +968,7 @@ test.describe('real install', () => {
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -924,7 +985,7 @@ test.describe('real install', () => {
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -938,7 +999,7 @@ test.describe('real install', () => {
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -952,7 +1013,7 @@ test.describe('real install', () => {
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -972,7 +1033,7 @@ test.describe('real install', () => {
       await expect(fs.access(path.join(actualInstallRoot, 'mysql'))).resolves.toBeUndefined()
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -992,7 +1053,7 @@ test.describe('real install', () => {
       ).toBe(true)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -1017,7 +1078,7 @@ test.describe('real install', () => {
       }
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -1035,7 +1096,7 @@ test.describe('real install', () => {
       ).toBe(true)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -1053,7 +1114,7 @@ test.describe('real install', () => {
       ).toBe(true)
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 
@@ -1071,7 +1132,7 @@ test.describe('real install', () => {
       await expect(fs.access(actualMavenDir)).resolves.toBeUndefined()
     } finally {
       await dumpTaskLogs(dataDir)
-      await app.close()
+      await closeRealRunApp(app)
     }
   })
 })
@@ -1124,7 +1185,7 @@ test.describe('real rollback via built Electron app IPC', () => {
         await testCase.verifyRolledBackState?.(installRoot)
       } finally {
         await dumpTaskLogs(dataDir)
-        await app.close().catch(() => {})
+        await closeRealRunApp(app)
         await cleanupInstallRoot(installRoot)
       }
     })

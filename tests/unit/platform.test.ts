@@ -79,9 +79,9 @@ describe('resolveNodeInstallPaths', () => {
     expect(paths.standaloneNodeBinDir).toBe('/tools/node-v20.11.1/bin')
   })
 
-  it('places nvmDir under installRootDir', () => {
+  it('uses the selected directory as nvmDir', () => {
     const paths = resolveNodeInstallPaths(darwinBase)
-    expect(paths.nvmDir).toBe('/tools/nvm')
+    expect(paths.nvmDir).toBe('/tools')
   })
 
   it('standaloneNodeBinDir equals standaloneNodeDir on win32', () => {
@@ -137,7 +137,7 @@ describe('buildNodeEnvChanges', () => {
 
   it('includes PATH change on win32 with nvm', () => {
     const changes = buildNodeEnvChanges({ ...darwinNvm, platform: 'win32' })
-    const pathChange = changes.find((c) => c.key === 'PATH')
+    const pathChange = changes.filter((c) => c.key === 'PATH').at(-1)
     expect(pathChange).toBeDefined()
     expect(pathChange?.value).toContain('%NVM_HOME%')
   })
@@ -146,7 +146,7 @@ describe('buildNodeEnvChanges', () => {
     const win32Node = { ...darwinNvm, platform: 'win32' as const, nodeManager: 'node' as const }
     const paths = resolveNodeInstallPaths(win32Node)
     const changes = buildNodeEnvChanges(win32Node)
-    const pathChange = changes.find((c) => c.key === 'PATH')
+    const pathChange = changes.filter((c) => c.key === 'PATH').at(-1)
     expect(pathChange).toBeDefined()
     expect(pathChange?.value).toBe(paths.standaloneNodeBinDir)
   })
@@ -168,28 +168,28 @@ describe('buildNodeEnvChanges', () => {
 
 describe('buildNvmInitSnippet', () => {
   it('contains the envsetup start/end markers', () => {
-    const snippet = buildNvmInitSnippet('/tools/nvm')
+    const snippet = buildNvmInitSnippet('/tools')
     expect(snippet).toContain('# envsetup: node-env:start')
     expect(snippet).toContain('# envsetup: node-env:end')
   })
 
   it('exports NVM_DIR to the provided path', () => {
-    const snippet = buildNvmInitSnippet('/tools/nvm')
-    expect(snippet).toContain('export NVM_DIR="/tools/nvm"')
+    const snippet = buildNvmInitSnippet('/tools')
+    expect(snippet).toContain('export NVM_DIR="/tools"')
   })
 
   it('sources nvm.sh', () => {
-    const snippet = buildNvmInitSnippet('/tools/nvm')
+    const snippet = buildNvmInitSnippet('/tools')
     expect(snippet).toContain('[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"')
   })
 
   it('uses the provided nodeMirror for NVM_NODEJS_ORG_MIRROR', () => {
-    const snippet = buildNvmInitSnippet('/tools/nvm', 'https://custom.mirror/dist')
+    const snippet = buildNvmInitSnippet('/tools', 'https://custom.mirror/dist')
     expect(snippet).toContain('export NVM_NODEJS_ORG_MIRROR="https://custom.mirror/dist"')
   })
 
   it('defaults NVM_NODEJS_ORG_MIRROR to official nodejs.org', () => {
-    const snippet = buildNvmInitSnippet('/tools/nvm')
+    const snippet = buildNvmInitSnippet('/tools')
     expect(snippet).toContain('https://nodejs.org/dist')
   })
 })
@@ -239,10 +239,7 @@ describe('buildGitEnvChanges', () => {
       expect.arrayContaining([
         expect.objectContaining({
           key: 'PATH',
-          value:
-            process.arch === 'x64'
-              ? '/usr/local/opt/git@2.47.1/bin'
-              : '/opt/homebrew/opt/git@2.47.1/bin',
+          value: process.arch === 'x64' ? '/usr/local/opt/git/bin' : '/opt/homebrew/opt/git/bin',
         }),
       ]),
     )
@@ -276,24 +273,25 @@ describe('resolveJavaInstallPaths', () => {
 
   it('resolves standaloneJdkDir under installRootDir on darwin', () => {
     const paths = resolveJavaInstallPaths(darwinJava)
-    expect(paths.standaloneJdkDir).toBe('/tools/java-21.0.2')
+    expect(paths.standaloneJdkDir).toBe('/tools/java-21.0.2.jdk')
+    expect(paths.standaloneJdkHomeDir).toBe('/tools/java-21.0.2.jdk/Contents/Home')
   })
 
-  it('places bin/ under standaloneJdkDir on darwin', () => {
+  it('places bin/ inside the macOS JDK bundle', () => {
     const paths = resolveJavaInstallPaths(darwinJava)
-    expect(paths.standaloneJdkBinDir).toBe('/tools/java-21.0.2/bin')
+    expect(paths.standaloneJdkBinDir).toBe('/tools/java-21.0.2.jdk/Contents/Home/bin')
   })
 
-  it('places sdkmanDir under installRootDir', () => {
+  it('uses the selected directory as sdkmanDir', () => {
     const paths = resolveJavaInstallPaths(darwinJava)
-    expect(paths.sdkmanDir).toBe('/tools/sdkman')
+    expect(paths.sdkmanDir).toBe('/tools')
   })
 
   it('uses backslash paths on win32', () => {
     const paths = resolveJavaInstallPaths({ ...darwinJava, platform: 'win32' })
     expect(paths.standaloneJdkDir).toBe('\\tools\\java-21.0.2')
     expect(paths.standaloneJdkBinDir).toBe('\\tools\\java-21.0.2\\bin')
-    expect(paths.sdkmanDir).toBe('\\tools\\sdkman')
+    expect(paths.sdkmanDir).toBe('\\tools')
   })
 })
 
@@ -313,14 +311,14 @@ describe('buildJavaEnvChanges', () => {
     const changes = buildJavaEnvChanges(darwinJdk)
     const javaHome = changes.find((c) => c.key === 'JAVA_HOME')
     expect(javaHome).toBeDefined()
-    expect(javaHome?.value).toBe('/tools/java-21.0.2')
+    expect(javaHome?.value).toBe('/tools/java-21.0.2.jdk/Contents/Home')
   })
 
   it('includes PATH change for jdk manager', () => {
     const changes = buildJavaEnvChanges(darwinJdk)
-    const pathChange = changes.find((c) => c.key === 'PATH')
+    const pathChange = changes.filter((c) => c.key === 'PATH').at(-1)
     expect(pathChange).toBeDefined()
-    expect(pathChange?.value).toBe('/tools/java-21.0.2/bin')
+    expect(pathChange?.value).toBe('/tools/java-21.0.2.jdk/Contents/Home/bin')
   })
 
   it('includes SDKMAN_DIR env change for sdkman on darwin', () => {
@@ -328,7 +326,7 @@ describe('buildJavaEnvChanges', () => {
     const changes = buildJavaEnvChanges(darwinSdkman)
     const sdkmanDir = changes.find((c) => c.key === 'SDKMAN_DIR')
     expect(sdkmanDir).toBeDefined()
-    expect(sdkmanDir?.value).toBe('/tools/sdkman')
+    expect(sdkmanDir?.value).toBe('/tools')
   })
 
   it('includes profile changes for each profile target on darwin with sdkman', () => {
@@ -358,20 +356,20 @@ describe('buildJavaEnvChanges', () => {
 
 describe('buildSdkmanInitSnippet', () => {
   it('contains the envsetup start/end markers', () => {
-    const snippet = buildSdkmanInitSnippet('/tools/sdkman')
+    const snippet = buildSdkmanInitSnippet('/tools')
     expect(snippet).toContain('# envsetup: java-env:start')
     expect(snippet).toContain('# envsetup: java-env:end')
   })
 
   it('exports SDKMAN_DIR to the provided path', () => {
-    const snippet = buildSdkmanInitSnippet('/tools/sdkman')
-    expect(snippet).toContain('export SDKMAN_DIR="/tools/sdkman"')
+    const snippet = buildSdkmanInitSnippet('/tools')
+    expect(snippet).toContain('export SDKMAN_DIR="/tools"')
   })
 
   it('sources sdkman-init.sh', () => {
-    const snippet = buildSdkmanInitSnippet('/tools/sdkman')
+    const snippet = buildSdkmanInitSnippet('/tools')
     expect(snippet).toContain('sdkman-init.sh')
-    expect(snippet).toContain('source "/tools/sdkman/bin/sdkman-init.sh"')
+    expect(snippet).toContain('source "/tools/bin/sdkman-init.sh"')
   })
 })
 
@@ -389,12 +387,14 @@ describe('resolvePythonInstallPaths', () => {
 
   it('resolves standalonePythonDir under installRootDir on darwin', () => {
     const paths = resolvePythonInstallPaths(darwinPython)
-    expect(paths.standalonePythonDir).toBe('/tools/python-3.12.1')
+    expect(paths.standalonePythonDir).toBe('/Library/Frameworks/Python.framework/Versions/3.12')
   })
 
   it('places bin/ under standalonePythonDir on darwin', () => {
     const paths = resolvePythonInstallPaths(darwinPython)
-    expect(paths.standalonePythonBinDir).toBe('/tools/python-3.12.1/bin')
+    expect(paths.standalonePythonBinDir).toBe(
+      '/Library/Frameworks/Python.framework/Versions/3.12/bin',
+    )
   })
 
   it('standalonePythonBinDir equals standalonePythonDir on win32', () => {
@@ -402,9 +402,9 @@ describe('resolvePythonInstallPaths', () => {
     expect(paths.standalonePythonBinDir).toBe(paths.standalonePythonDir)
   })
 
-  it('resolves condaDir to miniconda3 under installRootDir', () => {
+  it('uses the selected directory as condaDir', () => {
     const paths = resolvePythonInstallPaths(darwinPython)
-    expect(paths.condaDir).toBe('/tools/miniconda3')
+    expect(paths.condaDir).toBe('/tools')
   })
 
   it('condaEnvDir equals condaDir when condaEnvName is base', () => {
@@ -419,7 +419,7 @@ describe('resolvePythonInstallPaths', () => {
 
   it('condaEnvDir points to envs/{name} for a custom conda env name', () => {
     const paths = resolvePythonInstallPaths({ ...darwinPython, condaEnvName: 'myenv' })
-    expect(paths.condaEnvDir).toBe('/tools/miniconda3/envs/myenv')
+    expect(paths.condaEnvDir).toBe('/tools/envs/myenv')
   })
 
   it('uses backslash paths on win32', () => {
@@ -428,9 +428,9 @@ describe('resolvePythonInstallPaths', () => {
       platform: 'win32',
       condaEnvName: 'myenv',
     })
-    expect(paths.standalonePythonDir).toBe('\\tools\\python-3.12.1')
-    expect(paths.condaDir).toBe('\\tools\\miniconda3')
-    expect(paths.condaEnvDir).toBe('\\tools\\miniconda3\\envs\\myenv')
+    expect(paths.standalonePythonDir).toBe('\\tools\\Python312')
+    expect(paths.condaDir).toBe('\\tools')
+    expect(paths.condaEnvDir).toBe('\\tools\\envs\\myenv')
   })
 })
 
@@ -448,9 +448,9 @@ describe('buildPythonEnvChanges', () => {
 
   it('includes PATH change pointing to standalonePythonBinDir for python manager', () => {
     const changes = buildPythonEnvChanges(darwinPython)
-    const pathChange = changes.find((c) => c.key === 'PATH')
+    const pathChange = changes.filter((c) => c.key === 'PATH').at(-1)
     expect(pathChange).toBeDefined()
-    expect(pathChange?.value).toBe('/tools/python-3.12.1/bin')
+    expect(pathChange?.value).toBe('/Library/Frameworks/Python.framework/Versions/3.12/bin')
   })
 
   it('includes profile changes for conda on darwin', () => {
@@ -479,9 +479,9 @@ describe('buildPythonEnvChanges', () => {
       pythonManager: 'conda' as const,
     }
     const changes = buildPythonEnvChanges(win32Conda)
-    const pathChange = changes.find((c) => c.key === 'PATH')
+    const pathChange = changes.filter((c) => c.key === 'PATH').at(-1)
     expect(pathChange).toBeDefined()
-    expect(pathChange?.value).toContain('\\tools\\miniconda3')
+    expect(pathChange?.value).toContain('\\tools')
     expect(pathChange?.value).toContain('Scripts')
   })
 
@@ -489,16 +489,16 @@ describe('buildPythonEnvChanges', () => {
     const changes = buildPythonEnvChanges(darwinPython)
     const profileChanges = changes.filter((c) => c.kind === 'profile')
     expect(profileChanges).toHaveLength(0)
-    const pathChange = changes.find((c) => c.key === 'PATH')
-    expect(pathChange?.value).toBe('/tools/python-3.12.1/bin')
+    const pathChange = changes.filter((c) => c.key === 'PATH').at(-1)
+    expect(pathChange?.value).toBe('/Library/Frameworks/Python.framework/Versions/3.12/bin')
   })
 
   it('includes PATH change pointing to standalonePythonBinDir for pkg manager on darwin', () => {
     const darwinPkg = { ...darwinPython, pythonManager: 'pkg' as const }
     const changes = buildPythonEnvChanges(darwinPkg)
-    const pathChange = changes.find((c) => c.key === 'PATH')
+    const pathChange = changes.filter((c) => c.key === 'PATH').at(-1)
     expect(pathChange).toBeDefined()
-    expect(pathChange?.value).toBe('/tools/python-3.12.1/bin')
+    expect(pathChange?.value).toBe('/Library/Frameworks/Python.framework/Versions/3.12/bin')
     const profileChanges = changes.filter((c) => c.kind === 'profile')
     expect(profileChanges).toHaveLength(0)
   })
@@ -525,9 +525,7 @@ describe('resolveMysqlInstallPaths', () => {
   it('uses Homebrew bin directory on darwin', () => {
     const paths = resolveMysqlInstallPaths(darwinMysql)
     expect(paths.homebrewDir).toBe(
-      process.arch === 'x64'
-        ? '/usr/local/opt/mysql@8.4/bin'
-        : '/opt/homebrew/opt/mysql@8.4/bin',
+      process.arch === 'x64' ? '/usr/local/opt/mysql@8.4/bin' : '/opt/homebrew/opt/mysql@8.4/bin',
     )
   })
 
@@ -721,17 +719,60 @@ describe('buildMavenEnvChanges', () => {
 // buildCondaInitSnippet
 // ---------------------------------------------------------------------------
 
+describe('shell init snippets with special characters in paths', () => {
+  it('quotes and escapes paths so the snippets stay valid shell', async () => {
+    const { execFileSync } = await import('node:child_process')
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+
+    const root = '/Users/John Doe/$work "tools"'
+    const snippets = [
+      buildNvmInitSnippet(`${root}/nvm`),
+      buildSdkmanInitSnippet(`${root}/sdkman`),
+      buildCondaInitSnippet(`${root}/miniconda3`),
+    ]
+
+    expect(snippets[0]).toContain('export NVM_DIR="/Users/John Doe/\\$work \\"tools\\"/nvm"')
+    expect(snippets[2]).toContain(
+      'eval "$("/Users/John Doe/\\$work \\"tools\\"/miniconda3/bin/conda" shell.bash hook 2> /dev/null)"',
+    )
+
+    if (process.platform === 'win32') {
+      return
+    }
+
+    const dir = await mkdtemp(join(tmpdir(), 'envsetup-snippet-'))
+    try {
+      const file = join(dir, 'profile.sh')
+      await writeFile(file, `${snippets[0]}\nprintf '%s' "$NVM_DIR"\n`, 'utf8')
+      expect(execFileSync('sh', [file], { encoding: 'utf8' })).toBe(`${root}/nvm`)
+
+      for (const snippet of snippets) {
+        await writeFile(file, `${snippet}\n`, 'utf8')
+        expect(() => execFileSync('bash', ['-n', file], { stdio: 'pipe' })).not.toThrow()
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('expands a leading tilde through $HOME', () => {
+    expect(buildNvmInitSnippet('~/.envsetup-data/toolchain/node/nvm')).toContain(
+      'export NVM_DIR="$HOME/.envsetup-data/toolchain/node/nvm"',
+    )
+  })
+})
+
 describe('buildCondaInitSnippet', () => {
   it('contains the envsetup start/end markers', () => {
-    const snippet = buildCondaInitSnippet('/tools/miniconda3')
+    const snippet = buildCondaInitSnippet('/tools')
     expect(snippet).toContain('# envsetup: python-env:start')
     expect(snippet).toContain('# envsetup: python-env:end')
   })
 
   it('contains conda shell.bash hook eval', () => {
-    const snippet = buildCondaInitSnippet('/tools/miniconda3')
-    expect(snippet).toContain('conda shell.bash hook')
-    expect(snippet).toContain('eval')
-    expect(snippet).toContain('/tools/miniconda3/bin/conda')
+    const snippet = buildCondaInitSnippet('/tools')
+    expect(snippet).toContain('eval "$("/tools/bin/conda" shell.bash hook 2> /dev/null)"')
   })
 })

@@ -48,6 +48,15 @@ describe('preload', () => {
     expect(invoke).toHaveBeenCalledWith('template:list')
   })
 
+  it('maps database status and lifecycle controls to dedicated IPC channels', async () => {
+    const api = await getApi()
+    const target = { tool: 'redis', dataDir: '/Users/demo/Redis' }
+    api.getDatabaseStatus(target)
+    api.controlDatabase({ ...target, action: 'stop' })
+    expect(invoke).toHaveBeenCalledWith('database:status', target)
+    expect(invoke).toHaveBeenCalledWith('database:control', { ...target, action: 'stop' })
+  })
+
   it('maps loadBootstrap to bootstrap:load invoke', async () => {
     const api = await getApi()
 
@@ -79,10 +88,12 @@ describe('preload', () => {
     api.cancelTask('task-1')
     api.cleanupEnvironment(detection)
     api.cleanupEnvironments([detection])
+    api.planCleanupEnvironments([detection])
 
     expect(invoke).toHaveBeenNthCalledWith(1, 'task:cancel', 'task-1')
     expect(invoke).toHaveBeenNthCalledWith(2, 'environment:cleanup', detection)
     expect(invoke).toHaveBeenNthCalledWith(3, 'environment:cleanup-batch', [detection])
+    expect(invoke).toHaveBeenNthCalledWith(4, 'environment:cleanup-plan', [detection])
   })
 
   it('maps snapshot actions to IPC invokes', async () => {

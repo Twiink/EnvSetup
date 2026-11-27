@@ -13,3 +13,26 @@
 *::after {
   font-family: 'FZSJ-ZHUZAYTE', sans-serif;
 }
+
+.database-panel button {
+  padding: 0.65rem 1rem;
+  min-height: 48px;
+  border-radius: 8px;
+  border: 1px solid #bc7768;
+  background: #fff0ee;
+  color: #843c2e;
+  font-size: 1rem;
+  cursor: pointer;
+}
+
+.database-panel button:disabled {
+  border-color: #bcb2a8;
+  background: #f5f0ea;
+  color: #6c625b;
+  cursor: default;
+}
+
+.database-panel button:focus-visible {
+  outline: 3px solid #843c2e;
+  outline-offset: 3px;
+}

@@ -17,6 +17,9 @@ import type {
   TaskProgressEvent,
 } from '../core/contracts'
 import { DEFAULT_LOCALE } from '../../shared/locale'
+import { readInstalledVersion } from '../core/installedVersion'
+import { checkpointInstall } from '../core/installCheckpoint'
+import { preparePackageInstall } from '../core/packageInstall'
 
 const MAVEN_ARCHIVE_BASE_URL = 'https://archive.apache.org/dist/maven/maven-3'
 const HOMEBREW_INSTALL_URL = 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
@@ -359,13 +362,11 @@ async function runCommands(
     try {
       const result =
         platform === 'win32'
-          ? await execFileAsync('powershell', [
-              '-NoProfile',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-Command',
-              command,
-            ], { signal })
+          ? await execFileAsync(
+              'powershell',
+              ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+              { signal },
+            )
           : await execFileAsync('/bin/sh', ['-c', command], { signal })
       if (result.stdout.trim()) output.push(result.stdout.trim())
       if (result.stderr.trim()) output.push(`stderr: ${result.stderr.trim()}`)
@@ -411,7 +412,7 @@ const mavenEnvPlugin = {
     const installPaths = resolveMavenInstallPaths(params)
     const downloads = buildDownloadPlan(params)
     const envChanges = buildMavenEnvChanges(params)
-    const rollbackCommands = buildRollbackCommands(params)
+    let rollbackCommands = buildRollbackCommands(params)
     let commands = buildInstallCommands(params)
 
     validateOfficialDownloads(downloads)
@@ -423,30 +424,44 @@ const mavenEnvPlugin = {
       `mode=${params.dryRun ? 'dry-run' : 'real-run'}`,
     ]
 
+    const packagePlan = await preparePackageInstall(
+      'maven',
+      { ...input, ...params },
+      rollbackCommands,
+    )
+    rollbackCommands = packagePlan.rollbackCommands
+    if (packagePlan.reuseExisting) {
+      commands = []
+      logs.push('Reusing the existing package without changing it.')
+    }
+    await checkpointInstall(input, { rollbackCommands, context: packagePlan.context })
+
     if (!params.dryRun) {
-      if (!params.downloadCacheDir) {
-        throw Object.assign(new Error('Download cache directory is required for real-run'), {
-          code: 'DOWNLOAD_FAILED',
+      if (!packagePlan.reuseExisting) {
+        if (!params.downloadCacheDir) {
+          throw Object.assign(new Error('Download cache directory is required for real-run'), {
+            code: 'DOWNLOAD_FAILED',
+          })
+        }
+
+        const downloadStartedAt = Date.now()
+        const resolvedDownloads = await downloadArtifacts({
+          downloads,
+          cacheDir: params.downloadCacheDir,
         })
+        logs.push(
+          ...resolvedDownloads.map(
+            (item) =>
+              `download_cache_hit=${item.cacheHit} ${item.artifact.url} localPath=${item.localPath}`,
+          ),
+        )
+        appendPhaseLog(logs, 'download', downloadStartedAt, `artifacts=${resolvedDownloads.length}`)
+
+        commands = buildInstallCommands(params, resolvedDownloads)
+        const commandStartedAt = Date.now()
+        logs.push(...(await runCommands(commands, params.platform, input.onProgress, input.signal)))
+        appendPhaseLog(logs, 'install_commands', commandStartedAt, `commands=${commands.length}`)
       }
-
-      const downloadStartedAt = Date.now()
-      const resolvedDownloads = await downloadArtifacts({
-        downloads,
-        cacheDir: params.downloadCacheDir,
-      })
-      logs.push(
-        ...resolvedDownloads.map(
-          (item) =>
-            `download_cache_hit=${item.cacheHit} ${item.artifact.url} localPath=${item.localPath}`,
-        ),
-      )
-      appendPhaseLog(logs, 'download', downloadStartedAt, `artifacts=${resolvedDownloads.length}`)
-
-      commands = buildInstallCommands(params, resolvedDownloads)
-      const commandStartedAt = Date.now()
-      logs.push(...(await runCommands(commands, params.platform, input.onProgress, input.signal)))
-      appendPhaseLog(logs, 'install_commands', commandStartedAt, `commands=${commands.length}`)
     }
 
     return {
@@ -477,6 +492,7 @@ const mavenEnvPlugin = {
         ? 'Prepared an official-source dry-run plan for the Maven environment.'
         : 'Completed the official-source Maven environment install commands.',
       context: {
+        ...packagePlan.context,
         mavenManager: params.mavenManager,
         mavenVersion: resolveSelectedMavenVersion(params),
       },
@@ -510,14 +526,16 @@ const mavenEnvPlugin = {
       }
     }
 
+    const checks = await runCommands(
+      buildVerifyCommands(params),
+      params.platform,
+      input.onProgress,
+      input.signal,
+    )
     return {
       status: 'verified_success',
-      checks: await runCommands(
-        buildVerifyCommands(params),
-        params.platform,
-        input.onProgress,
-        input.signal,
-      ),
+      checks,
+      version: readInstalledVersion('maven', checks.join('\n')),
     }
   },
 }

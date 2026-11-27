@@ -106,8 +106,9 @@ function faq(
   return { id, question, answer, platform }
 }
 
-const MAC_ROOT = '/Users/mac/ProjectStation/EnvSetup/.envsetup-data'
-const WIN_ROOT = 'C:\\EnvSetup\\.envsetup-data'
+// 示例以用户名 demo 为例；默认路径都在当前用户的主目录下。
+const MAC_ROOT = '/Users/demo/.envsetup-data'
+const WIN_ROOT = 'C:\\Users\\demo\\.envsetup-data'
 const MAC_TOOLCHAIN = `${MAC_ROOT}/toolchain`
 const WIN_TOOLCHAIN = `${WIN_ROOT}\\toolchain`
 
@@ -274,31 +275,31 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
         id: 'paths',
         title: t('默认路径与目录职责', 'Default Paths and Folder Roles'),
         description: t(
-          'EnvSetup 里的很多路径都不是系统固定目录，而是基于当前工作目录展开。',
-          'Many EnvSetup paths are not fixed system locations. They expand relative to the current working directory.',
+          'EnvSetup 的默认路径都在当前用户的主目录下，不随应用的启动位置变化。',
+          'EnvSetup keeps its default paths under your home folder, so they do not change with where the app was launched from.',
         ),
         cards: [
           {
             id: 'default-root-paths',
             eyebrow: t('默认路径', 'Default Paths'),
             title: t(
-              '为什么 `./.envsetup-data/toolchain` 很重要',
-              'Why `./.envsetup-data/toolchain` Matters',
+              '为什么默认路径以 `~/.envsetup-data` 开头',
+              'Why Default Paths Start with `~/.envsetup-data`',
             ),
             description: t(
-              '当前实现里，默认安装根目录是相对“应用当前工作目录”解析的，不是相对安装包或可执行文件路径。',
-              'In the current implementation, the default install root is resolved relative to the app’s current working directory, not the installer or executable location.',
+              '内置模板的默认路径以 `~` 开头，应用会把它展开成主目录下的绝对路径；每个工具在 `toolchain` 下有自己的安装目录。',
+              'Built-in template defaults start with `~`. The app expands them to absolute paths under your home folder, and each tool gets its own install folder under `toolchain`.',
             ),
             codeSamples: [
               sample(
                 'overview-mac-toolchain',
-                MAC_TOOLCHAIN,
+                `${MAC_TOOLCHAIN}/node`,
                 t('macOS 示例', 'macOS example'),
                 'darwin',
               ),
               sample(
                 'overview-win-toolchain',
-                WIN_TOOLCHAIN,
+                `${WIN_TOOLCHAIN}\\node`,
                 t('Windows 示例', 'Windows example'),
                 'win32',
               ),
@@ -306,14 +307,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             bullets: [
               bullet(
                 t(
-                  '同一个模板值，在不同工作目录下会展开成不同的绝对路径。',
-                  'The same template value can expand to different absolute paths in different working directories.',
+                  '手动填写的相对路径同样按主目录解析，从 Finder、Dock 或开始菜单启动时结果都一样。',
+                  'Relative paths you type are also resolved against your home folder, so launching from Finder, the Dock, or the Start menu gives the same result.',
                 ),
               ),
               bullet(
                 t(
-                  '这也是为什么知识页里的路径示例都写成“示例路径”，而不是唯一正确答案。',
-                  'That is why the paths in this guide are examples, not the only possible answers.',
+                  '每个工具使用独立的安装目录，安装或清理一个工具不会碰到其他工具的文件。',
+                  'Each tool uses its own install folder, so installing or cleaning up one tool does not touch the files of another.',
                 ),
               ),
             ],
@@ -532,13 +533,13 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'node-direct-mac-path',
-                `${MAC_TOOLCHAIN}/node-v20.11.1/bin/node`,
+                `${MAC_TOOLCHAIN}/node/node-v20.11.1/bin/node`,
                 t('macOS 路径示例', 'macOS path example'),
                 'darwin',
               ),
               sample(
                 'node-direct-win-path',
-                `${WIN_TOOLCHAIN}\\node-v20.11.1\\node.exe`,
+                `${WIN_TOOLCHAIN}\\node\\node-v20.11.1\\node.exe`,
                 t('Windows 路径示例', 'Windows path example'),
                 'win32',
               ),
@@ -563,13 +564,13 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'node-nvm-mac-path',
-                `${MAC_TOOLCHAIN}/nvm/versions/node/v20.11.1/bin/node`,
+                `${MAC_TOOLCHAIN}/node/nvm/versions/node/v20.11.1/bin/node`,
                 t('macOS 活动版本示例', 'macOS active version example'),
                 'darwin',
               ),
               sample(
                 'node-nvm-win-path',
-                `${WIN_TOOLCHAIN}\\node-current\\node.exe`,
+                `${WIN_TOOLCHAIN}\\node\\node-current\\node.exe`,
                 t('Windows 当前版本入口', 'Windows active version entry'),
                 'win32',
               ),
@@ -715,7 +716,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'node-path-toolchain-mac',
-                `${MAC_TOOLCHAIN}`,
+                `${MAC_TOOLCHAIN}/node`,
                 t('macOS installRootDir 示例', 'macOS installRootDir example'),
                 'darwin',
               ),
@@ -733,7 +734,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               sample(
                 'node-path-toolchain-win',
-                `${WIN_TOOLCHAIN}`,
+                `${WIN_TOOLCHAIN}\\node`,
                 t('Windows installRootDir 示例', 'Windows installRootDir example'),
                 'win32',
               ),
@@ -880,13 +881,13 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'java-jdk-mac',
-                `${MAC_TOOLCHAIN}/java-21/bin/java`,
+                `${MAC_TOOLCHAIN}/java/java-21/bin/java`,
                 t('macOS 路径示例', 'macOS path example'),
                 'darwin',
               ),
               sample(
                 'java-jdk-win',
-                `${WIN_TOOLCHAIN}\\java-21\\bin\\java.exe`,
+                `${WIN_TOOLCHAIN}\\java\\java-21\\bin\\java.exe`,
                 t('Windows 路径示例', 'Windows path example'),
                 'win32',
               ),
@@ -910,13 +911,13 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'java-sdkman-mac',
-                `${MAC_TOOLCHAIN}/sdkman/candidates/java/current/bin/java`,
+                `${MAC_TOOLCHAIN}/java/sdkman/candidates/java/current/bin/java`,
                 t('macOS 当前候选版本', 'macOS current candidate'),
                 'darwin',
               ),
               sample(
                 'java-sdkman-win',
-                `${WIN_TOOLCHAIN}\\sdkman\\candidates\\java\\current\\bin\\java.exe`,
+                `${WIN_TOOLCHAIN}\\java\\sdkman\\candidates\\java\\current\\bin\\java.exe`,
                 t('Windows 当前候选版本', 'Windows current candidate'),
                 'win32',
               ),
@@ -1020,25 +1021,25 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'java-path-mac',
-                `${MAC_TOOLCHAIN}/java-21`,
+                `${MAC_TOOLCHAIN}/java/java-21`,
                 t('macOS 直装 JDK 目录', 'macOS direct JDK directory'),
                 'darwin',
               ),
               sample(
                 'java-sdkman-path-mac',
-                `${MAC_TOOLCHAIN}/sdkman/local/java-21`,
+                `${MAC_TOOLCHAIN}/java/sdkman/local/java-21`,
                 t('macOS SDKMAN 本地 payload', 'macOS SDKMAN local payload'),
                 'darwin',
               ),
               sample(
                 'java-path-win',
-                `${WIN_TOOLCHAIN}\\java-21`,
+                `${WIN_TOOLCHAIN}\\java\\java-21`,
                 t('Windows 直装 JDK 目录', 'Windows direct JDK directory'),
                 'win32',
               ),
               sample(
                 'java-sdkman-path-win',
-                `${WIN_TOOLCHAIN}\\sdkman\\local\\java-21`,
+                `${WIN_TOOLCHAIN}\\java\\sdkman\\local\\java-21`,
                 t('Windows SDKMAN 本地 payload', 'Windows SDKMAN local payload'),
                 'win32',
               ),
@@ -1179,13 +1180,13 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'python-direct-mac',
-                `${MAC_TOOLCHAIN}/python-3.12.10/bin/python3`,
+                `${MAC_TOOLCHAIN}/python/python-3.12.10/bin/python3`,
                 t('macOS 路径示例', 'macOS path example'),
                 'darwin',
               ),
               sample(
                 'python-direct-win',
-                `${WIN_TOOLCHAIN}\\python-3.12.10\\python.exe`,
+                `${WIN_TOOLCHAIN}\\python\\python-3.12.10\\python.exe`,
                 t('Windows 路径示例', 'Windows path example'),
                 'win32',
               ),
@@ -1211,13 +1212,13 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'python-conda-root-mac',
-                `${MAC_TOOLCHAIN}/miniconda3/bin/python`,
+                `${MAC_TOOLCHAIN}/python/miniconda3/bin/python`,
                 t('macOS base 环境入口', 'macOS base environment entry'),
                 'darwin',
               ),
               sample(
                 'python-conda-root-win',
-                `${WIN_TOOLCHAIN}\\miniconda3\\python.exe`,
+                `${WIN_TOOLCHAIN}\\python\\miniconda3\\python.exe`,
                 t('Windows base 环境入口', 'Windows base environment entry'),
                 'win32',
               ),
@@ -1342,25 +1343,25 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'python-path-mac',
-                `${MAC_TOOLCHAIN}/python-3.12.10/bin/python3`,
+                `${MAC_TOOLCHAIN}/python/python-3.12.10/bin/python3`,
                 t('macOS 直装 Python', 'macOS direct Python'),
                 'darwin',
               ),
               sample(
                 'python-path-conda-mac',
-                `${MAC_TOOLCHAIN}/miniconda3/envs/myenv/bin/python`,
+                `${MAC_TOOLCHAIN}/python/miniconda3/envs/myenv/bin/python`,
                 t('macOS Conda 环境示例', 'macOS Conda environment example'),
                 'darwin',
               ),
               sample(
                 'python-path-win',
-                `${WIN_TOOLCHAIN}\\python-3.12.10\\python.exe`,
+                `${WIN_TOOLCHAIN}\\python\\python-3.12.10\\python.exe`,
                 t('Windows 直装 Python', 'Windows direct Python'),
                 'win32',
               ),
               sample(
                 'python-path-conda-win',
-                `${WIN_TOOLCHAIN}\\miniconda3\\envs\\myenv\\python.exe`,
+                `${WIN_TOOLCHAIN}\\python\\miniconda3\\envs\\myenv\\python.exe`,
                 t('Windows Conda 环境示例', 'Windows Conda environment example'),
                 'win32',
               ),
@@ -1546,7 +1547,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'git-path-direct-mac',
-                `${MAC_TOOLCHAIN}/git/bin/git`,
+                `${MAC_TOOLCHAIN}/git/git/bin/git`,
                 t('macOS 直装 Git', 'macOS direct Git'),
                 'darwin',
               ),
@@ -1558,7 +1559,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               sample(
                 'git-path-direct-win',
-                `${WIN_TOOLCHAIN}\\git\\cmd\\git.exe`,
+                `${WIN_TOOLCHAIN}\\git\\git\\cmd\\git.exe`,
                 t('Windows 直装 Git', 'Windows direct Git'),
                 'win32',
               ),
@@ -1731,7 +1732,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'mysql-direct-mac',
-                `${MAC_TOOLCHAIN}/mysql/bin/mysql`,
+                `${MAC_TOOLCHAIN}/mysql/mysql/bin/mysql`,
                 t('macOS 直装示例', 'macOS direct example'),
                 'darwin',
               ),
@@ -1743,7 +1744,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               sample(
                 'mysql-direct-win',
-                `${WIN_TOOLCHAIN}\\mysql\\bin\\mysql.exe`,
+                `${WIN_TOOLCHAIN}\\mysql\\mysql\\bin\\mysql.exe`,
                 t('Windows 直装示例', 'Windows direct example'),
                 'win32',
               ),
@@ -1904,7 +1905,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample(
                 'redis-direct-mac',
-                `${MAC_TOOLCHAIN}/redis/src/redis-server`,
+                `${MAC_TOOLCHAIN}/redis/redis/src/redis-server`,
                 t('macOS 直装示例', 'macOS direct example'),
                 'darwin',
               ),
@@ -1916,7 +1917,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               sample(
                 'redis-direct-win',
-                `${WIN_TOOLCHAIN}\\redis\\memurai.exe`,
+                `${WIN_TOOLCHAIN}\\redis\\redis\\memurai.exe`,
                 t('Windows 直装示例', 'Windows direct example'),
                 'win32',
               ),
@@ -2072,13 +2073,13 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             eyebrow: t('路径示例', 'Path Examples'),
             title: t('Maven 默认路径示例', 'Default Maven Path Examples'),
             description: t(
-              '直装模式通常在 `toolchain` 下直接看到版本号目录；包管理器模式则更像系统路径。',
-              'Direct mode usually shows a versioned directory under `toolchain`, while package-manager mode looks more like a system path.',
+              '直装模式通常在 `toolchain/maven` 下直接看到版本号目录；包管理器模式则更像系统路径。',
+              'Direct mode usually shows a versioned directory under `toolchain/maven`, while package-manager mode looks more like a system path.',
             ),
             codeSamples: [
               sample(
                 'maven-direct-mac',
-                `${MAC_TOOLCHAIN}/maven-3.9.11/bin/mvn`,
+                `${MAC_TOOLCHAIN}/maven/maven-3.9.11/bin/mvn`,
                 t('macOS 直装示例', 'macOS direct example'),
                 'darwin',
               ),
@@ -2090,7 +2091,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               sample(
                 'maven-direct-win',
-                `${WIN_TOOLCHAIN}\\maven-3.9.11\\bin\\mvn.cmd`,
+                `${WIN_TOOLCHAIN}\\maven\\maven-3.9.11\\bin\\mvn.cmd`,
                 t('Windows 直装示例', 'Windows direct example'),
                 'win32',
               ),

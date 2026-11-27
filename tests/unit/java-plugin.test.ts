@@ -249,9 +249,7 @@ describe('java env plugin', () => {
     expect(verifyCall?.[0]).toBe('powershell')
     expect(verifyCall?.[1]).toEqual(
       expect.arrayContaining([
-        expect.stringContaining(
-          "& $gitBash -lc 'export SDKMAN_DIR=''C:/envsetup/toolchain/sdkman''",
-        ),
+        expect.stringContaining("& $gitBash -lc 'export SDKMAN_DIR=''C:/envsetup/toolchain''"),
         expect.stringContaining('. "$SDKMAN_DIR/bin/sdkman-init.sh"'),
         expect.stringContaining('java -version'),
       ]),

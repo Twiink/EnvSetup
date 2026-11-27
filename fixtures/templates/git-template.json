@@ -19,7 +19,7 @@
   "defaults": {
     "git.gitManager": "git",
     "git.gitVersion": "2.51.1",
-    "git.installRootDir": "./.envsetup-data/toolchain"
+    "git.installRootDir": "~/.local/share"
   },
   "overrides": {
     "git.gitManager": {
@@ -37,7 +37,11 @@
     "git.installRootDir": {
       "type": "path",
       "editable": true,
-      "required": true
+      "required": true,
+      "dependsOn": {
+        "field": "git.gitManager",
+        "equals": "git"
+      }
     }
   },
   "checks": ["git"],

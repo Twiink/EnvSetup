@@ -17,6 +17,7 @@ import type {
   TaskProgressEvent,
 } from '../core/contracts'
 import { DEFAULT_LOCALE } from '../../shared/locale'
+import { checkpointInstall } from '../core/installCheckpoint'
 
 const ADOPTIUM_BINARY_BASE_URL = 'https://api.adoptium.net/v3/binary/latest'
 const SDKMAN_CLI_VERSION = '5.22.3'
@@ -315,9 +316,8 @@ function buildDarwinStandaloneCommands(
   }
 
   commands.push(
-    // macOS 的 Temurin 归档常带有 Contents/Home 结构，这里展开到统一的 JDK 根目录。
-    `if [ -d ${quoteShell(installPaths.standaloneJdkDir + '/Contents/Home')} ]; then mv ${quoteShell(installPaths.standaloneJdkDir + '/Contents/Home')}/* ${quoteShell(installPaths.standaloneJdkDir)}/ && rm -rf ${quoteShell(installPaths.standaloneJdkDir + '/Contents')}; fi`,
-    `export JAVA_HOME=${quoteShell(installPaths.standaloneJdkDir)} && export PATH="${installPaths.standaloneJdkBinDir}:$PATH" && java -version`,
+    // 保留 macOS 官方 JDK bundle，JAVA_HOME 指向其中的 Contents/Home。
+    `export JAVA_HOME=${quoteShell(installPaths.standaloneJdkHomeDir)} && export PATH="${installPaths.standaloneJdkBinDir}:$PATH" && java -version`,
   )
 
   return commands
@@ -494,7 +494,7 @@ function buildWindowsSdkmanCommands(
       : `if (-not $gitBash) { $gitInstallerArgs = ${gitInstallerArgs}; $gitInstaller = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.installRootDir + '\\Git-installer.exe')}); Invoke-WebRequest -Uri ${quotePowerShell(GIT_FOR_WINDOWS_EXE_URL)} -OutFile $gitInstaller; $proc = Start-Process -FilePath $gitInstaller -ArgumentList $gitInstallerArgs -Wait -PassThru; $gitInstallerExitCode = $proc.ExitCode; if (Test-Path $gitInstaller) { Remove-Item -LiteralPath $gitInstaller -Force -ErrorAction SilentlyContinue }; if ($gitInstallerExitCode -ne 0) { throw "Git for Windows installer failed with exit code $gitInstallerExitCode." }; $fallbackBash = [System.IO.Path]::GetFullPath(${quotePowerShell(fallbackBashPath)}); if (Test-Path $fallbackBash) { $gitBash = $fallbackBash } }`,
     `if (-not $gitBash) { throw 'Failed to locate Git Bash for SDKMAN.' }`,
     `$sdkmanDir = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.sdkmanDir)})`,
-    `if (Test-Path $sdkmanDir) { Remove-Item -LiteralPath $sdkmanDir -Recurse -Force }`,
+    `New-Item -ItemType Directory -Force -Path $sdkmanDir | Out-Null`,
     `$sdkmanSetupScriptPath = [System.IO.Path]::GetFullPath(${quotePowerShell(setupScriptPath)})`,
     `$sdkmanSetupScript = ${buildPowerShellHereString(sdkmanSetupBashScript)}`,
     `Set-Content -LiteralPath $sdkmanSetupScriptPath -Value $sdkmanSetupScript -Encoding Ascii -NoNewline`,
@@ -628,13 +628,11 @@ async function runCommands(
     try {
       const result =
         platform === 'win32'
-          ? await execFileAsync('powershell', [
-              '-NoProfile',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-Command',
-              command,
-            ], { signal })
+          ? await execFileAsync(
+              'powershell',
+              ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+              { signal },
+            )
           : await execFileAsync('/bin/bash', ['-lc', command], { signal })
       if (result.stdout.trim()) output.push(result.stdout.trim())
       if (result.stderr.trim()) output.push(`stderr: ${result.stderr.trim()}`)
@@ -729,6 +727,7 @@ const javaEnvPlugin = {
       }
 
       commands = buildInstallCommands(params, resolvedDownloads, preparedSources)
+      await checkpointInstall(input)
       const commandStartedAt = Date.now()
       const cmdOutput = await runCommands(commands, params.platform, input.onProgress, input.signal)
       logs.push(...cmdOutput)

@@ -3,6 +3,7 @@
  */
 
 import { app, BrowserWindow, dialog, ipcMain } from 'electron'
+import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { stat, writeFile } from 'node:fs/promises'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,6 +17,12 @@ import {
   cleanupDetectedEnvironments,
   collectCleanupTrackedPaths,
 } from '../core/environment'
+import { collectPluginInstallPaths } from '../core/installTracking'
+import { resumeDatabasesInPaths, stopDatabasesInPaths } from '../core/databaseService'
+import { applyInstallDefaults } from '../core/installDefaults'
+import { inspectRuntimeRequirements } from '../core/runtimeRequirements'
+import { controlManagedDatabase, validateDatabaseTarget } from '../core/databaseControl'
+import { getDatabaseStatus } from '../core/databaseService'
 import { resolveDryRun } from '../core/executionMode'
 import { runPrecheck as runEnhancedPrecheck } from '../core/enhancedPrecheck'
 import { listNodeLtsVersions as fetchNodeLtsVersions } from '../core/nodeVersions'
@@ -34,6 +41,7 @@ import {
 import { buildRuntimePrecheckInput, runPrecheck } from '../core/precheck'
 import { executeRollback, suggestRollbackSnapshots } from '../core/rollback'
 import { createRuntimeCache } from '../core/runtimeCache'
+import { resolveTemplatePathDefaults, resolveTemplatePathValues } from '../core/userPaths'
 import {
   createSnapshot,
   deleteSnapshot,
@@ -128,15 +136,29 @@ const precheckCache =
 
 const taskCache = new Map<string, InstallTask>()
 const runningTaskControllers = new Map<string, AbortController>()
-const runningTaskExecutions = new Map<string, Promise<void>>()
+const runningTaskExecutions = new Map<string, Promise<InstallTask>>()
 let ipcRegistered = false
+
+function showOpenDialog(options: OpenDialogOptions) {
+  const parent = BrowserWindow.getFocusedWindow()
+  return parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options)
+}
+
+function showSaveDialog(options: SaveDialogOptions) {
+  const parent = BrowserWindow.getFocusedWindow()
+  return parent ? dialog.showSaveDialog(parent, options) : dialog.showSaveDialog(options)
+}
 
 async function listTemplates(): Promise<ResolvedTemplate[]> {
   return templatesCache.getOrLoad('builtin-templates', TEMPLATE_CACHE_TTL_MS, async () => {
-    const [paths, builtinTemplates] = await Promise.all([
+    const [paths, loadedTemplates] = await Promise.all([
       ensureAppPaths(),
       loadTemplatesFromDirectory(BUILTIN_TEMPLATE_DIR),
     ])
+    // 内置模板的默认路径写成 `~/...`，展开后界面和目录选择框拿到的都是绝对路径。
+    const builtinTemplates = loadedTemplates.map((template) =>
+      resolveTemplatePathDefaults(applyInstallDefaults(template)),
+    )
     const importedPlugins = await listImportedPluginsFromRegistry(paths.pluginsDir, {
       appVersion: app.getVersion(),
     })
@@ -279,6 +301,13 @@ async function getExecutionOptions(paths: {
   extractedCacheDir: string
   pluginsDir: string
 }) {
+  if (
+    !resolveDryRun(app.isPackaged) &&
+    process.platform !== 'darwin' &&
+    process.platform !== 'win32'
+  ) {
+    throw new Error('Real installation supports macOS and Windows only.')
+  }
   return {
     registry: await buildPluginRegistry(paths),
     platform: (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin',
@@ -292,16 +321,29 @@ async function getExecutionOptions(paths: {
   }
 }
 
+function selectCleanupTargets(
+  detections: DetectedEnvironment[] | undefined,
+): DetectedEnvironment[] {
+  const cleanupTargets = (Array.isArray(detections) ? detections : []).filter(
+    (detection) => detection?.cleanupSupported,
+  )
+  if (cleanupTargets.length === 0) {
+    throw new Error('No cleanup-supported environments were provided')
+  }
+  return cleanupTargets
+}
+
 function collectTaskTrackedPaths(task: InstallTask): string[] {
   return [
     ...new Set(
       task.plugins.flatMap((plugin) => {
-        const candidates = [
-          plugin.params.installRootDir,
-          plugin.params.npmCacheDir,
-          plugin.params.npmGlobalPrefix,
-        ]
-        return candidates.filter((path): path is string => typeof path === 'string' && path.length > 0)
+        const candidates = collectPluginInstallPaths(
+          plugin.pluginId,
+          plugin.params,
+          process.platform === 'win32' ? 'win32' : 'darwin',
+        )
+        if (typeof plugin.params.dataDir === 'string') candidates.push(plugin.params.dataDir)
+        return candidates
       }),
     ),
   ]
@@ -334,11 +376,17 @@ async function finalizeBackgroundTask(
     try {
       await markSnapshotDeletable(paths.snapshotsDir, nextTask.snapshotId)
     } catch (err) {
-      logWarn('ipc', 'markSnapshotDeletable failed', { snapshotId: nextTask.snapshotId, error: String(err) })
+      logWarn('ipc', 'markSnapshotDeletable failed', {
+        snapshotId: nextTask.snapshotId,
+        error: String(err),
+      })
     }
   }
 
-  if ((nextTask.status === 'failed' || nextTask.status === 'partially_succeeded') && nextTask.snapshotId) {
+  if (
+    (nextTask.status === 'failed' || nextTask.status === 'partially_succeeded') &&
+    nextTask.snapshotId
+  ) {
     try {
       const rollbackSuggestions = await suggestRollbackSnapshots(paths.snapshotsDir, nextTask.id)
       nextTask = { ...nextTask, rollbackSuggestions }
@@ -364,8 +412,18 @@ async function finalizeBackgroundTask(
 async function beginTaskExecution(options: {
   task: InstallTask
   paths: Awaited<ReturnType<typeof ensureAppPaths>>
+  pluginFilter?: string
 }): Promise<InstallTask> {
   const executionOptions = await getExecutionOptions(options.paths)
+  if (!executionOptions.dryRun) {
+    const requirements = await inspectRuntimeRequirements(
+      options.task,
+      options.task.params,
+      executionOptions.platform,
+    )
+    const errors = [...requirements.dependencyErrors, ...requirements.versionErrors]
+    if (errors.length) throw new Error(errors.join('\n'))
+  }
   const controller = new AbortController()
   const runningTask = markTaskAsRunning(options.task)
 
@@ -375,8 +433,19 @@ async function beginTaskExecution(options: {
   const execution = executeTask({
     task: runningTask,
     ...executionOptions,
+    pluginFilter: options.pluginFilter,
     abortSignal: controller.signal,
     emitTaskDone: false,
+    applyEnvironment: async (result, pluginId) => {
+      if (result.executionMode === 'real_run') {
+        await applyEnvChanges({
+          changes: result.envChanges,
+          platform: process.platform === 'win32' ? 'win32' : 'darwin',
+          blockId: pluginId,
+          dryRun: false,
+        })
+      }
+    },
   })
     .then(async (nextTask) =>
       finalizeBackgroundTask(
@@ -425,6 +494,15 @@ export function registerIpcHandlers(): void {
   }
 
   ipcRegistered = true
+  ipcMain.handle('database:status', async (_event, payload) => {
+    const { tool, dataDir } = validateDatabaseTarget(payload)
+    return getDatabaseStatus(tool, dataDir)
+  })
+  ipcMain.handle('database:control', async (_event, payload) => {
+    if (runningTaskExecutions.size > 0)
+      throw new Error('请等待安装任务结束 / Wait for the installation task to finish.')
+    return controlManagedDatabase(payload)
+  })
 
   ipcMain.handle('bootstrap:load', async () => loadBootstrap())
   ipcMain.handle('template:list', async () => listTemplates())
@@ -437,29 +515,48 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('maven:list-versions', async () => listMavenVersionsCached())
   ipcMain.handle('environment:cleanup', async (_event, detection: DetectedEnvironment) => {
     logInfo('ipc', 'environment:cleanup', { tool: detection.tool, path: detection.path })
-    const result = await cleanupDetectedEnvironment(detection)
-    clearRuntimeDerivedCaches()
+    // 与安装任务一致：开发模式默认只生成清理计划，设置 ENVSETUP_REAL_RUN=1 才会真正删除。
+    const dryRun = resolveDryRun(app.isPackaged)
+    const result = await cleanupDetectedEnvironment(detection, { dryRun })
+    if (!dryRun) {
+      clearRuntimeDerivedCaches()
+    }
     return result
+  })
+  ipcMain.handle('environment:cleanup-plan', async (_event, detections: DetectedEnvironment[]) => {
+    logInfo('ipc', 'environment:cleanup-plan', { count: detections?.length ?? 0 })
+    // 只计算清理计划，供界面在真正删除前列出将要删除的路径和命令。
+    return cleanupDetectedEnvironments(selectCleanupTargets(detections), { dryRun: true })
   })
   ipcMain.handle('environment:cleanup-batch', async (_event, detections: DetectedEnvironment[]) => {
     logInfo('ipc', 'environment:cleanup-batch', { count: detections?.length ?? 0 })
-    const cleanupTargets = (detections ?? []).filter((detection) => detection.cleanupSupported)
-    if (cleanupTargets.length === 0) {
-      throw new Error('No cleanup-supported environments were provided')
+    const cleanupTargets = selectCleanupTargets(detections)
+
+    if (resolveDryRun(app.isPackaged)) {
+      // dry-run 不删除任何内容，因此也不需要回滚快照。
+      return cleanupDetectedEnvironments(cleanupTargets, { dryRun: true })
     }
 
     const paths = await ensureAppPaths()
     const trackedPaths = await collectCleanupTrackedPaths(cleanupTargets)
-    const snapshot = await createSnapshot({
-      baseDir: paths.snapshotsDir,
-      taskId: `cleanup-${Date.now()}`,
-      type: 'manual',
-      label: 'cleanup-backup',
-      trackedPaths,
-    })
-    await updateSnapshotMeta(paths.snapshotsDir, snapshot)
+    const stopped = await stopDatabasesInPaths(trackedPaths)
+    // 快照失败会直接抛错：没有备份时不执行清理。
+    let snapshot: Awaited<ReturnType<typeof createSnapshot>>
+    try {
+      snapshot = await createSnapshot({
+        baseDir: paths.snapshotsDir,
+        taskId: `cleanup-${Date.now()}`,
+        type: 'manual',
+        label: 'cleanup-backup',
+        trackedPaths,
+      })
+      await updateSnapshotMeta(paths.snapshotsDir, snapshot)
+    } catch (error) {
+      await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
+      throw error
+    }
 
-    const cleanupResult = await cleanupDetectedEnvironments(cleanupTargets)
+    const cleanupResult = await cleanupDetectedEnvironments(cleanupTargets, { dryRun: false })
     clearRuntimeDerivedCaches()
     return {
       snapshotId: snapshot.id,
@@ -469,14 +566,31 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('environment:preview-changes', async (_event, changes: EnvChange[]) =>
     previewEnvChanges(changes ?? []),
   )
-  ipcMain.handle('environment:apply-changes', async (_event, payload: { changes: EnvChange[] }) => {
-    const result = await applyEnvChanges({
-      changes: payload.changes ?? [],
-      platform: (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin',
-    })
-    clearRuntimeDerivedCaches()
-    return result
-  })
+  ipcMain.handle(
+    'environment:apply-changes',
+    async (_event, payload: { changes: EnvChange[]; blockId?: string }) => {
+      if (!Array.isArray(payload?.changes)) {
+        throw new Error('changes must be an array')
+      }
+
+      const dryRun = resolveDryRun(app.isPackaged)
+      logInfo('ipc', 'environment:apply-changes', {
+        count: payload.changes.length,
+        blockId: payload.blockId,
+        dryRun,
+      })
+      const result = await applyEnvChanges({
+        changes: payload.changes,
+        platform: (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin',
+        blockId: payload.blockId,
+        dryRun,
+      })
+      if (!dryRun) {
+        clearRuntimeDerivedCaches()
+      }
+      return result
+    },
+  )
 
   ipcMain.handle(
     'task:precheck',
@@ -497,7 +611,8 @@ export function registerIpcHandlers(): void {
           getTemplate(payload.templateId),
           ensureAppPaths(),
         ])
-        const input = await buildRuntimePrecheckInput(template, payload.values, {
+        const values = resolveTemplatePathValues(template, payload.values)
+        const input = await buildRuntimePrecheckInput(template, values, {
           downloadCacheDir: paths.downloadCacheDir,
         })
         return runPrecheck(input, normalizedLocale)
@@ -522,17 +637,19 @@ export function registerIpcHandlers(): void {
         ensureAppPaths(),
         getTemplate(payload.templateId),
       ])
+      // 插件拿到的安装目录必须是绝对路径，否则会随主进程的工作目录变化。
+      const values = resolveTemplatePathValues(template, payload.values)
       const task = createTask({
         templateId: template.id,
         templateVersion: template.version,
         locale: normalizeLocale(payload.locale),
-        params: payload.values,
+        params: values,
         rollbackBaseSnapshotId: payload.rollbackBaseSnapshotId,
         precheck: payload.precheck,
         plugins: template.plugins.map((plugin) => ({
           pluginId: plugin.pluginId,
           version: plugin.version,
-          params: mapTemplateValuesToPluginParams(plugin.pluginId, payload.values),
+          params: mapTemplateValuesToPluginParams(plugin.pluginId, values),
         })),
       })
 
@@ -554,28 +671,46 @@ export function registerIpcHandlers(): void {
 
     // 任务开始前创建快照，收集各插件会写入的路径
     const pluginTrackedPaths = collectTaskTrackedPaths(task)
+    const pendingTrackedPaths = collectTaskTrackedPaths({
+      ...task,
+      plugins: task.plugins.filter((plugin) => plugin.status !== 'verified_success'),
+    })
+    const stopped = !resolveDryRun(app.isPackaged)
+      ? await stopDatabasesInPaths(pendingTrackedPaths)
+      : []
 
     let snapshotId: string | undefined
     try {
-      const snapshot = await createSnapshot({
-        baseDir: paths.snapshotsDir,
-        taskId: task.id,
-        type: 'auto',
-        trackedPaths: [...new Set(pluginTrackedPaths)],
-      })
-      await updateSnapshotMeta(paths.snapshotsDir, snapshot)
-      snapshotId = snapshot.id
+      if (task.snapshotId) {
+        await loadSnapshot(paths.snapshotsDir, task.snapshotId)
+        snapshotId = task.snapshotId
+      } else {
+        const snapshot = await createSnapshot({
+          baseDir: paths.snapshotsDir,
+          taskId: task.id,
+          type: 'auto',
+          trackedPaths: [...new Set(pluginTrackedPaths)],
+        })
+        await updateSnapshotMeta(paths.snapshotsDir, snapshot)
+        snapshotId = snapshot.id
+      }
     } catch (err) {
-      logWarn('ipc', 'createSnapshot failed, proceeding without rollback', { taskId: task.id, error: String(err) })
+      await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
+      throw new Error(`Cannot start installation without a rollback snapshot: ${String(err)}`)
     }
 
-    return beginTaskExecution({
-      task: {
-        ...task,
-        snapshotId,
-      },
-      paths,
-    })
+    try {
+      return await beginTaskExecution({
+        task: {
+          ...task,
+          snapshotId,
+        },
+        paths,
+      })
+    } catch (error) {
+      await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
+      throw error
+    }
   })
 
   ipcMain.handle('task:cancel', async (_event, taskId: string) => {
@@ -594,19 +729,35 @@ export function registerIpcHandlers(): void {
       logInfo('ipc', 'task:retry-plugin', { taskId: payload.taskId, pluginId: payload.pluginId })
       const paths = await ensureAppPaths()
       const task = await getTask(payload.taskId, paths.tasksDir)
+      if (runningTaskExecutions.has(task.id))
+        throw new Error('The installation task is already running.')
       const nextTask = await prepareTaskPluginRetry({
         task,
         pluginId: payload.pluginId,
         tasksDir: paths.tasksDir,
       })
 
-      return beginTaskExecution({
-        task: {
-          ...nextTask,
-          snapshotId: task.snapshotId,
-        },
-        paths,
-      })
+      const stopped = !resolveDryRun(app.isPackaged)
+        ? await stopDatabasesInPaths(
+            collectTaskTrackedPaths({
+              ...nextTask,
+              plugins: nextTask.plugins.filter((plugin) => plugin.pluginId === payload.pluginId),
+            }),
+          )
+        : []
+      try {
+        return await beginTaskExecution({
+          task: {
+            ...nextTask,
+            snapshotId: task.snapshotId,
+          },
+          paths,
+          pluginFilter: payload.pluginId,
+        })
+      } catch (error) {
+        await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
+        throw error
+      }
     },
   )
 
@@ -638,7 +789,7 @@ export function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('dialog:pick-directory', async (_event, payload?: { defaultPath?: string }) => {
-    const result = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow() ?? undefined, {
+    const result = await showOpenDialog({
       defaultPath: payload?.defaultPath,
       properties: ['openDirectory', 'createDirectory'],
     })
@@ -647,7 +798,7 @@ export function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('dialog:pick-plugin-import', async () => {
-    const result = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow() ?? undefined, {
+    const result = await showOpenDialog({
       properties: ['openFile', 'openDirectory'],
       filters: [
         {
@@ -677,15 +828,20 @@ export function registerIpcHandlers(): void {
       // 手动快照优先复用任务缓存中的追踪路径，保证快照范围与安装过程一致。
       const cachedTask = taskCache.get(payload.taskId)
       const manualTrackedPaths = cachedTask ? collectTaskTrackedPaths(cachedTask) : []
-      const snapshot = await createSnapshot({
-        baseDir: paths.snapshotsDir,
-        taskId: payload.taskId,
-        type: 'manual',
-        label: payload.label,
-        trackedPaths: manualTrackedPaths,
-      })
-      await updateSnapshotMeta(paths.snapshotsDir, snapshot)
-      return snapshot
+      const stopped = await stopDatabasesInPaths(manualTrackedPaths)
+      try {
+        const snapshot = await createSnapshot({
+          baseDir: paths.snapshotsDir,
+          taskId: payload.taskId,
+          type: 'manual',
+          label: payload.label,
+          trackedPaths: manualTrackedPaths,
+        })
+        await updateSnapshotMeta(paths.snapshotsDir, snapshot)
+        return snapshot
+      } finally {
+        await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
+      }
     },
   )
 
@@ -767,7 +923,12 @@ export function registerIpcHandlers(): void {
     'log:write',
     async (
       _event,
-      entry: { level: LogLevel; source: string; message: string; context?: Record<string, unknown> },
+      entry: {
+        level: LogLevel
+        source: string
+        message: string
+        context?: Record<string, unknown>
+      },
     ) => {
       writeLog(entry)
     },
@@ -778,7 +939,7 @@ export function registerIpcHandlers(): void {
     const dateStr = new Date().toISOString().slice(0, 10)
     const defaultName = `envsetup-logs-${dateStr}.${ext}`
 
-    const result = await dialog.showSaveDialog(BrowserWindow.getFocusedWindow() ?? undefined, {
+    const result = await showSaveDialog({
       defaultPath: defaultName,
       filters: [
         format === 'json'

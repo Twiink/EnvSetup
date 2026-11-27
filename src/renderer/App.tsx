@@ -18,7 +18,7 @@ import type {
   TaskProgressEvent,
 } from '../main/core/contracts'
 import { DEFAULT_LOCALE, normalizeLocale, type AppLocale } from '../shared/locale'
-import { validateResolvedTemplateValues } from '../shared/templateFields'
+import { changeTemplateValue, validateResolvedTemplateValues } from '../shared/templateFields'
 import { getLocaleButtonLabel, getUiText } from './copy'
 import { BeginnerGuidePanel } from './components/BeginnerGuidePanel'
 import { OverrideForm } from './components/OverrideForm'
@@ -27,6 +27,7 @@ import { RollbackDialog } from './components/RollbackDialog'
 import { SnapshotPanel } from './components/SnapshotPanel'
 import { TaskPanel } from './components/TaskPanel'
 import { TemplatePanel } from './components/TemplatePanel'
+import { DatabasePanel } from './components/DatabasePanel'
 
 type AppView = 'workspace' | 'guide'
 
@@ -182,27 +183,9 @@ function registerTaskProgressListener(callback: (event: TaskProgressEvent) => vo
   window.envSetup.onTaskProgress?.(callback)
 }
 
-function collectInstallPathsFromTask(task?: InstallTask): string[] {
-  if (!task) {
-    return []
-  }
-
-  return [
-    ...new Set(
-      task.plugins.flatMap((plugin) => {
-        const installRootDir =
-          plugin.lastResult?.paths.installRootDir ?? plugin.params.installRootDir
-        return typeof installRootDir === 'string' && installRootDir.length > 0
-          ? [installRootDir]
-          : []
-      }),
-    ),
-  ]
-}
-
 export default function App() {
   const selectedTemplateIdRef = useRef('')
-  const activeTaskIdRef = useRef<string>()
+  const activeTaskIdRef = useRef<string | undefined>(undefined)
   const [locale, setLocale] = useState<AppLocale>(() => {
     // 语言偏好持久化在 localStorage，刷新后直接恢复。
     if (typeof window === 'undefined') {
@@ -416,7 +399,7 @@ export default function App() {
     : {}
   const canCreateTask =
     Boolean(selectedTemplate) &&
-    selectedTemplate.plugins.length > 0 &&
+    (selectedTemplate?.plugins.length ?? 0) > 0 &&
     Object.keys(validationErrors).length === 0 &&
     precheck !== undefined &&
     precheck.level !== 'block'
@@ -456,10 +439,7 @@ export default function App() {
 
   function handleChange(key: string, value: Primitive) {
     emitLog('info', 'renderer', 'form:change', { key, value })
-    setValues((currentValues) => ({
-      ...currentValues,
-      [key]: value,
-    }))
+    setValues((currentValues) => changeTemplateValue(selectedTemplate, currentValues, key, value))
     setPrecheck(undefined)
     setTask(undefined)
     setTaskProgressEvents([])
@@ -641,10 +621,20 @@ export default function App() {
 
     try {
       await window.envSetup.previewEnvChanges(changes)
-      const result = await window.envSetup.applyEnvChanges({ changes })
-      setTaskMessage(
-        `${getUiText(locale, 'applyEnvChangesSuccess')} (${result.applied.length}/${changes.length})`,
-      )
+      // 每个插件写入自己的托管块，后应用的插件不会覆盖之前插件写入的配置。
+      const result = await window.envSetup.applyEnvChanges({ changes, blockId: pluginId })
+      if (result.executionMode === 'dry_run') {
+        const targets = result.plannedTargets ?? []
+        setTaskMessage(
+          targets.length > 0
+            ? `${getUiText(locale, 'applyEnvChangesDryRun')} ${getUiText(locale, 'plannedTargetsLabel')}: ${targets.join(', ')}`
+            : getUiText(locale, 'applyEnvChangesDryRun'),
+        )
+      } else {
+        setTaskMessage(
+          `${getUiText(locale, 'applyEnvChangesSuccess')} (${result.applied.length}/${changes.length})`,
+        )
+      }
     } catch (applyError) {
       const msg = applyError instanceof Error ? applyError.message : String(applyError)
       emitLog('error', 'renderer', 'env:apply failed', { error: msg })
@@ -667,10 +657,29 @@ export default function App() {
       const cleanupTargets = detections.filter((detection) => detection.cleanupSupported)
       const cleanupResult = await window.envSetup.cleanupEnvironments(cleanupTargets)
       const cleanupErrors = cleanupResult.errors.map((entry) => entry.error)
-      setCleanupBackup({
-        snapshotId: cleanupResult.snapshotId,
-        message: cleanupResult.message,
-      })
+
+      if (cleanupResult.executionMode === 'dry_run') {
+        // 演练模式不删除任何内容，也没有备份快照，只展示计划删除的路径。
+        const plannedPaths = cleanupResult.results.flatMap(
+          (entry) => entry.plannedRemovePaths ?? [],
+        )
+        setTaskMessage(
+          plannedPaths.length > 0
+            ? `${getUiText(locale, 'cleanupDryRun')} ${getUiText(locale, 'cleanupPlannedPaths')}: ${plannedPaths.join(', ')}`
+            : getUiText(locale, 'cleanupDryRun'),
+        )
+        if (cleanupErrors.length > 0) {
+          setError(cleanupErrors.join(' | '))
+        }
+        return
+      }
+
+      if (cleanupResult.snapshotId) {
+        setCleanupBackup({
+          snapshotId: cleanupResult.snapshotId,
+          message: cleanupResult.message,
+        })
+      }
       setTaskMessage(cleanupResult.message)
 
       const nextPrecheck = await window.envSetup.runPrecheck({
@@ -823,7 +832,6 @@ export default function App() {
     try {
       const result = await window.envSetup.executeRollback({
         snapshotId,
-        installPaths: collectInstallPathsFromTask(task),
       })
       setRollbackResult(result)
       setTaskMessage(result.message)
@@ -1196,6 +1204,22 @@ export default function App() {
                 onChange={handleChange}
                 onPickDirectory={handlePickDirectory}
               />
+
+              {(selectedTemplate?.id === 'mysql-template' ||
+                selectedTemplate?.id === 'redis-template') && (
+                <DatabasePanel
+                  key={selectedTemplate.id}
+                  tool={selectedTemplate.id === 'mysql-template' ? 'mysql' : 'redis'}
+                  dataDir={String(
+                    values[
+                      selectedTemplate.id === 'mysql-template' ? 'mysql.dataDir' : 'redis.dataDir'
+                    ] ?? '',
+                  )}
+                  locale={locale}
+                  busy={busy || task?.status === 'running'}
+                  refreshKey={task?.updatedAt}
+                />
+              )}
 
               <PrecheckPanel
                 locale={locale}

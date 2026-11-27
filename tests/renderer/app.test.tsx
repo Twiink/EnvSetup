@@ -484,6 +484,8 @@ beforeEach(() => {
   })
 
   const api: EnvSetupApi = {
+    getDatabaseStatus: vi.fn(async ({ tool, dataDir }) => ({ tool, dataDir, state: 'not_installed', autoStart: false })),
+    controlDatabase: vi.fn(),
     loadBootstrap: vi.fn().mockResolvedValue({
       templates: [
         nodeTemplateFixture,
@@ -1014,6 +1016,56 @@ describe('App', () => {
     expect(await screen.findByText('当前预检项均已通过。')).toBeInTheDocument()
   })
 
+  it('shows the cleanup plan without a rollback entry in dry-run mode', async () => {
+    runPrecheck.mockResolvedValueOnce({
+      level: 'warn',
+      items: [],
+      detections: [
+        {
+          id: 'node:manager_root:NVM_DIR:/tmp/.nvm',
+          tool: 'node',
+          kind: 'manager_root',
+          path: '/tmp/.nvm',
+          source: 'NVM_DIR',
+          cleanupSupported: true,
+          cleanupPath: '/tmp/.nvm',
+          cleanupEnvKey: 'NVM_DIR',
+        },
+      ],
+      createdAt: new Date().toISOString(),
+    })
+    cleanupEnvironments.mockResolvedValueOnce({
+      executionMode: 'dry_run',
+      results: [
+        {
+          detectionId: 'node:manager_root:NVM_DIR:/tmp/.nvm',
+          removedPath: undefined,
+          message: 'Dry-run cleanup plan prepared',
+          executionMode: 'dry_run',
+          plannedRemovePaths: ['/tmp/.nvm'],
+          plannedEnvKeys: ['NVM_DIR'],
+          plannedCommands: [],
+        },
+      ],
+      errors: [],
+      message: 'Dry-run cleanup plan prepared for 1 environment(s)',
+    })
+
+    render(<App />)
+
+    await clickEnabledButton('运行预检')
+    fireEvent.click(await screen.findByRole('button', { name: '一键清理' }))
+
+    expect(
+      await screen.findByText(
+        '当前为演练模式，未删除任何内容；设置 ENVSETUP_REAL_RUN=1 后才会真正清理。 计划删除: /tmp/.nvm',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '一键回滚清理' })).not.toBeInTheDocument()
+    // 演练没有改变环境，不需要重新预检。
+    expect(runPrecheck).toHaveBeenCalledTimes(1)
+  })
+
   it('shows cleanup rollback entry and executes rollback from cleanup snapshot', async () => {
     runPrecheck
       .mockResolvedValueOnce({
@@ -1131,9 +1183,33 @@ describe('App', () => {
       ])
       expect(applyEnvChanges).toHaveBeenCalledWith({
         changes: [expect.objectContaining({ key: 'npm_config_cache', value: '/tmp/npm-cache' })],
+        blockId: 'node-env',
       })
     })
     expect(await screen.findByText('环境变更已应用。 (0/1)')).toBeInTheDocument()
+  })
+
+  it('shows the planned profile targets when env changes only run as a dry run', async () => {
+    applyEnvChanges.mockResolvedValueOnce({
+      executionMode: 'dry_run',
+      applied: [],
+      skipped: [],
+      planned: [],
+      plannedTargets: ['/Users/demo/.zshrc', '/Users/demo/.bash_profile'],
+    })
+    render(<App />)
+
+    await runPassingPrecheck()
+    await clickEnabledButton('创建任务')
+    await screen.findByText('任务状态')
+    fireEvent.click(await screen.findByRole('button', { name: '应用环境变更' }))
+
+    expect(
+      await screen.findByText(
+        '当前为演练模式，未修改任何配置；设置 ENVSETUP_REAL_RUN=1 后才会真正写入。 计划写入: /Users/demo/.zshrc, /Users/demo/.bash_profile',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/环境变更已应用/)).not.toBeInTheDocument()
   })
 
   it('imports plugin from selected zip and refreshes templates', async () => {
@@ -1172,7 +1248,6 @@ describe('App', () => {
     await waitFor(() => {
       expect(executeRollback).toHaveBeenCalledWith({
         snapshotId: 'snapshot-1',
-        installPaths: ['/tmp/toolchain'],
       })
     })
   })

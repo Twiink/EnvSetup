@@ -191,7 +191,7 @@ describe('Snapshot - Index Creation', () => {
     expect(snapshot.environment.path).toBeInstanceOf(Array)
   })
 
-  it('should skip unreadable files gracefully', async () => {
+  it('should record a nonexistent tracked file as absent', async () => {
     const snapshot = await createSnapshot({
       baseDir: testDir,
       taskId: 'task-123',
@@ -201,6 +201,21 @@ describe('Snapshot - Index Creation', () => {
 
     expect(snapshot.files['/nonexistent/file.txt']).toBeUndefined()
     expect(snapshot.metadata.fileCount).toBe(0)
+  })
+
+  it('fails instead of saving a partial snapshot when object storage cannot be written', async () => {
+    const trackedFile = join(testDir, 'valuable.txt')
+    await writeFile(trackedFile, 'keep me')
+    await writeFile(join(testDir, 'objects'), 'blocks object directory creation')
+    await expect(
+      createSnapshot({
+        baseDir: testDir,
+        taskId: 'backup-failure',
+        type: 'auto',
+        trackedPaths: [trackedFile],
+      }),
+    ).rejects.toThrow('Cannot snapshot file')
+    expect(await readFile(trackedFile, 'utf8')).toBe('keep me')
   })
 
   it('should persist snapshot to disk', async () => {
@@ -425,6 +440,7 @@ describe('Snapshot - Metadata Management', () => {
         join(homedir(), '.zshrc'),
         join(homedir(), '.bash_profile'),
         join(homedir(), '.bashrc'),
+        join(homedir(), '.profile'),
       ]
       const capturedPaths = Object.keys(snapshot.shellConfigs)
       // 所有捕获路径必须是预期路径之一

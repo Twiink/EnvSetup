@@ -96,7 +96,7 @@ describe('redis env plugin', () => {
     expect(result.commands.join('\n')).toContain('& cmd.exe /d /s /c $installCommand')
     expect(result.commands.join('\n')).toContain('/l*v "{2}"')
     expect(result.commands.join('\n')).toContain('$($msiExitCode)')
-    expect(result.commands.join('\n')).toContain('Memurai for Redis installed')
+    expect(result.commands.join('\n')).toContain('& $redisExe --version')
     expect(result.rollbackCommands?.join('\n')).toContain('DisplayName -like')
     expect(result.rollbackCommands?.join('\n')).toContain(
       'Memurai uninstall requires administrator privileges.',

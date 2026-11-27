@@ -13,6 +13,8 @@ import {
   type Page,
 } from '@playwright/test'
 
+const nativePlatform = process.platform === 'darwin' || process.platform === 'win32'
+
 test.describe.configure({ timeout: 120_000 })
 
 function resolveDevElectronExecutable(): string {
@@ -250,10 +252,13 @@ async function selectMavenTemplate(page: Page) {
 }
 
 async function waitForCreateTaskEnabled(page: Page) {
-  await page.waitForFunction(() => {
-    const button = document.querySelector('[data-testid="create-task-button"]')
-    return button instanceof HTMLButtonElement && !button.disabled
-  }, { timeout: 30_000 })
+  await page.waitForFunction(
+    () => {
+      const button = document.querySelector('[data-testid="create-task-button"]')
+      return button instanceof HTMLButtonElement && !button.disabled
+    },
+    { timeout: 30_000 },
+  )
 }
 
 async function runDryRunFlow(page: Page) {
@@ -350,7 +355,41 @@ test('app launches and shows envsetup shell', async () => {
   await app.close()
 })
 
+test('database service panel shows status and controls before installation', async ({
+  browserName: _browserName,
+}, testInfo) => {
+  const { app, page } = await launchZhApp()
+  try {
+    await selectRedisTemplate(page)
+    const panel = page.getByRole('region', { name: 'Redis 服务管理' })
+    await expect(panel.getByRole('status')).toContainText('尚未安装')
+    await expect(panel.getByRole('button', { name: '启动', exact: true })).toBeDisabled()
+    await panel.getByRole('button', { name: '刷新状态' }).click()
+    await expect(panel.getByRole('status')).toContainText('尚未安装')
+    await panel.screenshot({ path: testInfo.outputPath('database-panel.png') })
+  } finally {
+    await app.close()
+  }
+})
+
+test('unsupported hosts show a blocking platform precheck', async () => {
+  test.skip(nativePlatform, 'This assertion covers unsupported host platforms.')
+  const { app, page } = await launchZhApp()
+  try {
+    await selectNodeTemplate(page)
+    await page.getByRole('button', { name: '运行预检' }).click()
+    await expect(page.getByTestId('precheck-level-badge')).toContainText('阻塞')
+    await expect(page.getByTestId('create-task-button')).toBeDisabled()
+  } finally {
+    await app.close()
+  }
+})
+
 test('user can select template and create task', async () => {
+  test.skip(
+    !nativePlatform,
+    'Installation prechecks intentionally block unsupported host platforms.',
+  )
   const { app, page } = await launchZhApp()
 
   await selectNodeTemplate(page)
@@ -371,6 +410,7 @@ test('user can select template and create task', async () => {
 })
 
 test('user can run Node.js action flow in dev dry-run mode', async () => {
+  test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
   const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
   await selectNodeTemplate(page)
   await runDryRunFlow(page)
@@ -378,6 +418,7 @@ test('user can run Node.js action flow in dev dry-run mode', async () => {
 })
 
 test('user can run Java action flow in dev dry-run mode', async () => {
+  test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
   const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
   await selectJavaTemplate(page)
   await runDryRunFlow(page)
@@ -385,6 +426,7 @@ test('user can run Java action flow in dev dry-run mode', async () => {
 })
 
 test('user can run Python action flow in dev dry-run mode', async () => {
+  test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
   const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
   await selectPythonTemplate(page)
   await runDryRunFlow(page)
@@ -392,6 +434,7 @@ test('user can run Python action flow in dev dry-run mode', async () => {
 })
 
 test('user can run Git action flow in dev dry-run mode', async () => {
+  test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
   const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
   await selectGitTemplate(page)
   await runDryRunFlow(page)
@@ -399,6 +442,7 @@ test('user can run Git action flow in dev dry-run mode', async () => {
 })
 
 test('user can run MySQL action flow in dev dry-run mode', async () => {
+  test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
   const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
   await selectMysqlTemplate(page)
   await runDryRunFlow(page)
@@ -406,6 +450,7 @@ test('user can run MySQL action flow in dev dry-run mode', async () => {
 })
 
 test('user can run Redis action flow in dev dry-run mode', async () => {
+  test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
   const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
   await selectRedisTemplate(page)
   await runDryRunFlow(page)
@@ -413,6 +458,7 @@ test('user can run Redis action flow in dev dry-run mode', async () => {
 })
 
 test('user can run Maven action flow in dev dry-run mode', async () => {
+  test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
   const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
   await selectMavenTemplate(page)
   await runDryRunFlow(page)

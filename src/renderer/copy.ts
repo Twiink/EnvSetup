@@ -223,6 +223,14 @@ const uiText = {
     'zh-CN': '已创建清理备份，可随时一键回滚到清理前状态。',
     en: 'A cleanup backup is ready. You can roll back to the pre-cleanup state at any time.',
   },
+  cleanupDryRun: {
+    'zh-CN': '当前为演练模式，未删除任何内容；设置 ENVSETUP_REAL_RUN=1 后才会真正清理。',
+    en: 'Dry run: nothing was removed. Set ENVSETUP_REAL_RUN=1 to run the cleanup.',
+  },
+  cleanupPlannedPaths: {
+    'zh-CN': '计划删除',
+    en: 'Planned removals',
+  },
   cleanupUnavailable: {
     'zh-CN': '仅展示路径',
     en: 'Display Only',
@@ -306,6 +314,14 @@ const uiText = {
   applyEnvChangesSuccess: {
     'zh-CN': '环境变更已应用。',
     en: 'Environment changes applied.',
+  },
+  applyEnvChangesDryRun: {
+    'zh-CN': '当前为演练模式，未修改任何配置；设置 ENVSETUP_REAL_RUN=1 后才会真正写入。',
+    en: 'Dry run: no configuration was changed. Set ENVSETUP_REAL_RUN=1 to write the changes.',
+  },
+  plannedTargetsLabel: {
+    'zh-CN': '计划写入',
+    en: 'Planned targets',
   },
   snapshotTitle: {
     'zh-CN': '快照',
@@ -484,6 +500,12 @@ const precheckItemTextMap: Partial<Record<ErrorCode, LocalizedTextInput>> = {
 }
 
 const templateFieldLabelMap: Record<string, LocalizedTextInput> = {
+  'mysql.dataDir': { 'zh-CN': 'MySQL 数据目录', en: 'MySQL Data Directory' },
+  'mysql.port': { 'zh-CN': 'MySQL 本机端口', en: 'MySQL Local Port' },
+  'mysql.autoStart': { 'zh-CN': 'MySQL 登录后自动启动', en: 'Start MySQL at login' },
+  'redis.dataDir': { 'zh-CN': 'Redis 数据目录', en: 'Redis Data Directory' },
+  'redis.port': { 'zh-CN': 'Redis 本机端口', en: 'Redis Local Port' },
+  'redis.autoStart': { 'zh-CN': 'Redis 登录后自动启动', en: 'Start Redis at login' },
   'node.nodeManager': {
     'zh-CN': 'Node 管理方式',
     en: 'Node Management',
@@ -755,6 +777,10 @@ const detectedEnvironmentKindMap: Record<
 }
 
 const networkCheckToolLabelMap: Record<NetworkCheckTarget['tool'], LocalizedTextInput> = {
+  'sdkman-cli': { 'zh-CN': 'SDKMAN CLI 官方源', en: 'SDKMAN CLI Official Source' },
+  'sdkman-native': { 'zh-CN': 'SDKMAN 原生组件官方源', en: 'SDKMAN Native Official Source' },
+  mysql: { 'zh-CN': 'MySQL 官方源', en: 'MySQL Official Source' },
+  redis: { 'zh-CN': 'Redis 官方源', en: 'Redis Official Source' },
   node: {
     'zh-CN': 'Node.js 官方源',
     en: 'Node.js Official Source',

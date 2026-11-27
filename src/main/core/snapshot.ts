@@ -23,7 +23,13 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import {
+  UNIX_PROFILE_FILE_NAMES,
+  isBashProfileSourceLine,
+  removeEnvsetupBlocks,
+} from './shellProfile'
 import type { AppPlatform, ObjectRefs, Snapshot, SnapshotMeta } from './contracts'
+import { buildWindowsUserEnvScript } from './envPersistence'
 import {
   buildRemovePathCommand,
   buildCopyFileCommand,
@@ -92,8 +98,8 @@ export async function storeObject(objectsDir: string, content: Buffer): Promise<
     // 对象文件不存在时继续写入；存在则直接复用内容寻址结果。
   }
 
-  await mkdir(subDir, { recursive: true })
-  await writeFile(objectPath, content)
+  await mkdir(subDir, { recursive: true, mode: 0o700 })
+  await writeFile(objectPath, content, { mode: 0o600 })
 
   return hash
 }
@@ -244,6 +250,8 @@ export async function createSnapshot(options: {
   label?: string
   trackedPaths: string[]
 }): Promise<Snapshot> {
+  await mkdir(options.baseDir, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') await chmod(options.baseDir, 0o700)
   const objectsDir = join(options.baseDir, 'objects')
   const snapshotManifest = await loadSnapshotManifest(options.baseDir)
   const nextSnapshotManifest: SnapshotManifest = {
@@ -272,8 +280,9 @@ export async function createSnapshot(options: {
 
     try {
       targetStat = await lstat(targetPath)
-    } catch {
-      return
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
     }
 
     if (targetStat.isSymbolicLink()) {
@@ -289,8 +298,8 @@ export async function createSnapshot(options: {
           // 目标不可访问时保留默认 file 类型，至少把链接本身记录下来。
         }
         symlinks[targetPath] = { target, type }
-      } catch {
-        // 跳过不可读的符号链接
+      } catch (error) {
+        throw new Error(`Cannot snapshot symbolic link: ${targetPath}`, { cause: error })
       }
       return
     }
@@ -311,8 +320,8 @@ export async function createSnapshot(options: {
           if (nestedStat.isDirectory() || nestedStat.isFile()) {
             enqueuePath(entryPath)
           }
-        } catch {
-          // 跳过瞬时消失或不可读的条目
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
         }
       }
       return
@@ -358,8 +367,8 @@ export async function createSnapshot(options: {
         mtimeMs: targetStat.mtimeMs,
         size: targetStat.size,
       }
-    } catch {
-      // 跳过不可读文件
+    } catch (error) {
+      throw new Error(`Cannot snapshot file: ${targetPath}`, { cause: error })
     }
   }
 
@@ -381,22 +390,20 @@ export async function createSnapshot(options: {
   )
   const fileHashes = Object.values(files).map((entry) => entry.hash)
 
+  const windowsEnvironment =
+    process.platform === 'win32' ? await loadWindowsUserEnvironment() : undefined
   const environment = {
     variables: { ...process.env } as Record<string, string>,
     path: (process.env.PATH ?? '').split(delimiter),
-    userVariables:
-      process.platform === 'win32'
-        ? await loadWindowsUserEnvironment().catch(() => undefined)
-        : undefined,
+    userVariables: windowsEnvironment?.variables,
+    userVariableKinds: windowsEnvironment?.kinds,
   }
 
   // 并行捕获 shell 配置文件
   const shellConfigs: Snapshot['shellConfigs'] = {}
+  const missingShellConfigs: string[] = []
   const homeDir = homedir()
-  const configPaths =
-    process.platform === 'win32'
-      ? [join(homeDir, '.profile')]
-      : [join(homeDir, '.zshrc'), join(homeDir, '.bash_profile'), join(homeDir, '.bashrc')]
+  const configPaths = UNIX_PROFILE_FILE_NAMES.map((name) => join(homeDir, name))
 
   const shellResults = await Promise.all(
     configPaths.map(async (configPath) => {
@@ -427,8 +434,12 @@ export async function createSnapshot(options: {
           mtimeMs: configStat.mtimeMs,
           size: configStat.size,
         } as const
-      } catch {
-        return null
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          missingShellConfigs.push(configPath)
+          return null
+        }
+        throw new Error(`Cannot snapshot shell configuration: ${configPath}`, { cause: error })
       }
     }),
   )
@@ -436,7 +447,7 @@ export async function createSnapshot(options: {
   const shellHashes: string[] = []
   for (const r of shellResults) {
     if (r) {
-      shellConfigs[r.configPath] = { hash: r.hash, lines: r.lines }
+      shellConfigs[r.configPath] = { hash: r.hash, lines: r.lines, mode: r.mode }
       shellHashes.push(r.hash)
       nextSnapshotManifest.shellConfigs[r.configPath] = {
         hash: r.hash,
@@ -463,6 +474,7 @@ export async function createSnapshot(options: {
     symlinks,
     environment,
     shellConfigs,
+    missingShellConfigs,
     metadata: {
       platform: process.platform as AppPlatform,
       diskUsage: Object.values(files).reduce((sum, f) => sum + f.size, 0),
@@ -472,10 +484,11 @@ export async function createSnapshot(options: {
   }
 
   const snapshotsDir = join(options.baseDir, 'snapshots')
-  await mkdir(snapshotsDir, { recursive: true })
+  await mkdir(snapshotsDir, { recursive: true, mode: 0o700 })
   await writeFile(
     join(snapshotsDir, `snapshot-${snapshot.id}.json`),
     JSON.stringify(snapshot, null, 2),
+    { mode: 0o600 },
   )
   await saveSnapshotManifest(options.baseDir, nextSnapshotManifest)
 
@@ -608,9 +621,12 @@ export async function deleteSnapshot(baseDir: string, snapshotId: string): Promi
   })
 }
 
-async function loadWindowsUserEnvironment(): Promise<Record<string, string>> {
+async function loadWindowsUserEnvironment(): Promise<{
+  variables: Record<string, string>
+  kinds: Record<string, 'String' | 'ExpandString'>
+}> {
   if (process.platform !== 'win32') {
-    return {}
+    return { variables: {}, kinds: {} }
   }
 
   const { stdout } = await execFileAsync('powershell', [
@@ -618,21 +634,21 @@ async function loadWindowsUserEnvironment(): Promise<Record<string, string>> {
     '-ExecutionPolicy',
     'Bypass',
     '-Command',
-    "[Environment]::GetEnvironmentVariables('User') | ConvertTo-Json -Compress",
+    "$ErrorActionPreference='Stop'; $key=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment'); $values=@{}; $kinds=@{}; try { if ($key) { foreach ($name in $key.GetValueNames()) { $kind=$key.GetValueKind($name).ToString(); if ($kind -in @('String','ExpandString')) { $values[$name]=$key.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $kinds[$name]=$kind } } } } finally { if ($key) { $key.Close() } }; @{variables=$values;kinds=$kinds} | ConvertTo-Json -Compress",
   ])
 
   const trimmed = stdout.trim()
   if (!trimmed) {
-    return {}
+    throw new Error('Cannot snapshot Windows user environment: empty registry response.')
   }
 
-  const parsed = JSON.parse(trimmed) as Record<string, unknown>
-  return Object.fromEntries(
-    Object.entries(parsed).filter(
-      (entry): entry is [string, string] =>
-        typeof entry[0] === 'string' && typeof entry[1] === 'string',
-    ),
-  )
+  const parsed = JSON.parse(trimmed) as {
+    variables: Record<string, string>
+    kinds: Record<string, 'String' | 'ExpandString'>
+  }
+  if (!parsed.variables || !parsed.kinds)
+    throw new Error('Cannot snapshot Windows user environment: invalid registry response.')
+  return parsed
 }
 
 async function readFileWithElevation(targetPath: string, platform: AppPlatform): Promise<Buffer> {
@@ -880,6 +896,21 @@ export async function applySnapshot(options: ApplySnapshotOptions): Promise<Appl
       await symlink(symlinkEntry.target, symlinkPath, symlinkEntry.type)
       result.filesRestored++
     } catch (error) {
+      if (options.allowElevation && currentPlatform === 'darwin' && isPermissionError(error)) {
+        try {
+          const quoted = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
+          await executePlatformCommand(
+            `mkdir -p ${quoted(dirname(symlinkPath))} && ${buildRemovePathCommand(symlinkPath, currentPlatform)} && ln -s ${quoted(symlinkEntry.target)} ${quoted(symlinkPath)}`,
+            currentPlatform,
+            { elevated: true },
+          )
+          result.filesRestored++
+          continue
+        } catch (elevatedError) {
+          result.errors.push({ path: symlinkPath, error: String(elevatedError) })
+          continue
+        }
+      }
       result.errors.push({
         path: symlinkPath,
         error: error instanceof Error ? error.message : String(error),
@@ -988,7 +1019,9 @@ export async function restoreEnvironment(
     return restoredCount
   }
 
-  const currentUserVariables = await loadWindowsUserEnvironment().catch(() => ({}))
+  const current = await loadWindowsUserEnvironment()
+  const currentUserVariables = current.variables
+  let userEnvironmentChanged = false
   for (const key of Object.keys(currentUserVariables)) {
     if (!(key in environment.userVariables)) {
       await execFileAsync('powershell', [
@@ -999,11 +1032,13 @@ export async function restoreEnvironment(
         `[Environment]::SetEnvironmentVariable('${key.replace(/'/g, "''")}', $null, 'User')`,
       ])
       restoredCount++
+      userEnvironmentChanged = true
     }
   }
 
   for (const [key, value] of Object.entries(environment.userVariables)) {
-    if (currentUserVariables[key] === value) {
+    const kind = environment.userVariableKinds?.[key]
+    if (currentUserVariables[key] === value && (!kind || current.kinds[key] === kind)) {
       continue
     }
     await execFileAsync('powershell', [
@@ -1011,10 +1046,22 @@ export async function restoreEnvironment(
       '-ExecutionPolicy',
       'Bypass',
       '-Command',
-      `[Environment]::SetEnvironmentVariable('${key.replace(/'/g, "''")}', '${value.replace(/'/g, "''")}', 'User')`,
+      kind
+        ? `$ErrorActionPreference='Stop'; $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment'); try { $key.SetValue('${key.replace(/'/g, "''")}', '${value.replace(/'/g, "''")}', [Microsoft.Win32.RegistryValueKind]::${kind}) } finally { $key.Close() }`
+        : `[Environment]::SetEnvironmentVariable('${key.replace(/'/g, "''")}', '${value.replace(/'/g, "''")}', 'User')`,
     ])
     restoredCount++
+    userEnvironmentChanged = true
   }
+
+  if (userEnvironmentChanged)
+    await execFileAsync('powershell', [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      buildWindowsUserEnvScript([]),
+    ])
 
   return restoredCount
 }
@@ -1144,31 +1191,54 @@ export async function reconcileSnapshotState(options: {
 export async function restoreShellConfigs(
   baseDir: string,
   shellConfigs: Snapshot['shellConfigs'],
-  options: { allowElevation?: boolean; platform?: AppPlatform } = {},
+  options: { allowElevation?: boolean; platform?: AppPlatform; missingPaths?: string[] } = {},
 ): Promise<number> {
   const objectsDir = join(baseDir, 'objects')
   const currentPlatform =
     options.platform ?? ((process.platform === 'win32' ? 'win32' : 'darwin') as AppPlatform)
   let count = 0
+  const errors: string[] = []
 
   for (const [configPath, config] of Object.entries(shellConfigs)) {
     try {
       const content = await loadObject(objectsDir, config.hash)
       await mkdir(dirname(configPath), { recursive: true })
       await writeFile(configPath, content)
+      if (currentPlatform !== 'win32' && config.mode !== undefined)
+        await chmod(configPath, config.mode)
       count++
     } catch (error) {
       if (options.allowElevation && isPermissionError(error)) {
         try {
           const content = await loadObject(objectsDir, config.hash)
-          await restoreFileWithElevation(configPath, content, undefined, currentPlatform)
+          await restoreFileWithElevation(configPath, content, config.mode, currentPlatform)
           count++
-        } catch {
-          // 忽略单条失败
+        } catch (elevatedError) {
+          errors.push(`${configPath}: ${String(elevatedError)}`)
         }
-      }
+      } else errors.push(`${configPath}: ${String(error)}`)
     }
   }
+
+  for (const configPath of options.missingPaths ?? []) {
+    if (configPath in shellConfigs) continue
+    try {
+      const current = await readFile(configPath, 'utf8')
+      // 保留快照后用户自行添加的配置，只撤销本应用写入的块及登录 shell 引导行。
+      const restored = removeEnvsetupBlocks(current)
+        .split('\n')
+        .filter((line) => !isBashProfileSourceLine(line))
+        .join('\n')
+      if (!restored.trim()) await rm(configPath)
+      else if (restored !== current) await writeFile(configPath, restored)
+      count++
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+        errors.push(`${configPath}: ${String(error)}`)
+    }
+  }
+
+  if (errors.length) throw new Error(`Shell configuration restore failed:\n${errors.join('\n')}`)
 
   return count
 }

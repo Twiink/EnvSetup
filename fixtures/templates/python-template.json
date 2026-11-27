@@ -19,7 +19,7 @@
   "defaults": {
     "python.pythonManager": "conda",
     "python.pythonVersion": "3.12.10",
-    "python.installRootDir": "./.envsetup-data/toolchain",
+    "python.installRootDir": "~/miniconda3",
     "python.condaEnvName": "base"
   },
   "overrides": {

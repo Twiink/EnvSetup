@@ -26,6 +26,8 @@ import {
   detectTemplateEnvironments,
 } from '../../src/main/core/environment'
 import { applyEnvChanges } from '../../src/main/core/envPersistence'
+import { collectPluginInstallPaths } from '../../src/main/core/installTracking'
+import { inspectInstalledPackage } from '../../src/main/core/packageInstall'
 import { executeRollback } from '../../src/main/core/rollback'
 import { createSnapshot, updateSnapshotMeta } from '../../src/main/core/snapshot'
 import { createTask, executeTask } from '../../src/main/core/task'
@@ -203,6 +205,7 @@ const allRealCycleCases: RealCycleCase[] = [
         pythonManager: 'python',
         pythonVersion: pythonTestVersion,
       }),
+    expectInstallRootAfterInstall: isMac ? false : undefined,
     verifyPattern: new RegExp(`Python\\s+${escapeRegExp(pythonTestVersion)}`, 'i'),
   },
   {
@@ -395,13 +398,13 @@ const allRealCycleCases: RealCycleCase[] = [
               gitManager: 'homebrew',
               gitVersion: gitTestVersion,
             }),
-          verifyPattern: new RegExp(`git version\\s+${escapeRegExp(gitTestVersion)}`, 'i'),
+          verifyPattern: /git version\s+\d+\.\d+\.\d+/i,
           expectInstallRootAfterInstall: false,
           verifyInstalledState: async () => {
-            expect(await isHomebrewGitInstalled(gitTestVersion)).toBe(true)
+            expect(await isHomebrewGitInstalled()).toBe(true)
           },
           verifyRolledBackState: async () => {
-            expect(await isHomebrewGitInstalled(gitTestVersion)).toBe(false)
+            expect(await isHomebrewGitInstalled()).toBe(false)
           },
         } satisfies RealCycleCase,
       ]
@@ -496,12 +499,18 @@ async function pathExists(targetPath: string): Promise<boolean> {
   }
 }
 
-function collectTaskTrackedPaths(params: Record<string, string>): string[] {
+function collectTaskTrackedPaths(
+  testCase: RealCycleCase,
+  params: Record<string, string>,
+): string[] {
   return [
     ...new Set(
-      [params.installRootDir, params.npmCacheDir, params.npmGlobalPrefix].filter(
-        (value): value is string => typeof value === 'string' && value.length > 0,
-      ),
+      [
+        ...collectPluginInstallPaths(testCase.pluginId, params, platform),
+        params.installRootDir,
+        params.npmCacheDir,
+        params.npmGlobalPrefix,
+      ].filter((value): value is string => typeof value === 'string' && value.length > 0),
     ),
   ]
 }
@@ -532,7 +541,10 @@ async function runRealInstall(testCase: RealCycleCase, installRootDir: string) {
     ],
   })
 
-  const snapshot = await createPreInstallSnapshot(task.id, collectTaskTrackedPaths(params))
+  const snapshot = await createPreInstallSnapshot(
+    task.id,
+    collectTaskTrackedPaths(testCase, params),
+  )
   const result = await executeTask({
     task,
     registry: { [testCase.pluginId]: testCase.plugin },
@@ -569,7 +581,9 @@ async function assertRealInstallSucceeded(
   expect(pluginResult?.executionMode).toBe('real_run')
   expect(verifyChecks.join('\n')).toMatch(testCase.verifyPattern)
 
-  if (testCase.expectInstallRootAfterInstall === false) {
+  if (pluginResult?.context?.nativePythonExistedBefore) {
+    expect(await pathExists(pluginResult.paths.pythonDir)).toBe(true)
+  } else if (testCase.expectInstallRootAfterInstall === false) {
     expect(await pathExists(installRootDir)).toBe(false)
   } else {
     expect(await pathExists(installRootDir)).toBe(true)
@@ -583,6 +597,7 @@ async function assertRealRollbackSucceeded(
   snapshotId: string,
   installRootDir: string,
   rollbackCommands?: string[],
+  originalResult?: PluginInstallResult,
 ) {
   const rollbackResult = await executeRollback(snapshotsDir, snapshotId, [], [installRootDir], {
     rollbackCommands,
@@ -601,10 +616,16 @@ async function assertRealRollbackSucceeded(
   expect(rollbackResult.success).toBe(true)
   expect(rollbackResult.executionMode).toBe('real_run')
   if (testCase.expectInstallRootAfterInstall !== false) {
-    expect(rollbackResult.directoriesRemoved).toBe(1)
+    expect(rollbackResult.directoriesRemoved).toBeGreaterThanOrEqual(1)
   }
   expect(await pathExists(installRootDir)).toBe(false)
-  await testCase.verifyRolledBackState?.()
+  if (originalResult?.context?.packageExistedBefore) {
+    const installed = await inspectInstalledPackage(
+      testCase.tool as 'git' | 'mysql' | 'redis' | 'maven',
+      { ...testCase.buildParams(installRootDir), platform },
+    )
+    expect(installed?.version).toBe(originalResult.context.packageVersionBefore)
+  } else await testCase.verifyRolledBackState?.()
 }
 
 async function commandSucceeds(file: string, args: string[]): Promise<boolean> {
@@ -623,8 +644,8 @@ async function isHomebrewFormulaInstalled(formula: string): Promise<boolean> {
   ])
 }
 
-async function isHomebrewGitInstalled(version?: string): Promise<boolean> {
-  return isHomebrewFormulaInstalled(version ? `git@${version}` : 'git')
+async function isHomebrewGitInstalled(): Promise<boolean> {
+  return isHomebrewFormulaInstalled('git')
 }
 
 async function isScoopPackageInstalled(packageName: string): Promise<boolean> {
@@ -712,7 +733,7 @@ async function hydrateDetectionEnvironment(
 
   if (testCase.name === 'Git Homebrew') {
     try {
-      const gitFormula = params.gitVersion ? `git@${params.gitVersion}` : 'git'
+      const gitFormula = 'git'
       const { stdout } = await execFileAsync('sh', [
         '-c',
         `BREW_BIN="$(command -v brew || true)"; if [ -z "$BREW_BIN" ]; then for CANDIDATE in /opt/homebrew/bin/brew /usr/local/bin/brew; do if [ -x "$CANDIDATE" ]; then BREW_BIN="$CANDIDATE"; break; fi; done; fi; if [ -n "$BREW_BIN" ]; then "$BREW_BIN" --prefix ${gitFormula}; fi`,
@@ -847,6 +868,17 @@ function isRelevantCleanupDetection(
     return true
   }
 
+  if (testCase.name === 'Python direct' && isMac) {
+    const root = resolvePythonInstallPaths({
+      ...testCase.buildParams(installRootDir),
+      platform,
+    } as Parameters<typeof resolvePythonInstallPaths>[0]).standalonePythonDir
+    return (
+      pathBelongsToInstallRoot(detection.path, root) ||
+      pathBelongsToInstallRoot(detection.cleanupPath, root)
+    )
+  }
+
   if (testCase.name === 'Git Homebrew') {
     return isHomebrewGitPath(detection.path) || isHomebrewGitPath(detection.cleanupPath)
   }
@@ -939,6 +971,7 @@ describe.skipIf(!isRealRun)('action real cycle matrix', () => {
           snapshot.id,
           installRootDir,
           plugin.lastResult?.rollbackCommands,
+          plugin.lastResult,
         )
       },
       resolveRealCycleTimeout(testCase, 'fresh'),
@@ -946,7 +979,7 @@ describe.skipIf(!isRealRun)('action real cycle matrix', () => {
 
     it(
       'cleans an existing environment, installs successfully, then rolls back for real',
-      async () => {
+      async (context) => {
         logRealCyclePhase(testCase, 'cleanup', 'starting seeded install')
         const installRootDir = join(
           tmpDir,
@@ -966,6 +999,22 @@ describe.skipIf(!isRealRun)('action real cycle matrix', () => {
           seededPlugin.status,
           seededPlugin,
         )
+
+        if (
+          seededPlugin.lastResult?.context?.packageExistedBefore ||
+          seededPlugin.lastResult?.context?.nativePythonExistedBefore
+        ) {
+          await assertRealRollbackSucceeded(
+            testCase,
+            seededInstall.snapshot.id,
+            installRootDir,
+            seededPlugin.lastResult.rollbackCommands,
+            seededPlugin.lastResult,
+          )
+          context.skip(
+            'Preserved a pre-existing installation; destructive cleanup requires a clean native runner.',
+          )
+        }
 
         await persistUserEnvChanges(seededPlugin.lastResult?.envChanges ?? [])
         await hydrateDetectionEnvironment(testCase, seededInstall.params)
@@ -1009,7 +1058,7 @@ describe.skipIf(!isRealRun)('action real cycle matrix', () => {
         }
 
         logRealCyclePhase(testCase, 'cleanup', 'reinstalling after cleanup')
-        const { result } = await runRealInstall(testCase, installRootDir)
+        const { snapshot, result } = await runRealInstall(testCase, installRootDir)
         const plugin = result.plugins[0]
 
         logRealCyclePhase(testCase, 'cleanup', 'verifying reinstall')
@@ -1022,7 +1071,13 @@ describe.skipIf(!isRealRun)('action real cycle matrix', () => {
           plugin.status,
           plugin,
         )
-        // Full restore-to-pre-cleanup rollback is covered in action-real-rollback-matrix.test.ts.
+        await assertRealRollbackSucceeded(
+          testCase,
+          snapshot.id,
+          installRootDir,
+          plugin.lastResult?.rollbackCommands,
+          plugin.lastResult,
+        )
       },
       resolveRealCycleTimeout(testCase, 'cleanup'),
     )

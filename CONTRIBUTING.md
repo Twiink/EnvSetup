@@ -13,7 +13,3 @@
 - 如果需要清理历史中的 AI co-author，只能重写 commit message，不能改动代码内容、文件路径或最终 tree snapshot。
 - 执行历史重写前必须先做完整备份。
 - force-push 前必须验证重写前后的代码树一致。
-
-## 参考
-
-- 移除 Claude Contributors 的执行计划见 `docs/superpowers/remove-claude-contributors-plan.md`

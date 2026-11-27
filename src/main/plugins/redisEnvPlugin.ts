@@ -18,6 +18,16 @@ import type {
   TaskProgressEvent,
 } from '../core/contracts'
 import { DEFAULT_LOCALE } from '../../shared/locale'
+import { readInstalledVersion } from '../core/installedVersion'
+import { checkpointInstall } from '../core/installCheckpoint'
+import { preparePackageInstall } from '../core/packageInstall'
+import { installDatabaseService } from '../core/databaseInstall'
+import {
+  databaseServicePaths,
+  readDatabaseVersion,
+  readDatabaseService,
+  verifyDatabaseService,
+} from '../core/databaseService'
 
 const MEMURAI_LTS_RELEASES = {
   '7.4.7': {
@@ -314,7 +324,7 @@ function buildWin32DirectCommands(
     `New-Item -ItemType Directory -Force -Path ${quotePowerShell(installPaths.installRootDir)} | Out-Null`,
     `if (Test-Path ${quotePowerShell(installPaths.standaloneRedisDir)}) { Remove-Item -LiteralPath ${quotePowerShell(installPaths.standaloneRedisDir)} -Recurse -Force -ErrorAction SilentlyContinue }`,
     `${buildWindowsAdministratorCheck('Memurai setup requires administrator privileges.')}; $installDir = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.standaloneRedisDir)}); $installer = [System.IO.Path]::GetFullPath(${quotePowerShell(installerPath)}); $msiLogPath = Join-Path ([System.IO.Path]::GetTempPath()) 'envsetup-memurai-install.log'; if (Test-Path $msiLogPath) { Remove-Item -LiteralPath $msiLogPath -Force -ErrorAction SilentlyContinue }; $installCommand = ('msiexec.exe /quiet /i "{0}" INSTALLFOLDER="{1}" ADD_INSTALLFOLDER_TO_PATH=0 INSTALL_SERVICE=0 ADD_FIREWALL_RULE=0 /norestart /l*v "{2}"' -f $installer, $installDir, $msiLogPath); & cmd.exe /d /s /c $installCommand; $msiExitCode = $LASTEXITCODE; if ($msiExitCode -ne 0 -and $msiExitCode -ne 1641 -and $msiExitCode -ne 3010) { $msiLogTail = if (Test-Path $msiLogPath) { (Get-Content -LiteralPath $msiLogPath -Tail 80 | Out-String).Trim() } else { '' }; if ($msiLogTail) { throw ('Memurai install failed with exit code {0}. MSI log tail:{1}{2}' -f $msiExitCode, [System.Environment]::NewLine, $msiLogTail) }; throw "Memurai install failed with exit code $($msiExitCode)." }`,
-    `$env:REDIS_HOME = ${quotePowerShell(installPaths.standaloneRedisDir)}; $env:Path = ${quotePowerShell(installPaths.standaloneRedisDir)} + ';' + $env:Path; $redisCandidates = @((Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'memurai.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'memurai-cli.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'redis-server.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'redis-cli.exe')); $redisExe = $redisCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1; if (-not $redisExe) { throw 'Failed to locate Memurai binaries after installation.' }; Write-Output 'Memurai for Redis installed'; Write-Output $redisExe`,
+    `$env:REDIS_HOME = ${quotePowerShell(installPaths.standaloneRedisDir)}; $env:Path = ${quotePowerShell(installPaths.standaloneRedisDir)} + ';' + $env:Path; $redisCandidates = @((Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'memurai.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'memurai-cli.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'redis-server.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'redis-cli.exe')); $redisExe = $redisCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1; if (-not $redisExe) { throw 'Failed to locate Memurai binaries after installation.' }; & $redisExe --version; if ($LASTEXITCODE -ne 0) { throw 'Memurai version check failed' }`,
   ]
 }
 
@@ -368,7 +378,7 @@ function buildWin32VerifyCommands(input: RedisPluginParams): string[] {
 
   if (input.redisManager === 'redis') {
     return [
-      `$env:REDIS_HOME = ${quotePowerShell(installPaths.standaloneRedisDir)}; $env:Path = ${quotePowerShell(installPaths.standaloneRedisDir)} + ';' + $env:Path; $redisCandidates = @((Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'memurai.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'memurai-cli.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'redis-server.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'redis-cli.exe')); $redisExe = $redisCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1; if (-not $redisExe) { throw 'Failed to locate Memurai binaries.' }; Write-Output 'Memurai for Redis installed'; Write-Output $redisExe`,
+      `$env:REDIS_HOME = ${quotePowerShell(installPaths.standaloneRedisDir)}; $env:Path = ${quotePowerShell(installPaths.standaloneRedisDir)} + ';' + $env:Path; $redisCandidates = @((Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'memurai.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'memurai-cli.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'redis-server.exe'), (Join-Path ${quotePowerShell(installPaths.standaloneRedisDir)} 'redis-cli.exe')); $redisExe = $redisCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1; if (-not $redisExe) { throw 'Failed to locate Memurai binaries.' }; & $redisExe --version; if ($LASTEXITCODE -ne 0) { throw 'Memurai version check failed' }`,
     ]
   }
 
@@ -425,13 +435,11 @@ async function runCommands(
     try {
       const result =
         platform === 'win32'
-          ? await execFileAsync('powershell', [
-              '-NoProfile',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-Command',
-              command,
-            ], { signal })
+          ? await execFileAsync(
+              'powershell',
+              ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+              { signal },
+            )
           : await execFileAsync('/bin/sh', ['-c', command], { signal })
       if (result.stdout.trim()) output.push(result.stdout.trim())
       if (result.stderr.trim()) output.push(`stderr: ${result.stderr.trim()}`)
@@ -499,11 +507,12 @@ const redisEnvPlugin = {
     const installPaths = resolveRedisInstallPaths(params)
     const downloads = buildDownloadPlan(params)
     const envChanges = buildRedisEnvChanges(params)
-    const rollbackCommands = buildRollbackCommands(params)
+    let rollbackCommands = buildRollbackCommands(params)
     let commands = buildInstallCommands(params)
 
     validateOfficialDownloads(downloads)
 
+    const servicePaths = databaseServicePaths(input, 'redis')
     const logs = [
       `manager=${params.redisManager}`,
       `version=${resolveSelectedRedisVersion(params)}`,
@@ -511,30 +520,55 @@ const redisEnvPlugin = {
       `mode=${params.dryRun ? 'dry-run' : 'real-run'}`,
     ]
 
+    const packagePlan = await preparePackageInstall(
+      'redis',
+      { ...input, ...params },
+      rollbackCommands,
+    )
+    rollbackCommands = packagePlan.rollbackCommands
+    if (packagePlan.reuseExisting) {
+      commands = []
+      logs.push('Reusing the existing package without changing it.')
+    }
+    await checkpointInstall(input, { rollbackCommands, context: packagePlan.context })
+
     if (!params.dryRun) {
-      if (!params.downloadCacheDir) {
-        throw Object.assign(new Error('Download cache directory is required for real-run'), {
-          code: 'DOWNLOAD_FAILED',
+      if (!packagePlan.reuseExisting) {
+        if (!params.downloadCacheDir) {
+          throw Object.assign(new Error('Download cache directory is required for real-run'), {
+            code: 'DOWNLOAD_FAILED',
+          })
+        }
+
+        const downloadStartedAt = Date.now()
+        const resolvedDownloads = await downloadArtifacts({
+          downloads,
+          cacheDir: params.downloadCacheDir,
         })
+        logs.push(
+          ...resolvedDownloads.map(
+            (item) =>
+              `download_cache_hit=${item.cacheHit} ${item.artifact.url} localPath=${item.localPath}`,
+          ),
+        )
+        appendPhaseLog(logs, 'download', downloadStartedAt, `artifacts=${resolvedDownloads.length}`)
+
+        commands = buildInstallCommands(params, resolvedDownloads)
+        const commandStartedAt = Date.now()
+        logs.push(...(await runCommands(commands, params.platform, input.onProgress, input.signal)))
+        appendPhaseLog(logs, 'install_commands', commandStartedAt, `commands=${commands.length}`)
       }
-
-      const downloadStartedAt = Date.now()
-      const resolvedDownloads = await downloadArtifacts({
-        downloads,
-        cacheDir: params.downloadCacheDir,
-      })
-      logs.push(
-        ...resolvedDownloads.map(
-          (item) =>
-            `download_cache_hit=${item.cacheHit} ${item.artifact.url} localPath=${item.localPath}`,
-        ),
+      const service = await installDatabaseService(
+        {
+          ...params,
+          dataDir: input.dataDir,
+          port: input.port,
+          autoStart: input.autoStart,
+          signal: input.signal,
+        },
+        'redis',
       )
-      appendPhaseLog(logs, 'download', downloadStartedAt, `artifacts=${resolvedDownloads.length}`)
-
-      commands = buildInstallCommands(params, resolvedDownloads)
-      const commandStartedAt = Date.now()
-      logs.push(...(await runCommands(commands, params.platform, input.onProgress, input.signal)))
-      appendPhaseLog(logs, 'install_commands', commandStartedAt, `commands=${commands.length}`)
+      if (service) logs.push(...(await verifyDatabaseService(service, input.signal)))
     }
 
     return {
@@ -542,6 +576,7 @@ const redisEnvPlugin = {
       executionMode: params.dryRun ? 'dry_run' : 'real_run',
       version: resolveSelectedRedisVersion(params),
       paths: {
+        ...(servicePaths ? { dataDir: servicePaths.dataDir } : {}),
         installRootDir: params.installRootDir,
         redisDir: installPaths.standaloneRedisDir,
         redisBinDir: installPaths.standaloneRedisBinDir,
@@ -551,10 +586,17 @@ const redisEnvPlugin = {
       commands,
       rollbackCommands,
       logs,
-      summary: params.dryRun
-        ? 'Prepared an official-source dry-run plan for the Redis environment.'
-        : 'Completed the official-source Redis environment install commands.',
+      summary:
+        !params.dryRun && servicePaths
+          ? 'Redis started and connected (PING passed). 127.0.0.1:' +
+            servicePaths.port +
+            '\n' +
+            logs.slice(-1)[0]
+          : params.dryRun
+            ? 'Prepared an official-source dry-run plan for the Redis environment.'
+            : 'Completed the official-source Redis environment install commands.',
       context: {
+        ...packagePlan.context,
         redisManager: params.redisManager,
         redisVersion: resolveSelectedRedisVersion(params),
         ...(params.platform === 'win32' && params.redisManager === 'redis'
@@ -595,14 +637,27 @@ const redisEnvPlugin = {
       }
     }
 
+    const servicePaths = databaseServicePaths(input, 'redis')
+    if (servicePaths) {
+      const service = await readDatabaseService(servicePaths.dataDir)
+      if (!service) throw new Error('Database service was not initialized.')
+      return {
+        status: 'verified_success',
+        checks: await verifyDatabaseService(service, input.signal),
+        version: await readDatabaseVersion(service, input.signal),
+      }
+    }
+
+    const checks = await runCommands(
+      buildVerifyCommands(params),
+      params.platform,
+      input.onProgress,
+      input.signal,
+    )
     return {
       status: 'verified_success',
-      checks: await runCommands(
-        buildVerifyCommands(params),
-        params.platform,
-        input.onProgress,
-        input.signal,
-      ),
+      checks,
+      version: readInstalledVersion('redis', checks.join('\n')),
     }
   },
 }

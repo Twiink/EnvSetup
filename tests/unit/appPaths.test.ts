@@ -3,7 +3,7 @@
  */
 
 import { mkdtemp } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { stat } from 'node:fs/promises'
 
@@ -58,6 +58,21 @@ describe('getAppPaths', () => {
       if (originalOverride === undefined) {
         delete process.env.ENVSETUP_DATA_DIR
       } else {
+        process.env.ENVSETUP_DATA_DIR = originalOverride
+      }
+    }
+  })
+
+  it('falls back to a data directory under home instead of the working directory', () => {
+    const originalOverride = process.env.ENVSETUP_DATA_DIR
+    delete process.env.ENVSETUP_DATA_DIR
+
+    try {
+      const paths = getAppPaths()
+      expect(paths.rootDir).toBe(join(homedir(), '.envsetup-data'))
+      expect(paths.rootDir).not.toBe(join(process.cwd(), '.envsetup-data'))
+    } finally {
+      if (originalOverride !== undefined) {
         process.env.ENVSETUP_DATA_DIR = originalOverride
       }
     }

@@ -17,6 +17,8 @@ import type {
   TaskProgressEvent,
 } from '../core/contracts'
 import { DEFAULT_LOCALE } from '../../shared/locale'
+import { checkpointInstall } from '../core/installCheckpoint'
+import { preparePackageInstall } from '../core/packageInstall'
 
 const GIT_MACOS_INSTALLER_BASE_URL = 'https://sourceforge.net/projects/git-osx-installer/files'
 const HOMEBREW_INSTALL_URL = 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
@@ -54,8 +56,8 @@ function resolveSelectedGitVersion(input: GitPluginParams): string {
   return input.gitVersion ?? resolveDefaultGitVersion(input.platform)
 }
 
-function resolveGitHomebrewFormula(input: GitPluginParams): string {
-  return `git@${resolveSelectedGitVersion(input)}`
+function resolveGitHomebrewFormula(_input: GitPluginParams): string {
+  return 'git'
 }
 
 function resolveGitScoopPackage(_input: GitPluginParams): string {
@@ -356,8 +358,8 @@ function buildDarwinHomebrewCommands(
   const formula = resolveGitHomebrewFormula(input)
   return [
     resolvedDownloads
-      ? `${resolveBrewCommand}; if [ -z "$BREW_BIN" ]; then NONINTERACTIVE=1 /bin/bash ${quoteShell(installerPath)}; ${resolveBrewCommand}; fi; [ -n "$BREW_BIN" ] || { echo "brew not found after installation" >&2; exit 1; }; GIT_FORMULA=${quoteShell(formula)}; if ! "$BREW_BIN" list --versions "$GIT_FORMULA" >/dev/null 2>&1; then HOMEBREW_NO_AUTO_UPDATE=1 "$BREW_BIN" version-install "$GIT_FORMULA"; fi`
-      : `${resolveBrewCommand}; if [ -z "$BREW_BIN" ]; then NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL ${HOMEBREW_INSTALL_URL})"; ${resolveBrewCommand}; fi; [ -n "$BREW_BIN" ] || { echo "brew not found after installation" >&2; exit 1; }; GIT_FORMULA=${quoteShell(formula)}; if ! "$BREW_BIN" list --versions "$GIT_FORMULA" >/dev/null 2>&1; then HOMEBREW_NO_AUTO_UPDATE=1 "$BREW_BIN" version-install "$GIT_FORMULA"; fi`,
+      ? `${resolveBrewCommand}; if [ -z "$BREW_BIN" ]; then NONINTERACTIVE=1 /bin/bash ${quoteShell(installerPath)}; ${resolveBrewCommand}; fi; [ -n "$BREW_BIN" ] || { echo "brew not found after installation" >&2; exit 1; }; GIT_FORMULA=${quoteShell(formula)}; if ! "$BREW_BIN" list --versions "$GIT_FORMULA" >/dev/null 2>&1; then HOMEBREW_NO_AUTO_UPDATE=1 "$BREW_BIN" install --formula "$GIT_FORMULA"; fi`
+      : `${resolveBrewCommand}; if [ -z "$BREW_BIN" ]; then NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL ${HOMEBREW_INSTALL_URL})"; ${resolveBrewCommand}; fi; [ -n "$BREW_BIN" ] || { echo "brew not found after installation" >&2; exit 1; }; GIT_FORMULA=${quoteShell(formula)}; if ! "$BREW_BIN" list --versions "$GIT_FORMULA" >/dev/null 2>&1; then HOMEBREW_NO_AUTO_UPDATE=1 "$BREW_BIN" install --formula "$GIT_FORMULA"; fi`,
   ]
 }
 
@@ -657,7 +659,19 @@ const gitEnvPlugin = {
       `mode=${params.dryRun ? 'dry-run' : 'real-run'}`,
     ]
 
-    if (!params.dryRun) {
+    const packagePlan = await preparePackageInstall(
+      'git',
+      { ...input, ...params },
+      rollbackCommands,
+    )
+    rollbackCommands = packagePlan.rollbackCommands
+    if (packagePlan.reuseExisting) {
+      commands = []
+      logs.push('Reusing the existing package without changing it.')
+    }
+    await checkpointInstall(input, { rollbackCommands, context: packagePlan.context })
+
+    if (!params.dryRun && !packagePlan.reuseExisting) {
       if (params.gitManager === 'scoop' && params.platform === 'win32') {
         preExistingScoopRoot = await detectExistingScoopRoot()
         logs.push(
@@ -669,11 +683,10 @@ const gitEnvPlugin = {
         logs.push(
           `fresh_scoop_bootstrap_retry=${allowFreshScoopBootstrapReset ? 'enabled' : 'disabled'}`,
         )
-        rollbackCommands = [
-          buildScoopGitUninstallCommand({ removeScoopRoots: !preExistingScoopRoot }),
-        ]
+        rollbackCommands = [buildScoopGitUninstallCommand({ removeScoopRoots: false })]
       }
 
+      await checkpointInstall(input, { rollbackCommands, context: packagePlan.context })
       if (!params.downloadCacheDir) {
         throw Object.assign(new Error('Download cache directory is required for real-run'), {
           code: 'DOWNLOAD_FAILED',
@@ -721,6 +734,7 @@ const gitEnvPlugin = {
         ? 'Prepared an official-source dry-run plan for the Git environment.'
         : 'Completed the official-source Git environment install commands.',
       context: {
+        ...packagePlan.context,
         gitManager: params.gitManager,
         gitVersion: resolveSelectedGitVersion(params),
         ...(preExistingScoopRoot ? { preExistingScoopRoot } : {}),
@@ -755,14 +769,16 @@ const gitEnvPlugin = {
       }
     }
 
+    const checks = await runCommands(
+      buildVerifyCommands(params),
+      params.platform,
+      input.onProgress,
+      input.signal,
+    )
     return {
       status: 'verified_success',
-      checks: await runCommands(
-        buildVerifyCommands(params),
-        params.platform,
-        input.onProgress,
-        input.signal,
-      ),
+      checks,
+      version: checks.join('\n').match(/git version (\d+\.\d+\.\d+)/)?.[1],
     }
   },
 }

@@ -6,6 +6,24 @@ import type { Primitive, ResolvedTemplate, ResolvedTemplateField } from '../main
 import type { AppLocale } from './locale'
 import { DEFAULT_LOCALE } from './locale'
 
+export function changeTemplateValue(
+  template: ResolvedTemplate | undefined,
+  values: Record<string, Primitive>,
+  key: string,
+  value: Primitive,
+): Record<string, Primitive> {
+  const next = { ...values, [key]: value }
+  const presets = template?.managerDefaults
+  if (presets?.field === key) {
+    const previous = presets.values[String(values[key])] ?? {}
+    const selected = presets.values[String(value)] ?? {}
+    for (const [pathKey, defaultValue] of Object.entries(selected)) {
+      if (values[pathKey] === previous[pathKey] || !values[pathKey]) next[pathKey] = defaultValue
+    }
+  }
+  return next
+}
+
 export function isTemplateFieldActive(
   field: ResolvedTemplateField,
   values: Record<string, Primitive>,

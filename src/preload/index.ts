@@ -11,6 +11,8 @@ let taskProgressListener: ((event: TaskProgressEvent) => void) | undefined
 let taskProgressBridgeRegistered = false
 
 const api: EnvSetupApi = {
+  getDatabaseStatus: (payload) => ipcRenderer.invoke('database:status', payload),
+  controlDatabase: (payload) => ipcRenderer.invoke('database:control', payload),
   loadBootstrap: () => ipcRenderer.invoke('bootstrap:load'),
   listTemplates: () => ipcRenderer.invoke('template:list'),
   listNodeLtsVersions: () => ipcRenderer.invoke('node:list-lts-versions'),
@@ -27,6 +29,8 @@ const api: EnvSetupApi = {
   retryPlugin: (taskId, pluginId) => ipcRenderer.invoke('task:retry-plugin', { taskId, pluginId }),
   cleanupEnvironment: (detection) => ipcRenderer.invoke('environment:cleanup', detection),
   cleanupEnvironments: (detections) => ipcRenderer.invoke('environment:cleanup-batch', detections),
+  planCleanupEnvironments: (detections) =>
+    ipcRenderer.invoke('environment:cleanup-plan', detections),
   pickDirectory: (defaultPath) => ipcRenderer.invoke('dialog:pick-directory', { defaultPath }),
   pickPluginImportPath: () => ipcRenderer.invoke('dialog:pick-plugin-import'),
   importPluginFromPath: (pluginPath) => ipcRenderer.invoke('plugin:import', { path: pluginPath }),

@@ -3,6 +3,8 @@
  */
 
 import type { AppLocale, LocalizedTextInput } from '../../shared/locale'
+export type { AppLocale } from '../../shared/locale'
+export type { DownloadResolvedArtifact } from './download'
 
 export const SUPPORTED_PLATFORMS = ['darwin', 'win32'] as const
 
@@ -113,6 +115,8 @@ export type ResolvedTemplateField = TemplateOverrideConstraint & {
 
 export type ResolvedTemplate = TemplateManifest & {
   fields: Record<string, ResolvedTemplateField>
+  // 主进程根据平台提供管理方式对应的路径默认值，切换时保留用户自定义路径。
+  managerDefaults?: { field: string; values: Record<string, Record<string, Primitive>> }
 }
 
 export type PluginParameterDefinition = {
@@ -162,6 +166,8 @@ export type PrecheckInput = {
   networkAvailable?: boolean
   networkChecks?: NetworkCheckResult[]
   elevationRequired?: boolean
+  dependencyErrors?: string[]
+  versionErrors?: string[]
   /** 模板声明的检查项中，当前判定为失败的条目。 */
   failedTemplateChecks?: string[]
   /** Windows + SDKMAN 场景下，PATH 中缺少 Git Bash（bash.exe）。 */
@@ -183,6 +189,7 @@ export type DetectedEnvironment = {
   cleanupSupported: boolean
   cleanupPath?: string
   cleanupEnvKey?: string
+  serviceDataDir?: string
 }
 
 export type PrecheckResult = {
@@ -195,14 +202,20 @@ export type PrecheckResult = {
 
 export type CleanupEnvironmentResult = {
   detectionId?: string
+  executionMode?: 'dry_run' | 'real_run'
   message: string
   removedPath?: string
   clearedEnvKey?: string
   executedCommands?: string[]
+  plannedRemovePaths?: string[]
+  plannedEnvKeys?: string[]
+  plannedCommands?: string[]
 }
 
 export type CleanupTransactionResult = {
-  snapshotId: string
+  // dry-run 不创建快照，此时没有 snapshotId。
+  snapshotId?: string
+  executionMode?: 'dry_run' | 'real_run'
   results: CleanupEnvironmentResult[]
   errors: Array<{ path: string; error: string }>
   message: string
@@ -279,6 +292,7 @@ export type PluginInstallResult = {
 export type PluginVerifyResult = {
   status: Extract<PluginExecutionStatus, 'verified_success' | 'failed'>
   checks: string[]
+  version?: string
   error?: string
 }
 
@@ -305,12 +319,16 @@ export type PluginExecutionInput = {
   dryRun?: boolean
   locale?: AppLocale
   onProgress?: (event: TaskProgressEvent) => void
+  onInstallCheckpoint?: (result: PluginInstallResult) => Promise<void>
+  previousInstallResult?: PluginInstallResult
   signal?: AbortSignal
   [key: string]:
     | Primitive
     | undefined
     | AbortSignal
+    | PluginInstallResult
     | ((event: TaskProgressEvent) => void)
+    | ((result: PluginInstallResult) => Promise<void>)
 }
 
 export type NodePluginParams = PluginExecutionInput & {
@@ -449,19 +467,24 @@ export type Snapshot = {
       type: 'file' | 'dir' | 'junction'
     }
   }
-  // 环境变量快照
+  // 环境变量快照；名称像凭据的变量不记录
   environment: {
     variables: Record<string, string>
     path: string[]
+    // Windows 用户环境变量。记录了 userVariableKinds 时保存的是注册表原始值，%VAR% 未展开
     userVariables?: Record<string, string>
+    userVariableKinds?: Record<string, 'String' | 'ExpandString'>
   }
   // Shell 配置文件快照
   shellConfigs: {
     [configPath: string]: {
       hash: string
       lines: number
+      mode?: number
     }
   }
+  // 快照时还不存在的 shell 配置文件，回滚时清理之后新建的 EnvSetup 内容
+  missingShellConfigs?: string[]
   // 元数据
   metadata: {
     platform: AppPlatform
@@ -569,8 +592,12 @@ export type RollbackResult = {
 }
 
 export type ApplyEnvChangesResult = {
+  executionMode?: 'dry_run' | 'real_run'
   applied: EnvChange[]
   skipped: EnvChange[]
+  // dry-run 时返回计划写入的变更和配置文件，实际不做任何修改。
+  planned?: EnvChange[]
+  plannedTargets?: string[]
 }
 
 export type BootstrapData = {
@@ -639,6 +666,15 @@ export type LogExportResult = {
 }
 
 export type EnvSetupApi = {
+  getDatabaseStatus: (payload: {
+    tool: 'mysql' | 'redis'
+    dataDir: string
+  }) => Promise<import('./databaseService').DatabaseStatus>
+  controlDatabase: (payload: {
+    tool: 'mysql' | 'redis'
+    dataDir: string
+    action: 'start' | 'stop' | 'restart' | 'enable_autostart' | 'disable_autostart'
+  }) => Promise<import('./databaseService').DatabaseStatus>
   loadBootstrap: () => Promise<BootstrapData>
   listTemplates: () => Promise<ResolvedTemplate[]>
   listNodeLtsVersions: () => Promise<string[]>
@@ -665,11 +701,15 @@ export type EnvSetupApi = {
   retryPlugin: (taskId: string, pluginId: string) => Promise<InstallTask>
   cleanupEnvironment: (detection: DetectedEnvironment) => Promise<CleanupEnvironmentResult>
   cleanupEnvironments: (detections: DetectedEnvironment[]) => Promise<CleanupTransactionResult>
+  planCleanupEnvironments: (detections: DetectedEnvironment[]) => Promise<CleanupTransactionResult>
   pickDirectory: (defaultPath?: string) => Promise<string | undefined>
   pickPluginImportPath: () => Promise<string | undefined>
   importPluginFromPath: (pluginPath: string) => Promise<ImportedPluginRegistration>
   previewEnvChanges: (changes: EnvChange[]) => Promise<EnvChangesPreview>
-  applyEnvChanges: (payload: { changes: EnvChange[] }) => Promise<ApplyEnvChangesResult>
+  applyEnvChanges: (payload: {
+    changes: EnvChange[]
+    blockId?: string
+  }) => Promise<ApplyEnvChangesResult>
   // 快照管理
   listSnapshots: () => Promise<SnapshotMeta>
   createSnapshot: (payload: { taskId: string; label?: string }) => Promise<Snapshot>

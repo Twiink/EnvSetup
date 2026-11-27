@@ -2,12 +2,10 @@
  * 探测已安装工具链，并整理成渲染层可消费的环境快照。
  */
 
-import { execFile } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { delimiter, dirname, join, parse, resolve } from 'node:path'
-import { promisify } from 'node:util'
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import type {
   CleanupEnvironmentResult,
@@ -23,7 +21,25 @@ import {
   isPermissionError,
 } from './elevation'
 import { clearPersistedEnvKey } from './envPersistence'
+import {
+  isAbsolutePlatformPath,
+  isCleanupAllowedPath,
+  isProtectedSystemPath,
+} from './protectedPaths'
+import {
+  CONDA_INIT_MARKERS,
+  UNIX_PROFILE_FILE_NAMES,
+  escapeShellDoubleQuotedBody,
+  removeEmptyEnvsetupBlocks,
+  removeMarkedBlocks,
+  removeShellLines,
+} from './shellProfile'
+import { collectPluginInstallPaths } from './installTracking'
+import { readDatabaseService, stopDatabasesInPaths, removeDatabaseAutostartsInPaths } from './databaseService'
+import { nativePythonCleanup } from './nativePython'
 import { mapTemplateValuesToPluginParams } from './template'
+
+export { isCleanupAllowedPath, isProtectedSystemPath } from './protectedPaths'
 
 const SUPPORTED_ENVIRONMENT_CHECKS = new Set<EnvironmentTool>([
   'node',
@@ -34,7 +50,6 @@ const SUPPORTED_ENVIRONMENT_CHECKS = new Set<EnvironmentTool>([
   'redis',
   'maven',
 ])
-const execFileAsync = promisify(execFile)
 
 type CleanupPlan = {
   detection: DetectedEnvironment
@@ -43,9 +58,17 @@ type CleanupPlan = {
   clearEnvKeys: string[]
   commands: string[]
   profileSubstrings: string[]
+  // 整块删除的 conda init 区块所引用的 conda 根目录。
+  condaInitRoots: string[]
 }
 
-const DEFAULT_UNIX_PROFILE_TARGETS = ['.zshrc', '.bash_profile', '.bashrc', '.profile']
+// macOS 从 Finder 启动的应用只继承最小 PATH，这里补上 Homebrew 的默认目录。
+const DARWIN_EXTRA_PATH_ENTRIES = [
+  '/opt/homebrew/bin',
+  '/opt/homebrew/sbin',
+  '/usr/local/bin',
+  '/usr/local/sbin',
+]
 
 function uniqueStrings(values: Array<string | undefined>): string[] {
   return [
@@ -59,9 +82,28 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function isRootPath(targetPath: string): boolean {
-  const normalizedPath = resolve(targetPath)
-  return normalizedPath === parse(normalizedPath).root
+function lastPathSegment(targetPath: string): string {
+  return targetPath.split(/[/\\]/).filter(Boolean).pop()?.toLowerCase() ?? ''
+}
+
+function includesAnyKeyword(value: string, keywords: string[]): boolean {
+  const normalizedValue = value.toLowerCase()
+  return keywords.some((keyword) => normalizedValue.includes(keyword))
+}
+
+// 目录名带工具关键字，或目录名是版本号且上一级带关键字（如 candidates/maven/3.9.6）。
+function candidateNameMatches(candidate: string, keywords: string[]): boolean {
+  const segments = candidate.split(/[/\\]/).filter(Boolean)
+  const name = segments.at(-1) ?? ''
+  if (includesAnyKeyword(name, keywords)) {
+    return true
+  }
+
+  return /^v?\d+(?:[._-]\d+)*/.test(name) && includesAnyKeyword(segments.at(-2) ?? '', keywords)
+}
+
+function quotePosixShell(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 function isJenvShimPath(targetPath: string): boolean {
@@ -102,7 +144,17 @@ function isCondaManagedPath(targetPath: string): boolean {
   )
 }
 
-// 下面几组 infer* 函数会从可执行文件路径反推安装根目录，供预检和 cleanup 复用。
+const PYTHON_ROOT_KEYWORDS = [
+  'python',
+  'conda',
+  'venv',
+  'virtualenv',
+  'pyenv',
+  'miniforge',
+  'mambaforge',
+]
+
+// 下面几组 infer* 函数会从可执行文件路径反推安装根目录，只在目录名能看出归属时才返回。
 function inferNodeInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
@@ -174,32 +226,20 @@ function inferJavaHomeFromExecutable(executablePath: string): string | undefined
 function inferPythonInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
-  if (
-    normalizedPath.endsWith('/bin/python') ||
-    normalizedPath.endsWith('/bin/python3') ||
-    normalizedPath.endsWith('/bin/python3.12')
-  ) {
+  if (/\/bin\/python(?:\d+(?:\.\d+)?)?$/.test(normalizedPath)) {
     const candidate = dirname(dirname(normalizedPath))
-    const lowerCandidate = candidate.toLowerCase()
-    if (
-      lowerCandidate.includes('python') ||
-      lowerCandidate.includes('conda') ||
-      lowerCandidate.includes('venv') ||
-      lowerCandidate.includes('virtualenv') ||
-      lowerCandidate.includes('pyenv') ||
-      lowerCandidate.includes('anaconda')
-    ) {
+    if (includesAnyKeyword(candidate, PYTHON_ROOT_KEYWORDS)) {
       return candidate
     }
   }
 
-  if (
-    normalizedPath.toLowerCase().endsWith('\\scripts\\python.exe') ||
-    normalizedPath.toLowerCase().endsWith('\\python.exe')
-  ) {
+  const lowerPath = normalizedPath.toLowerCase()
+  if (lowerPath.endsWith('\\python.exe') && !lowerPath.includes('\\windowsapps\\')) {
     const parentDir = dirname(normalizedPath)
-    const parentName = parentDir.split(/[/\\]/).pop()?.toLowerCase() ?? ''
-    return parentName === 'scripts' ? dirname(parentDir) : parentDir
+    const candidate = lastPathSegment(parentDir) === 'scripts' ? dirname(parentDir) : parentDir
+    if (includesAnyKeyword(candidate, PYTHON_ROOT_KEYWORDS)) {
+      return candidate
+    }
   }
 
   return undefined
@@ -210,8 +250,7 @@ function inferGitInstallRootFromExecutable(executablePath: string): string | und
 
   if (normalizedPath.endsWith('/bin/git')) {
     const candidate = dirname(dirname(normalizedPath))
-    const lowerCandidate = candidate.toLowerCase()
-    if (lowerCandidate.includes('git') || normalizedPath.includes('/git/')) {
+    if (candidateNameMatches(candidate, ['git'])) {
       return candidate
     }
   }
@@ -221,8 +260,7 @@ function inferGitInstallRootFromExecutable(executablePath: string): string | und
     normalizedPath.toLowerCase().endsWith('\\bin\\git.exe')
   ) {
     const candidate = dirname(dirname(normalizedPath))
-    const lowerCandidate = candidate.toLowerCase()
-    if (lowerCandidate.includes('git') || normalizedPath.toLowerCase().includes('\\git\\')) {
+    if (candidateNameMatches(candidate, ['git'])) {
       return candidate
     }
   }
@@ -233,15 +271,17 @@ function inferGitInstallRootFromExecutable(executablePath: string): string | und
 function inferMysqlInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
-  if (normalizedPath.endsWith('/bin/mysql') || normalizedPath.endsWith('/bin/mysqld')) {
-    return dirname(dirname(normalizedPath))
-  }
-
+  const lowerPath = normalizedPath.toLowerCase()
   if (
-    normalizedPath.toLowerCase().endsWith('\\bin\\mysql.exe') ||
-    normalizedPath.toLowerCase().endsWith('\\bin\\mysqld.exe')
+    lowerPath.endsWith('/bin/mysql') ||
+    lowerPath.endsWith('/bin/mysqld') ||
+    lowerPath.endsWith('\\bin\\mysql.exe') ||
+    lowerPath.endsWith('\\bin\\mysqld.exe')
   ) {
-    return dirname(dirname(normalizedPath))
+    const candidate = dirname(dirname(normalizedPath))
+    if (candidateNameMatches(candidate, ['mysql', 'mariadb', 'percona'])) {
+      return candidate
+    }
   }
 
   return undefined
@@ -250,31 +290,34 @@ function inferMysqlInstallRootFromExecutable(executablePath: string): string | u
 function inferRedisInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
-  if (
-    normalizedPath.endsWith('/bin/redis-server') ||
-    normalizedPath.endsWith('/bin/redis-cli') ||
-    normalizedPath.endsWith('/src/redis-server') ||
-    normalizedPath.endsWith('/src/redis-cli')
-  ) {
-    return dirname(dirname(normalizedPath))
-  }
+  const lowerPath = normalizedPath.toLowerCase()
+  const redisKeywords = ['redis', 'memurai', 'valkey']
 
   if (
-    normalizedPath.toLowerCase().endsWith('\\bin\\redis-server.exe') ||
-    normalizedPath.toLowerCase().endsWith('\\bin\\redis-cli.exe')
+    lowerPath.endsWith('/bin/redis-server') ||
+    lowerPath.endsWith('/bin/redis-cli') ||
+    lowerPath.endsWith('/src/redis-server') ||
+    lowerPath.endsWith('/src/redis-cli') ||
+    lowerPath.endsWith('\\bin\\redis-server.exe') ||
+    lowerPath.endsWith('\\bin\\redis-cli.exe')
   ) {
-    return dirname(dirname(normalizedPath))
+    const candidate = dirname(dirname(normalizedPath))
+    if (candidateNameMatches(candidate, redisKeywords)) {
+      return candidate
+    }
   }
 
-  const parentDir = dirname(normalizedPath)
-  const fileName = normalizedPath.split(/[/\\]/).pop()?.toLowerCase() ?? ''
+  const fileName = lastPathSegment(normalizedPath)
   if (
     fileName === 'redis-server.exe' ||
     fileName === 'redis-cli.exe' ||
     fileName === 'memurai.exe' ||
     fileName === 'memurai-cli.exe'
   ) {
-    return parentDir
+    const parentDir = dirname(normalizedPath)
+    if (candidateNameMatches(parentDir, redisKeywords)) {
+      return parentDir
+    }
   }
 
   return undefined
@@ -310,12 +353,16 @@ async function resolveMemuraiRedisRoot(targetPath: string): Promise<string | und
 function inferMavenInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
-  if (normalizedPath.endsWith('/bin/mvn') || normalizedPath.endsWith('/bin/mvn.cmd')) {
-    return dirname(dirname(normalizedPath))
-  }
-
-  if (normalizedPath.toLowerCase().endsWith('\\bin\\mvn.cmd')) {
-    return dirname(dirname(normalizedPath))
+  const lowerPath = normalizedPath.toLowerCase()
+  if (
+    lowerPath.endsWith('/bin/mvn') ||
+    lowerPath.endsWith('/bin/mvn.cmd') ||
+    lowerPath.endsWith('\\bin\\mvn.cmd')
+  ) {
+    const candidate = dirname(dirname(normalizedPath))
+    if (candidateNameMatches(candidate, ['maven', 'mvn'])) {
+      return candidate
+    }
   }
 
   return undefined
@@ -333,42 +380,6 @@ function buildNvmRootCandidate(): string {
   return join(homedir(), '.nvm')
 }
 
-function isHomebrewFormulaExecutable(targetPath: string, binaryNames: string[]): boolean {
-  if (process.platform !== 'darwin') {
-    return false
-  }
-
-  const normalizedPath = resolve(targetPath)
-  return binaryNames.some((binaryName) => {
-    const binarySuffix = `/bin/${binaryName}`
-    return (
-      normalizedPath === `/opt/homebrew/bin/${binaryName}` ||
-      normalizedPath === `/usr/local/bin/${binaryName}` ||
-      normalizedPath.endsWith(binarySuffix) ||
-      normalizedPath.includes(`/Cellar/`) ||
-      normalizedPath.includes('/Homebrew/Cellar/') ||
-      normalizedPath.includes('/homebrew/opt/') ||
-      normalizedPath.includes('/usr/local/opt/')
-    )
-  })
-}
-
-function isHomebrewGitExecutable(targetPath: string): boolean {
-  return isHomebrewFormulaExecutable(targetPath, ['git'])
-}
-
-function isHomebrewMysqlExecutable(targetPath: string): boolean {
-  return isHomebrewFormulaExecutable(targetPath, ['mysql', 'mysqld'])
-}
-
-function isHomebrewRedisExecutable(targetPath: string): boolean {
-  return isHomebrewFormulaExecutable(targetPath, ['redis-server', 'redis-cli'])
-}
-
-function isHomebrewMavenExecutable(targetPath: string): boolean {
-  return isHomebrewFormulaExecutable(targetPath, ['mvn'])
-}
-
 function isScoopManagedPath(targetPath: string): boolean {
   if (process.platform !== 'win32') {
     return false
@@ -384,70 +395,37 @@ function isNestedCondaEnv(targetPath: string): boolean {
     : normalizedPath.includes('/envs/')
 }
 
-async function resolveHomebrewGitPrefix(executablePath: string): Promise<string | undefined> {
-  return resolveHomebrewFormulaPrefix('git', executablePath, ['git'])
+type HomebrewKeg = {
+  prefix: string
+  formula: string
+  kegDir: string
 }
 
-async function resolveHomebrewMysqlPrefix(executablePath: string): Promise<string | undefined> {
-  return resolveHomebrewFormulaPrefix('mysql', executablePath, ['mysql', 'mysqld'])
-}
+const HOMEBREW_KNOWN_PREFIXES = ['/opt/homebrew', '/usr/local', '/usr/local/Homebrew']
+const HOMEBREW_FORMULA_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]*(?:@[A-Za-z0-9._+-]+)?$/
 
-async function resolveHomebrewRedisPrefix(executablePath: string): Promise<string | undefined> {
-  return resolveHomebrewFormulaPrefix('redis', executablePath, ['redis-server', 'redis-cli'])
-}
-
-async function resolveHomebrewMavenPrefix(executablePath: string): Promise<string | undefined> {
-  return resolveHomebrewFormulaPrefix('maven', executablePath, ['mvn'])
-}
-
-async function resolveHomebrewFormulaPrefix(
-  formula: string,
-  executablePath: string,
-  binaryNames: string[],
-): Promise<string | undefined> {
-  try {
-    const realExecutablePath = await realpath(executablePath)
-    const normalizedPath = resolve(realExecutablePath)
-    for (const binaryName of binaryNames) {
-      const binSuffix = `${process.platform === 'win32' ? '\\' : '/'}bin${process.platform === 'win32' ? '\\' : '/'}${binaryName}`
-      if (normalizedPath.endsWith(binSuffix)) {
-        return normalizedPath.slice(0, -binSuffix.length)
-      }
-    }
-  } catch {
-    // 回退到 brew 查询
-  }
-
-  try {
-    const { stdout } = await execFileAsync('/bin/sh', [
-      '-c',
-      `BREW_BIN="$(command -v brew || true)"; if [ -z "$BREW_BIN" ]; then for CANDIDATE in /opt/homebrew/bin/brew /usr/local/bin/brew; do if [ -x "$CANDIDATE" ]; then BREW_BIN="$CANDIDATE"; break; fi; done; fi; if [ -n "$BREW_BIN" ]; then "$BREW_BIN" list --versions ${formula} >/dev/null 2>&1 && "$BREW_BIN" --prefix ${formula}; fi`,
-    ])
-    const prefix = stdout.trim()
-    return prefix.length > 0 ? prefix : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function escapeForRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function extractHomebrewFormulaToken(
-  targetPath: string | undefined,
-  formula: string,
-): string | undefined {
-  if (!targetPath) {
+// 只认 <prefix>/Cellar/<formula>/<version>/... 布局，/usr/bin/git、~/bin/mvn 这类路径不算 Homebrew 安装。
+async function resolveHomebrewKeg(targetPath: string): Promise<HomebrewKeg | undefined> {
+  if (process.platform !== 'darwin') {
     return undefined
   }
 
-  const normalizedPath = resolve(targetPath)
-  const pattern = new RegExp(
-    `/(?:opt|Cellar)/(${escapeForRegex(formula)}(?:@\\d+(?:\\.\\d+)+)?)(?:/|$)`,
-  )
-  const match = normalizedPath.match(pattern)
-  return match?.[1]
+  const match = resolve(targetPath).match(/^(\/.+?)\/Cellar\/([^/]+)\/([^/]+)(?:\/|$)/)
+  if (!match) {
+    return undefined
+  }
+
+  const [, prefix, formula, version] = match
+  if (!HOMEBREW_FORMULA_PATTERN.test(formula) || version === '.' || version === '..') {
+    return undefined
+  }
+
+  const knownPrefixes = uniqueStrings([...HOMEBREW_KNOWN_PREFIXES, process.env.HOMEBREW_PREFIX])
+  if (!knownPrefixes.includes(prefix) && !(await pathExists(join(prefix, 'bin', 'brew')))) {
+    return undefined
+  }
+
+  return { prefix, formula, kegDir: join(prefix, 'Cellar', formula, version) }
 }
 
 function resolveScoopPackagePath(scoopRoot: string, packageName: string): string {
@@ -470,8 +448,15 @@ function resolveSdkmanJavaPath(sdkmanPath: string): string {
     : join(normalizedPath, 'candidates', 'java')
 }
 
-function buildHomebrewFormulaCleanupCommand(formula: string): string {
-  return `BREW_BIN="$(command -v brew || true)"; if [ -z "$BREW_BIN" ]; then for CANDIDATE in /opt/homebrew/bin/brew /usr/local/bin/brew; do if [ -x "$CANDIDATE" ]; then BREW_BIN="$CANDIDATE"; break; fi; done; fi; if [ -n "$BREW_BIN" ]; then "$BREW_BIN" list --versions ${formula} >/dev/null 2>&1 && HOMEBREW_NO_AUTO_UPDATE=1 "$BREW_BIN" uninstall --formula ${formula} || true; fi`
+// 卸载失败时命令返回非零，清理流程随之中止，不再手动删除 keg，避免破坏依赖它的其他 formula。
+function buildHomebrewFormulaCleanupCommand(keg: HomebrewKeg): string {
+  const formula = quotePosixShell(keg.formula)
+  return [
+    `BREW_BIN=${quotePosixShell(join(keg.prefix, 'bin', 'brew'))}`,
+    'if [ ! -x "$BREW_BIN" ]; then BREW_BIN="$(command -v brew || true)"; fi',
+    'if [ -z "$BREW_BIN" ]; then echo \'Homebrew executable not found.\' >&2; exit 1; fi',
+    `if "$BREW_BIN" list --versions ${formula} >/dev/null 2>&1; then HOMEBREW_NO_AUTO_UPDATE=1 "$BREW_BIN" uninstall --formula ${formula}; fi`,
+  ].join('; ')
 }
 
 function buildResolveScoopCommand(): string {
@@ -592,7 +577,8 @@ function buildScoopMavenCleanupCommand(): string {
 function buildCondaEnvCleanupCommand(cleanupPath: string): string {
   if (process.platform === 'win32') {
     const windowsPath = cleanupPath.replace(/'/g, "''")
-    const parentPath = resolve(cleanupPath, '..').replace(/'/g, "''")
+    // <conda 根目录>\envs\<name> 的 conda.exe 在两级上方。
+    const parentPath = resolve(cleanupPath, '..', '..').replace(/'/g, "''")
     return [
       `$paths = @('${windowsPath}\\Scripts\\conda.exe', '${parentPath}\\Scripts\\conda.exe')`,
       '$conda = $paths | Where-Object { Test-Path $_ } | Select-Object -First 1',
@@ -601,7 +587,7 @@ function buildCondaEnvCleanupCommand(cleanupPath: string): string {
   }
 
   const quotedPath = cleanupPath.replace(/'/g, `'\\''`)
-  const parentPath = resolve(cleanupPath, '..').replace(/'/g, `'\\''`)
+  const parentPath = resolve(cleanupPath, '..', '..').replace(/'/g, `'\\''`)
   return `for CONDA_BIN in '${quotedPath}/bin/conda' '${parentPath}/bin/conda'; do if [ -x "$CONDA_BIN" ]; then "$CONDA_BIN" env remove -y --prefix '${quotedPath}' >/dev/null 2>&1 || true; break; fi; done`
 }
 
@@ -631,16 +617,22 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
   const clearEnvKeys = uniqueStrings([detection.cleanupEnvKey])
   const commands: string[] = []
   const profileSubstrings: string[] = []
+  const condaInitRoots: string[] = []
   const resolvedCleanupPath =
     (await resolveExistingRealPath(detection.cleanupPath ?? detection.path)) ??
     detection.cleanupPath ??
     detection.path
 
+  // 受保护路径不会被删除，也就不需要进快照；否则 npm_config_prefix=$HOME 这类配置会把整个主目录拷进快照。
   const addTrackedPaths = (...paths: Array<string | undefined>) => {
-    trackedPaths.push(...uniqueStrings(paths))
+    trackedPaths.push(...uniqueStrings(paths.filter((path) => path && isCleanupAllowedPath(path))))
   }
   const addRemovePaths = (...paths: Array<string | undefined>) => {
     removePaths.push(...uniqueStrings(paths.filter((path) => path && isCleanupAllowedPath(path))))
+  }
+  // 推断出的安装根目录受保护时，退回到下一个候选（通常是可执行文件本身）。
+  const addFirstRemovablePath = (...paths: Array<string | undefined>) => {
+    addRemovePaths(paths.find((path) => path && isCleanupAllowedPath(path)))
   }
   const addEnvKeys = (...keys: Array<string | undefined>) => {
     clearEnvKeys.push(...uniqueStrings(keys))
@@ -652,7 +644,35 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
     profileSubstrings.push(...uniqueStrings(substrings))
   }
 
+  const buildPlan = (): CleanupPlan => ({
+    detection,
+    trackedPaths: uniqueStrings(trackedPaths),
+    removePaths: uniqueStrings(removePaths),
+    clearEnvKeys: uniqueStrings(clearEnvKeys),
+    commands: uniqueStrings(commands),
+    profileSubstrings: uniqueStrings(profileSubstrings),
+    condaInitRoots: uniqueStrings(condaInitRoots),
+  })
+
   addTrackedPaths(resolvedCleanupPath)
+  if (detection.serviceDataDir) {
+    addTrackedPaths(detection.serviceDataDir)
+    addRemovePaths(detection.serviceDataDir)
+  }
+
+  if (detection.source.endsWith('.dataDir')) {
+    addRemovePaths(resolvedCleanupPath)
+    return buildPlan()
+  }
+
+  // Homebrew 安装交给 brew uninstall，不直接删除 Cellar 里的文件。
+  const homebrewKeg = await resolveHomebrewKeg(resolvedCleanupPath)
+  if (homebrewKeg) {
+    addTrackedPaths(homebrewKeg.kegDir)
+    addCommands(buildHomebrewFormulaCleanupCommand(homebrewKeg))
+    addProfileSubstrings(homebrewKeg.kegDir, join(homebrewKeg.prefix, 'opt', homebrewKeg.formula))
+    return buildPlan()
+  }
 
   if (detection.tool === 'node') {
     if (
@@ -675,7 +695,7 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
     } else {
       const nodeRoot = inferNodeInstallRootFromExecutable(resolvedCleanupPath)
       addTrackedPaths(nodeRoot)
-      addRemovePaths(nodeRoot ?? resolvedCleanupPath)
+      addFirstRemovablePath(nodeRoot, resolvedCleanupPath)
       addEnvKeys('npm_config_prefix')
       addProfileSubstrings(nodeRoot, resolvedCleanupPath)
     }
@@ -683,14 +703,15 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
 
   if (detection.tool === 'java') {
     if (detection.source === 'SDKMAN_DIR' || isSdkmanManagedPath(resolvedCleanupPath)) {
-      const sdkmanRoot = await firstExistingPath(
-        process.env.SDKMAN_DIR,
-        await resolvePersistedEnvValue('SDKMAN_DIR'),
-      )
-      const javaCandidatesDir = sdkmanRoot ? resolveSdkmanJavaPath(sdkmanRoot) : undefined
+      const normalizedSdkPath = resolvedCleanupPath.replace(/\\/g, '/')
+      const candidatesIndex = normalizedSdkPath.indexOf('/candidates/')
+      const sdkmanRootCandidate =
+        candidatesIndex >= 0 ? resolvedCleanupPath.slice(0, candidatesIndex) : resolvedCleanupPath
+      const javaCandidatesDir = await firstExistingPath(resolveSdkmanJavaPath(sdkmanRootCandidate))
+      const sdkmanRoot = javaCandidatesDir ? sdkmanRootCandidate : undefined
       const javaHome = inferJavaHomeFromExecutable(resolvedCleanupPath)
       addTrackedPaths(javaCandidatesDir, javaHome)
-      addRemovePaths(javaCandidatesDir, javaHome, resolvedCleanupPath)
+      addRemovePaths(javaCandidatesDir ?? resolvedCleanupPath, javaHome)
       addEnvKeys('SDKMAN_DIR', 'JAVA_HOME')
       addProfileSubstrings('sdkman-init.sh', sdkmanRoot, javaCandidatesDir, javaHome)
     } else if (detection.source === 'JAVA_HOME') {
@@ -714,13 +735,22 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
     } else {
       const javaHome = inferJavaHomeFromExecutable(resolvedCleanupPath)
       addTrackedPaths(javaHome)
-      addRemovePaths(javaHome ?? resolvedCleanupPath)
+      addFirstRemovablePath(javaHome, resolvedCleanupPath)
       addEnvKeys('JAVA_HOME')
       addProfileSubstrings(javaHome, resolvedCleanupPath)
     }
   }
 
   if (detection.tool === 'python') {
+    const root = detection.kind === 'managed_root' ? resolvedCleanupPath : inferPythonInstallRootFromExecutable(resolvedCleanupPath)
+    const native = root ? await nativePythonCleanup(root) : undefined
+    if (native && root) {
+      addTrackedPaths(root, ...native.links)
+      addRemovePaths(root, ...native.links)
+      addCommands(...native.commands)
+      addProfileSubstrings(root)
+      return buildPlan()
+    }
     if (isPyenvShimPath(resolvedCleanupPath)) {
       const pyenvRoot = await firstExistingPath(
         process.env.PYENV_ROOT,
@@ -743,17 +773,20 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
         detection.source === 'CONDA_PREFIX'
           ? resolvedCleanupPath
           : inferPythonInstallRootFromExecutable(resolvedCleanupPath)
-      if (pythonRoot && isNestedCondaEnv(pythonRoot)) {
-        addCommands(buildCondaEnvCleanupCommand(pythonRoot))
-      }
       addTrackedPaths(pythonRoot)
-      addRemovePaths(pythonRoot ?? resolvedCleanupPath)
+      addFirstRemovablePath(pythonRoot, resolvedCleanupPath)
       addEnvKeys('CONDA_PREFIX', 'VIRTUAL_ENV')
-      addProfileSubstrings('conda shell', pythonRoot, 'miniconda', 'anaconda')
+      addProfileSubstrings(pythonRoot ?? resolvedCleanupPath)
+      if (pythonRoot && isNestedCondaEnv(pythonRoot)) {
+        // 只删除这个 env，conda 本体和 conda init 区块保持不变。
+        addCommands(buildCondaEnvCleanupCommand(pythonRoot))
+      } else if (pythonRoot) {
+        condaInitRoots.push(pythonRoot)
+      }
     } else {
       const pythonRoot = inferPythonInstallRootFromExecutable(resolvedCleanupPath)
       addTrackedPaths(pythonRoot)
-      addRemovePaths(pythonRoot ?? resolvedCleanupPath)
+      addFirstRemovablePath(pythonRoot, resolvedCleanupPath)
       addEnvKeys('VIRTUAL_ENV')
       addProfileSubstrings(pythonRoot, resolvedCleanupPath)
     }
@@ -772,19 +805,10 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
       addCommands(buildScoopGitCleanupCommand())
       addEnvKeys('SCOOP', 'GIT_HOME')
       addProfileSubstrings(scoopRoot, scoopGitPath)
-    } else if (isHomebrewGitExecutable(resolvedCleanupPath)) {
-      const homebrewGitPrefix = await resolveHomebrewGitPrefix(resolvedCleanupPath)
-      const gitFormula =
-        extractHomebrewFormulaToken(homebrewGitPrefix, 'git') ??
-        extractHomebrewFormulaToken(resolvedCleanupPath, 'git') ??
-        'git'
-      addTrackedPaths(homebrewGitPrefix)
-      addRemovePaths(homebrewGitPrefix, resolvedCleanupPath)
-      addCommands(buildHomebrewFormulaCleanupCommand(gitFormula))
     } else {
       const gitRoot = inferGitInstallRootFromExecutable(resolvedCleanupPath)
       addTrackedPaths(gitRoot)
-      addRemovePaths(gitRoot ?? resolvedCleanupPath)
+      addFirstRemovablePath(gitRoot, resolvedCleanupPath)
       addEnvKeys('GIT_HOME')
       addProfileSubstrings(gitRoot, resolvedCleanupPath)
     }
@@ -808,19 +832,10 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
       addRemovePaths(scoopMysqlPath, resolvedCleanupPath)
       addCommands(buildScoopMysqlCleanupCommand())
       addProfileSubstrings(scoopRoot, scoopMysqlPath)
-    } else if (isHomebrewMysqlExecutable(resolvedCleanupPath)) {
-      const mysqlPrefix = await resolveHomebrewMysqlPrefix(resolvedCleanupPath)
-      const mysqlFormula =
-        extractHomebrewFormulaToken(mysqlPrefix, 'mysql') ??
-        extractHomebrewFormulaToken(resolvedCleanupPath, 'mysql') ??
-        'mysql'
-      addTrackedPaths(mysqlPrefix)
-      addRemovePaths(mysqlPrefix, resolvedCleanupPath)
-      addCommands(buildHomebrewFormulaCleanupCommand(mysqlFormula))
     } else {
       const mysqlRoot = inferMysqlInstallRootFromExecutable(resolvedCleanupPath)
       addTrackedPaths(mysqlRoot)
-      addRemovePaths(mysqlRoot ?? resolvedCleanupPath)
+      addFirstRemovablePath(mysqlRoot, resolvedCleanupPath)
       addEnvKeys('MYSQL_HOME')
       addProfileSubstrings(mysqlRoot, resolvedCleanupPath)
     }
@@ -858,19 +873,10 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
       addRemovePaths(scoopRedisPath, resolvedCleanupPath)
       addCommands(buildScoopRedisCleanupCommand())
       addProfileSubstrings(scoopRoot, scoopRedisPath)
-    } else if (isHomebrewRedisExecutable(resolvedCleanupPath)) {
-      const redisPrefix = await resolveHomebrewRedisPrefix(resolvedCleanupPath)
-      const redisFormula =
-        extractHomebrewFormulaToken(redisPrefix, 'redis') ??
-        extractHomebrewFormulaToken(resolvedCleanupPath, 'redis') ??
-        'redis'
-      addTrackedPaths(redisPrefix)
-      addRemovePaths(redisPrefix, resolvedCleanupPath)
-      addCommands(buildHomebrewFormulaCleanupCommand(redisFormula))
     } else {
       const redisRoot = inferRedisInstallRootFromExecutable(resolvedCleanupPath)
       addTrackedPaths(redisRoot)
-      addRemovePaths(redisRoot ?? resolvedCleanupPath)
+      addFirstRemovablePath(redisRoot, resolvedCleanupPath)
       addEnvKeys('REDIS_HOME')
       addProfileSubstrings(redisRoot, resolvedCleanupPath)
     }
@@ -894,32 +900,16 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
       addRemovePaths(scoopMavenPath, resolvedCleanupPath)
       addCommands(buildScoopMavenCleanupCommand())
       addProfileSubstrings(scoopRoot, scoopMavenPath)
-    } else if (isHomebrewMavenExecutable(resolvedCleanupPath)) {
-      const mavenPrefix = await resolveHomebrewMavenPrefix(resolvedCleanupPath)
-      const mavenFormula =
-        extractHomebrewFormulaToken(mavenPrefix, 'maven') ??
-        extractHomebrewFormulaToken(resolvedCleanupPath, 'maven') ??
-        'maven'
-      addTrackedPaths(mavenPrefix)
-      addRemovePaths(mavenPrefix, resolvedCleanupPath)
-      addCommands(buildHomebrewFormulaCleanupCommand(mavenFormula))
     } else {
       const mavenRoot = inferMavenInstallRootFromExecutable(resolvedCleanupPath)
       addTrackedPaths(mavenRoot)
-      addRemovePaths(mavenRoot ?? resolvedCleanupPath)
+      addFirstRemovablePath(mavenRoot, resolvedCleanupPath)
       addEnvKeys('MAVEN_HOME', 'M2_HOME')
       addProfileSubstrings(mavenRoot, resolvedCleanupPath)
     }
   }
 
-  return {
-    detection,
-    trackedPaths: uniqueStrings(trackedPaths),
-    removePaths: uniqueStrings(removePaths),
-    clearEnvKeys: uniqueStrings(clearEnvKeys),
-    commands: uniqueStrings(commands),
-    profileSubstrings: uniqueStrings(profileSubstrings),
-  }
+  return buildPlan()
 }
 
 async function pathExists(targetPath: string): Promise<boolean> {
@@ -931,9 +921,11 @@ async function pathExists(targetPath: string): Promise<boolean> {
   }
 }
 
-async function firstExistingPath(...candidatePaths: string[]): Promise<string | undefined> {
+async function firstExistingPath(
+  ...candidatePaths: Array<string | undefined>
+): Promise<string | undefined> {
   for (const candidatePath of candidatePaths) {
-    if (await pathExists(candidatePath)) {
+    if (candidatePath && (await pathExists(candidatePath))) {
       return candidatePath
     }
   }
@@ -942,7 +934,7 @@ async function firstExistingPath(...candidatePaths: string[]): Promise<string | 
 }
 
 async function listUnixProfilePaths(): Promise<string[]> {
-  return DEFAULT_UNIX_PROFILE_TARGETS.map((target) => join(homedir(), target))
+  return UNIX_PROFILE_FILE_NAMES.map((target) => join(homedir(), target))
 }
 
 async function resolvePersistedEnvValue(key: string): Promise<string | undefined> {
@@ -951,18 +943,16 @@ async function resolvePersistedEnvValue(key: string): Promise<string | undefined
   }
 
   const profilePaths = await listUnixProfilePaths()
-  const exportRegex = new RegExp(
-    `^\\s*(?:export\\s+)?${escapeRegExp(key)}\\s*=\\s*["']?([^"'\\n]+)["']?\\s*$`,
-    'm',
-  )
+  const exportRegex = new RegExp(`^\\s*(?:export\\s+)?${escapeRegExp(key)}\\s*=(.*)$`, 'gm')
 
   for (const profilePath of profilePaths) {
     try {
       const content = await readFile(profilePath, 'utf8')
-      const matches = content.matchAll(new RegExp(exportRegex.source, 'gm'))
-      const values = [...matches]
+      const values = [...content.matchAll(exportRegex)]
+        .map((match) => parseShellAssignedValue(match[1]))
+        .filter((value): value is string => value !== undefined && value.length > 0)
       if (values.length > 0) {
-        return values.at(-1)?.[1]?.trim()
+        return values.at(-1)
       }
     } catch {
       continue
@@ -972,18 +962,138 @@ async function resolvePersistedEnvValue(key: string): Promise<string | undefined
   return undefined
 }
 
-async function clearUnixProfileSubstrings(substrings: string[]): Promise<void> {
-  if (substrings.length === 0 || process.platform === 'win32') {
-    return
+/**
+ * 解析 `KEY=...` 等号右侧的值：支持双引号转义、单引号和不带引号的写法。
+ * 开头未转义的 `$HOME`、`${HOME}`（不带引号时还有 `~`）按 shell 的规则展开成主目录，
+ * 与写入配置时的格式对应；解析不了的值返回 undefined。
+ */
+export function parseShellAssignedValue(raw: string): string | undefined {
+  const text = raw.trimStart()
+
+  if (text.startsWith("'")) {
+    const end = text.indexOf("'", 1)
+    return end === -1 ? undefined : text.slice(1, end)
   }
 
-  const normalizedSubstrings = uniqueStrings(
-    substrings.flatMap((substring) => {
-      const normalizedPath = substring.includes('\\') ? substring.replace(/\\/g, '/') : undefined
-      const windowsPath = substring.includes('/') ? substring.replace(/\//g, '\\') : undefined
-      return [substring, normalizedPath, windowsPath]
+  const quoted = text.startsWith('"')
+  let index = quoted ? 1 : 0
+  let value = ''
+
+  const homePrefix = text
+    .slice(index)
+    .match(quoted ? /^(?:\$HOME|\$\{HOME\})(?=[/"])/ : /^(?:~|\$HOME|\$\{HOME\})(?=[/\s;]|$)/)?.[0]
+  if (homePrefix) {
+    value = homedir()
+    index += homePrefix.length
+  }
+
+  while (index < text.length) {
+    const char = text[index]
+    if (quoted && char === '"') {
+      return value
+    }
+    if (!quoted && /[\s;]/.test(char)) {
+      break
+    }
+    const next = text[index + 1]
+    if (char === '\\' && next !== undefined && (!quoted || /["\\$`]/.test(next))) {
+      index += 1
+    }
+    value += text[index]
+    index += 1
+  }
+
+  // 双引号没有闭合，说明值跨了多行，不按单行解析。
+  return quoted ? undefined : value
+}
+
+// 子串太短时容易误伤无关配置，路径类子串至少要有两级目录。
+function isSpecificProfileSubstring(substring: string): boolean {
+  if (substring.length < 4) {
+    return false
+  }
+
+  if (!isAbsolutePlatformPath(substring)) {
+    return true
+  }
+
+  return !isProtectedSystemPath(substring)
+}
+
+function lineReferencesPath(line: string, needle: string): boolean {
+  let index = line.indexOf(needle)
+  while (index !== -1) {
+    const nextChar = line.charAt(index + needle.length)
+    // 路径后面紧跟字母数字时说明是另一个目录（如 /opt/node 与 /opt/node-tools）。
+    if (!/[A-Za-z0-9_.-]/.test(nextChar)) {
+      return true
+    }
+    index = line.indexOf(needle, index + 1)
+  }
+  return false
+}
+
+function buildProfileLineMatcher(substrings: string[]): (line: string) => boolean {
+  const needles = uniqueStrings(
+    substrings.filter(isSpecificProfileSubstring).flatMap((substring) => {
+      // 写入配置时双引号内的 `$`、`"` 等字符会被转义，匹配时也要考虑转义后的写法。
+      const variants = [substring, escapeShellDoubleQuotedBody(substring)]
+      if (substring.includes('\\')) {
+        variants.push(substring.replace(/\\/g, '/'))
+      }
+      const home = homedir()
+      if (substring.startsWith(`${home}/`)) {
+        const relativePath = substring.slice(home.length + 1)
+        variants.push(
+          `$HOME/${relativePath}`,
+          `\${HOME}/${relativePath}`,
+          `~/${relativePath}`,
+          escapeShellDoubleQuotedBody(`~/${relativePath}`),
+        )
+      }
+      return variants
     }),
   )
+
+  return (line) => {
+    const trimmed = line.trim()
+    if (trimmed.length === 0) {
+      return false
+    }
+    return needles.some((needle) =>
+      isAbsolutePlatformPath(needle) || needle.startsWith('$') || needle.startsWith('~')
+        ? lineReferencesPath(line, needle)
+        : line.includes(needle),
+    )
+  }
+}
+
+function condaInitBlockMatchesRoot(bodyLines: string[], condaRoots: string[]): boolean {
+  const body = bodyLines.join('\n')
+  return condaRoots.some((condaRoot) => lineReferencesPath(body, condaRoot))
+}
+
+export function cleanShellProfileContent(
+  content: string,
+  options: { substrings: string[]; condaInitRoots?: string[] },
+): string {
+  const condaRoots = uniqueStrings(options.condaInitRoots ?? []).filter(isSpecificProfileSubstring)
+  let next = content
+
+  if (condaRoots.length > 0) {
+    next = removeMarkedBlocks(next, CONDA_INIT_MARKERS, (bodyLines) =>
+      condaInitBlockMatchesRoot(bodyLines, condaRoots),
+    )
+  }
+
+  next = removeShellLines(next, buildProfileLineMatcher(options.substrings))
+  return next === content ? content : removeEmptyEnvsetupBlocks(next)
+}
+
+async function cleanUnixProfiles(substrings: string[], condaInitRoots: string[]): Promise<void> {
+  if ((substrings.length === 0 && condaInitRoots.length === 0) || process.platform === 'win32') {
+    return
+  }
 
   const profilePaths = await listUnixProfilePaths()
   for (const profilePath of profilePaths) {
@@ -994,17 +1104,7 @@ async function clearUnixProfileSubstrings(substrings: string[]): Promise<void> {
       continue
     }
 
-    const next = existing
-      .split(/\r?\n/)
-      .filter(
-        (line) =>
-          !normalizedSubstrings.some(
-            (substring) => substring.length > 0 && line.includes(substring),
-          ),
-      )
-      .join('\n')
-      .replace(/\n{3,}/g, '\n\n')
-
+    const next = cleanShellProfileContent(existing, { substrings, condaInitRoots })
     if (next !== existing) {
       await writeFile(profilePath, next, 'utf8')
     }
@@ -1053,7 +1153,10 @@ export async function findExecutable(
     return lookupCache.get(cacheKey)
   }
 
-  const entries = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  const entries = uniqueStrings([
+    ...(process.env.PATH ?? '').split(delimiter),
+    ...(process.platform === 'darwin' ? DARWIN_EXTRA_PATH_ENTRIES : []),
+  ])
 
   for (const entry of entries) {
     for (const binaryName of binaryNames) {
@@ -1072,10 +1175,6 @@ export async function findExecutable(
 
   lookupCache?.set(cacheKey, undefined)
   return undefined
-}
-
-export function isCleanupAllowedPath(targetPath: string): boolean {
-  return typeof targetPath === 'string' && targetPath.trim().length > 0 && !isRootPath(targetPath)
 }
 
 function canCleanupDetection(cleanupPath?: string, cleanupEnvKey?: string): boolean {
@@ -1628,44 +1727,51 @@ export async function detectTemplateEnvironments(
   values: Record<string, Primitive>,
 ): Promise<DetectedEnvironment[]> {
   const executableLookupCache = new Map<string, string | undefined>()
+  const detectionParams = (pluginId: string) => {
+    const params = mapTemplateValuesToPluginParams(pluginId, values)
+    const installPath = collectPluginInstallPaths(
+      pluginId,
+      params,
+      process.platform === 'win32' ? 'win32' : 'darwin',
+    )[0]
+    return { ...params, installRootDir: installPath ?? null }
+  }
 
   const detections = await Promise.all(
     resolveEnvironmentTargets(template).map(async (target) => {
       if (target === 'node') {
         const detectionValues =
-          template.id === 'node-template'
-            ? mapTemplateValuesToPluginParams('node-env', values)
-            : values
+          template.id === 'node-template' ? detectionParams('node-env') : values
         return detectNodeEnvironment(detectionValues, executableLookupCache)
       }
 
       if (target === 'java') {
-        const detectionValues = mapTemplateValuesToPluginParams('java-env', values)
+        const detectionValues = detectionParams('java-env')
         return detectJavaEnvironment(detectionValues, executableLookupCache)
       }
 
       if (target === 'python') {
-        const detectionValues = mapTemplateValuesToPluginParams('python-env', values)
+        const detectionValues = detectionParams('python-env')
         return detectPythonEnvironment(detectionValues, executableLookupCache)
       }
 
       if (target === 'git') {
-        const detectionValues = mapTemplateValuesToPluginParams('git-env', values)
+        const detectionValues = detectionParams('git-env')
         return detectGitEnvironment(detectionValues, executableLookupCache)
       }
 
       if (target === 'mysql') {
-        const detectionValues = mapTemplateValuesToPluginParams('mysql-env', values)
+        const detectionValues = detectionParams('mysql-env')
         return detectMysqlEnvironment(detectionValues, executableLookupCache)
       }
 
       if (target === 'redis') {
-        const detectionValues = mapTemplateValuesToPluginParams('redis-env', values)
+        const detectionValues = detectionParams('redis-env')
         return detectRedisEnvironment(detectionValues, executableLookupCache)
       }
 
       if (target === 'maven') {
-        const detectionValues = mapTemplateValuesToPluginParams('maven-env', values)
+        const detectionValues = detectionParams('maven-env')
         return detectMavenEnvironment(detectionValues, executableLookupCache)
       }
 
@@ -1673,24 +1779,92 @@ export async function detectTemplateEnvironments(
     }),
   )
 
+  for (const tool of ['mysql', 'redis'] as const) {
+    const dataDir = values[`${tool}.dataDir`]
+    const service = typeof dataDir === 'string' ? await readDatabaseService(dataDir) : undefined
+    if (service?.tool === tool) {
+      const binaries = await Promise.all(
+        [service.serverPath, service.clientPath].map(
+          async (path) => (await resolveExistingRealPath(path)) ?? path,
+        ),
+      )
+      for (const group of detections)
+        for (const detection of group) {
+          if (detection.tool !== tool) continue
+          const root =
+            (await resolveExistingRealPath(detection.cleanupPath ?? detection.path)) ??
+            detection.path
+          if (
+            binaries.some((binary) => {
+              const suffix = relative(root, binary)
+              return (
+                suffix === '' ||
+                (!isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${sep}`))
+              )
+            })
+          )
+            detection.serviceDataDir = service.dataDir
+        }
+      detections.push([
+        buildDetection({
+          tool,
+          kind: 'managed_root',
+          path: service.dataDir,
+          source: `${tool}.dataDir`,
+          cleanupPath: service.dataDir,
+          cleanupSupported: isCleanupAllowedPath(service.dataDir),
+        }),
+      ])
+    }
+  }
   return uniqueDetections(detections.flat())
+}
+
+type CleanupOptions = {
+  dryRun?: boolean
+}
+
+function buildDryRunCleanupResult(plan: CleanupPlan): CleanupEnvironmentResult {
+  const parts = [
+    `run ${plan.commands.length} cleanup command(s)`,
+    `remove ${plan.removePaths.length} path(s)`,
+    `clear ${plan.clearEnvKeys.length} env key(s)`,
+  ]
+
+  return {
+    detectionId: plan.detection.id,
+    executionMode: 'dry_run',
+    message: `Dry-run cleanup plan: would ${parts.join(', ')}`,
+    executedCommands: [],
+    plannedRemovePaths: plan.removePaths,
+    plannedEnvKeys: plan.clearEnvKeys,
+    plannedCommands: plan.commands,
+  }
 }
 
 export async function cleanupDetectedEnvironment(
   detection: DetectedEnvironment,
+  options: CleanupOptions = {},
 ): Promise<CleanupEnvironmentResult> {
   if (!detection.cleanupSupported) {
     throw new Error(`Cleanup is not supported for ${detection.path}`)
   }
 
   const plan = await buildCleanupPlan(detection)
+  // 只清理附带的环境变量不算完成清理：路径受保护时要明确失败，而不是报告成功。
   const canExecute =
-    plan.commands.length > 0 || plan.removePaths.length > 0 || plan.clearEnvKeys.length > 0
+    plan.commands.length > 0 || plan.removePaths.length > 0 || Boolean(detection.cleanupEnvKey)
 
   if (!canExecute) {
     throw new Error(`Cleanup is not supported for ${detection.path}`)
   }
 
+  if (options.dryRun) {
+    return buildDryRunCleanupResult(plan)
+  }
+
+  await stopDatabasesInPaths(plan.trackedPaths)
+  await removeDatabaseAutostartsInPaths(plan.trackedPaths)
   const commandErrors = await runCleanupCommands(plan.commands)
   const removedPaths: string[] = []
   const removalErrors: Array<{ path: string; error: string }> = []
@@ -1736,7 +1910,7 @@ export async function cleanupDetectedEnvironment(
     delete process.env[envKey]
   }
 
-  await clearUnixProfileSubstrings(plan.profileSubstrings)
+  await cleanUnixProfiles(plan.profileSubstrings, plan.condaInitRoots)
 
   if (commandErrors.length > 0 || removalErrors.length > 0) {
     throw new Error([...commandErrors, ...removalErrors].map((error) => error.error).join(' | '))
@@ -1755,22 +1929,29 @@ export async function cleanupDetectedEnvironment(
 
   return {
     detectionId: detection.id,
+    executionMode: 'real_run',
     message: `Cleaned ${messageParts.join(' and ')}`,
     removedPath: removedPaths[0],
     clearedEnvKey: plan.clearEnvKeys[0],
     executedCommands: plan.commands,
+    plannedRemovePaths: plan.removePaths,
+    plannedEnvKeys: plan.clearEnvKeys,
+    plannedCommands: plan.commands,
   }
 }
 
 export async function cleanupDetectedEnvironments(
   detections: DetectedEnvironment[],
+  options: CleanupOptions = {},
 ): Promise<Omit<CleanupTransactionResult, 'snapshotId'>> {
   const results: CleanupEnvironmentResult[] = []
   const errors: Array<{ path: string; error: string }> = []
 
+  if (!options.dryRun) await stopDatabasesInPaths(await collectCleanupTrackedPaths(detections))
+
   for (const detection of detections) {
     try {
-      results.push(await cleanupDetectedEnvironment(detection))
+      results.push(await cleanupDetectedEnvironment(detection, options))
     } catch (error) {
       errors.push({
         path: detection.path,
@@ -1779,7 +1960,20 @@ export async function cleanupDetectedEnvironments(
     }
   }
 
+  if (options.dryRun) {
+    return {
+      executionMode: 'dry_run',
+      results,
+      errors,
+      message:
+        errors.length > 0
+          ? `Dry-run cleanup plan prepared for ${results.length} environment(s) with ${errors.length} error(s)`
+          : `Dry-run cleanup plan prepared for ${results.length} environment(s)`,
+    }
+  }
+
   return {
+    executionMode: 'real_run',
     results,
     errors,
     message:

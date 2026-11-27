@@ -83,7 +83,26 @@ export async function fetchOfficialPythonVersions(
 
 export async function listPythonVersions(fetchImpl: typeof fetch = fetch): Promise<string[]> {
   try {
-    return await fetchOfficialPythonVersions(fetchImpl)
+    const versions = [
+      ...new Set([...(await fetchOfficialPythonVersions(fetchImpl)), ...DEFAULT_PYTHON_VERSIONS]),
+    ]
+    // 安全维护版本可能只有源码；列表只提供有官方完整安装器的版本。
+    const available = await Promise.all(
+      versions.map(async (version) => {
+        const suffix = process.platform === 'win32' ? 'amd64.exe' : 'macos11.pkg'
+        try {
+          const response = await fetchImpl(
+            `https://www.python.org/ftp/python/${version}/python-${version}-${suffix}`,
+            { method: 'HEAD', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) },
+          )
+          return response.ok ? version : undefined
+        } catch {
+          return undefined
+        }
+      }),
+    )
+    const result = available.filter((version): version is string => Boolean(version))
+    return result.length ? result.sort(compareSemverDescending) : [...DEFAULT_PYTHON_VERSIONS]
   } catch {
     return [...DEFAULT_PYTHON_VERSIONS]
   }

@@ -21,6 +21,18 @@
     "installRootDir": {
       "type": "path",
       "required": true
+    },
+    "dataDir": {
+      "type": "path",
+      "required": false
+    },
+    "port": {
+      "type": "number",
+      "required": false
+    },
+    "autoStart": {
+      "type": "boolean",
+      "required": false
     }
   },
   "dependencies": [],

@@ -19,7 +19,10 @@
   "defaults": {
     "redis.redisManager": "package",
     "redis.redisVersion": "7.4.7",
-    "redis.installRootDir": "./.envsetup-data/toolchain"
+    "redis.installRootDir": "~/.local/share",
+    "redis.dataDir": "~/Library/Application Support/Redis",
+    "redis.port": 6379,
+    "redis.autoStart": true
   },
   "overrides": {
     "redis.redisManager": {
@@ -40,6 +43,31 @@
       "type": "path",
       "editable": true,
       "required": true,
+      "affects": ["redis-env"],
+      "dependsOn": {
+        "field": "redis.redisManager",
+        "equals": "redis"
+      }
+    },
+    "redis.dataDir": {
+      "type": "path",
+      "editable": true,
+      "required": true,
+      "affects": ["redis-env"]
+    },
+    "redis.port": {
+      "type": "number",
+      "editable": true,
+      "required": true,
+      "range": {
+        "min": 1024,
+        "max": 65535
+      },
+      "affects": ["redis-env"]
+    },
+    "redis.autoStart": {
+      "type": "boolean",
+      "editable": true,
       "affects": ["redis-env"]
     }
   },

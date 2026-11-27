@@ -18,6 +18,10 @@ import {
 
 const execFileAsync = promisify(execFile)
 const tempDirs: string[] = []
+const testPlatform = process.platform
+function useSupportedPlatform() {
+  Object.defineProperty(process, 'platform', { value: 'darwin' })
+}
 
 async function createZipArchive(sourceDir: string, zipPath: string): Promise<void> {
   if (process.platform === 'win32') {
@@ -41,28 +45,30 @@ async function createPluginFixtureDir(): Promise<string> {
   await writeFile(
     join(dir, 'manifest.json'),
     JSON.stringify({
-        id: 'node-env',
-        name: 'Node.js Env',
-        version: '0.1.0',
-        mainAppVersion: '^0.2.4',
-        platforms: ['darwin', 'win32'],
-        permissions: ['download', 'write_path', 'modify_env'],
-        parameters: {},
-        dependencies: [],
-        entry: 'index.mjs',
-      }),
-      'utf8',
+      id: 'node-env',
+      name: 'Node.js Env',
+      version: '0.1.0',
+      mainAppVersion: '^0.2.4',
+      platforms: ['darwin', 'win32'],
+      permissions: ['download', 'write_path', 'modify_env'],
+      parameters: {},
+      dependencies: [],
+      entry: 'index.mjs',
+    }),
+    'utf8',
   )
   await writeFile(join(dir, 'index.mjs'), 'export default {}', 'utf8')
   return dir
 }
 
 afterEach(async () => {
+  Object.defineProperty(process, 'platform', { value: testPlatform })
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
 
 describe('plugin import', () => {
   it('accepts a valid plugin manifest', () => {
+    useSupportedPlatform()
     expect(() =>
       validatePluginManifest({
         id: 'node-env',
@@ -84,6 +90,7 @@ describe('plugin import', () => {
 
   it('imports a plugin from a directory', async () => {
     const pluginDir = await createPluginFixtureDir()
+    useSupportedPlatform()
     const imported = await importPluginFromDirectory(pluginDir)
 
     expect(imported.manifest.id).toBe('node-env')
@@ -97,7 +104,8 @@ describe('plugin import', () => {
     const zipPath = join(stagingDir, 'node-env.zip')
     await createZipArchive(pluginDir, zipPath)
 
-    const imported = await importPluginFromZip(zipPath, stagingDir)
+    // Manifest validation is platform-specific; use the supported platform only during that check.
+    const imported = await importPluginFromZip(zipPath, stagingDir, { platform: 'darwin' })
 
     expect(imported.manifest.id).toBe('node-env')
     expect(imported.entryPath).toContain('index.mjs')

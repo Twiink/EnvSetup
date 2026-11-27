@@ -9,6 +9,13 @@ import { join } from 'node:path'
 const SENSITIVE_KEYS_SOURCE =
   '(?:token|password|passwd|secret|api[_-]?key|auth|credential|private[_-]?key|access[_-]?key)'
 
+const SENSITIVE_NAME_PATTERN = new RegExp(SENSITIVE_KEYS_SOURCE, 'i')
+
+/** 判断环境变量名是否像存放凭据的变量，例如 GITHUB_TOKEN、AWS_SECRET_ACCESS_KEY。 */
+export function isSensitiveEnvName(name: string): boolean {
+  return SENSITIVE_NAME_PATTERN.test(name)
+}
+
 // 纯文本的 key=value 形式。
 const KV_PATTERN = new RegExp(`(${SENSITIVE_KEYS_SOURCE})\\s*=\\s*([^\\s,;&"'\`]+)`, 'gi')
 // JSON / YAML 风格的 key: "value"、key: 'value'、key: `value`。

@@ -7,7 +7,7 @@
  */
 import { execFile } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, mkdir, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -19,6 +19,9 @@ import type {
   PluginLifecycle,
 } from '../../src/main/core/contracts'
 import { cleanupDetectedEnvironment } from '../../src/main/core/environment'
+import { collectPluginInstallPaths } from '../../src/main/core/installTracking'
+import { resolvePythonInstallPaths } from '../../src/main/core/platform'
+import { inspectInstalledPackage } from '../../src/main/core/packageInstall'
 import { executeRollback } from '../../src/main/core/rollback'
 import { createSnapshot, updateSnapshotMeta } from '../../src/main/core/snapshot'
 import { createTask, executeTask, loadTask } from '../../src/main/core/task'
@@ -182,8 +185,8 @@ async function isHomebrewFormulaInstalled(formula: string): Promise<boolean> {
   }
 }
 
-async function isHomebrewGitInstalled(version?: string): Promise<boolean> {
-  return isHomebrewFormulaInstalled(version ? `git@${version}` : 'git')
+async function isHomebrewGitInstalled(): Promise<boolean> {
+  return isHomebrewFormulaInstalled('git')
 }
 
 async function isScoopPackageInstalled(packageName: string): Promise<boolean> {
@@ -249,7 +252,7 @@ const allRealRollbackCases: RealRollbackCase[] = [
       downloadCacheDir: cacheDir,
     }),
     verifyInstalledState: async (installRootDir) => {
-      expect(await pathExists(join(installRootDir, 'nvm'))).toBe(true)
+      expect(await pathExists(join(installRootDir, isWindows ? 'nvm.exe' : 'nvm.sh'))).toBe(true)
     },
   },
   {
@@ -266,7 +269,9 @@ const allRealRollbackCases: RealRollbackCase[] = [
       downloadCacheDir: cacheDir,
     }),
     verifyInstalledState: async (installRootDir) => {
-      expect(await pathExists(join(installRootDir, `java-${javaTestVersion}`))).toBe(true)
+      expect(
+        await pathExists(join(installRootDir, `java-${javaTestVersion}${isMac ? '.jdk' : ''}`)),
+      ).toBe(true)
     },
   },
   {
@@ -283,7 +288,7 @@ const allRealRollbackCases: RealRollbackCase[] = [
       downloadCacheDir: cacheDir,
     }),
     verifyInstalledState: async (installRootDir) => {
-      expect(await pathExists(join(installRootDir, 'sdkman'))).toBe(true)
+      expect(await pathExists(join(installRootDir, 'bin', 'sdkman-init.sh'))).toBe(true)
     },
   },
   {
@@ -300,7 +305,16 @@ const allRealRollbackCases: RealRollbackCase[] = [
       downloadCacheDir: cacheDir,
     }),
     verifyInstalledState: async (installRootDir) => {
-      expect(await pathExists(join(installRootDir, `python-${pythonTestVersion}`))).toBe(true)
+      expect(
+        await pathExists(
+          resolvePythonInstallPaths({
+            platform,
+            installRootDir,
+            pythonManager: 'python',
+            pythonVersion: pythonTestVersion,
+          }).standalonePythonDir,
+        ),
+      ).toBe(true)
     },
   },
   {
@@ -318,7 +332,9 @@ const allRealRollbackCases: RealRollbackCase[] = [
       downloadCacheDir: cacheDir,
     }),
     verifyInstalledState: async (installRootDir) => {
-      expect(await pathExists(join(installRootDir, 'miniconda3'))).toBe(true)
+      expect(
+        await pathExists(join(installRootDir, isWindows ? 'Scripts/conda.exe' : 'bin/conda')),
+      ).toBe(true)
     },
   },
   {
@@ -441,10 +457,10 @@ const allRealRollbackCases: RealRollbackCase[] = [
             downloadCacheDir: cacheDir,
           }),
           verifyInstalledState: async () => {
-            expect(await isHomebrewGitInstalled(gitTestVersion)).toBe(true)
+            expect(await isHomebrewGitInstalled()).toBe(true)
           },
           verifyRolledBackState: async () => {
-            expect(await isHomebrewGitInstalled(gitTestVersion)).toBe(false)
+            expect(await isHomebrewGitInstalled()).toBe(false)
           },
         } satisfies RealRollbackCase,
         {
@@ -580,19 +596,19 @@ describe.skipIf(!isRealRun || realRollbackCases.length === 0)('action real rollb
         await cleanupDetectedEnvironment(makeDetection(testCase.tool, installRootDir))
         expect(await pathExists(installRootDir)).toBe(false)
 
-        await mkdir(installRootDir, { recursive: true })
-        const trackedFile = join(installRootDir, 'fresh.txt')
+        const trackedFile = join(tmpDir, 'post-cleanup-state.txt')
         await writeFile(trackedFile, `after-${testCase.tool}-cleanup`)
 
+        const params = testCase.buildParams(installRootDir, downloadCacheDir)
+        const toolPaths = collectPluginInstallPaths(testCase.pluginId, params, platform)
         const snapshot = await createSnapshot({
           baseDir: snapshotsDir,
           taskId: `post-${testCase.tool}-cleanup`,
           type: 'auto',
-          trackedPaths: [trackedFile],
+          trackedPaths: [trackedFile, ...toolPaths],
         })
         await updateSnapshotMeta(snapshotsDir, snapshot)
 
-        const params = testCase.buildParams(installRootDir, downloadCacheDir)
         const task = createTask({
           templateId: testCase.templateId,
           templateVersion: '1.0.0',
@@ -616,15 +632,29 @@ describe.skipIf(!isRealRun || realRollbackCases.length === 0)('action real rollb
         const rollbackResult = await executePersistedTaskRollback(
           task.id,
           snapshot.id,
-          [trackedFile],
-          [installRootDir],
+          [trackedFile, ...toolPaths],
+          [installRootDir, ...toolPaths],
         )
         expect(rollbackResult.success).toBe(true)
         expect(rollbackResult.executionMode).toBe('real_run')
         expect(rollbackResult.envVariablesRestored).toBeGreaterThanOrEqual(0)
-        expect(rollbackResult.directoriesRemoved).toBeGreaterThanOrEqual(1)
+        expect(await readFile(trackedFile, 'utf8')).toBe(`after-${testCase.tool}-cleanup`)
         expect(await pathExists(installRootDir)).toBe(false)
-        await testCase.verifyRolledBackState?.(installRootDir)
+        for (const toolPath of toolPaths.filter((path) => path !== installRootDir)) {
+          const existedBefore =
+            toolPath in snapshot.files ||
+            toolPath in (snapshot.directories ?? {}) ||
+            toolPath in (snapshot.symlinks ?? {})
+          expect(await pathExists(toolPath)).toBe(existedBefore)
+        }
+        const original = result.plugins[0].lastResult
+        if (original?.context?.packageExistedBefore) {
+          const current = await inspectInstalledPackage(
+            testCase.tool as 'git' | 'mysql' | 'redis' | 'maven',
+            { ...params, platform },
+          )
+          expect(current?.version).toBe(original.context.packageVersionBefore)
+        } else await testCase.verifyRolledBackState?.(installRootDir)
       },
       testCase.timeout,
     )

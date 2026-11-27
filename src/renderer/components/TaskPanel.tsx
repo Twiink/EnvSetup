@@ -342,9 +342,16 @@ export function TaskPanel({
                           )}
                         </p>
                         <p style={{ margin: '0.5rem 0 0', color: '#7D746D', fontSize: '0.85rem' }}>
-                          Node {plugin.lastResult.version} · {getUiText(locale, 'cacheLabel')}{' '}
-                          {plugin.lastResult.paths.npmCacheDir}
+                          {plugin.pluginId.replace(/-env$/, '')} {plugin.lastResult.version}
+                          {plugin.lastResult.paths.npmCacheDir
+                            ? ` · ${getUiText(locale, 'cacheLabel')} ${plugin.lastResult.paths.npmCacheDir}`
+                            : ''}
                         </p>
+                        {plugin.verifyResult?.checks.map((check, index) => (
+                          <p key={index} style={{ overflowWrap: 'anywhere' }}>
+                            {check}
+                          </p>
+                        ))}
                         <p style={{ margin: '0.75rem 0 0', color: '#7D746D', fontSize: '0.85rem' }}>
                           {getUiText(locale, 'downloadItems')}（{plugin.lastResult.downloads.length}
                           ）

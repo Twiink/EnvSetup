@@ -17,6 +17,7 @@ import type {
   TaskProgressEvent,
 } from '../core/contracts'
 import { DEFAULT_LOCALE } from '../../shared/locale'
+import { checkpointInstall } from '../core/installCheckpoint'
 
 const NODEJS_DIST_BASE_URL = 'https://nodejs.org/dist'
 const NVM_ARCHIVE_BASE_URL = 'https://github.com/nvm-sh/nvm/archive/refs/tags'
@@ -329,7 +330,7 @@ function buildDarwinStandaloneCommands(
   }
 
   commands.push(
-    `export PATH=${quoteShellDouble(`${installPaths.standaloneNodeBinDir}:$PATH`)} && npm config set cache ${quoteShell(input.npmCacheDir)} && npm config set prefix ${quoteShell(input.npmGlobalPrefix)}`,
+    `export PATH=${quoteShellDouble(`${installPaths.standaloneNodeBinDir}:$PATH`)} && node --version`,
   )
 
   return commands
@@ -366,7 +367,7 @@ function buildDarwinNvmCommands(
   }
 
   commands.push(
-    `unset npm_config_prefix npm_config_globalconfig; if command -v npm >/dev/null 2>&1; then npm config delete prefix 2>/dev/null || true; npm config delete globalconfig 2>/dev/null || true; fi; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && nvm install ${input.nodeVersion} && nvm alias default ${input.nodeVersion} && npm config set cache ${quoteShell(input.npmCacheDir)} && npm config set prefix ${quoteShell(input.npmGlobalPrefix)}`,
+    `unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG PREFIX; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && nvm install ${input.nodeVersion} && nvm alias default ${input.nodeVersion}`,
   )
 
   return commands
@@ -424,11 +425,7 @@ function buildWindowsStandaloneCommands(
     )
   }
 
-  commands.push(
-    `$env:Path = ${quotePowerShell(`${installPaths.standaloneNodeBinDir};$env:Path`)}`,
-    `& ${quotePowerShell(`${installPaths.standaloneNodeBinDir}\\npm.cmd`)} config set cache ${quotePowerShell(input.npmCacheDir)}`,
-    `& ${quotePowerShell(`${installPaths.standaloneNodeBinDir}\\npm.cmd`)} config set prefix ${quotePowerShell(input.npmGlobalPrefix)}`,
-  )
+  commands.push(`$env:Path = ${quotePowerShell(`${installPaths.standaloneNodeBinDir};$env:Path`)}`)
 
   return commands
 }
@@ -472,7 +469,7 @@ function buildWindowsNvmCommands(
 
   commands.push(
     `@('root: ${installPaths.nvmDir}','path: ${installPaths.nvmWindowsSymlinkDir}','arch: 64','proxy: none','node_mirror: ${NODEJS_DIST_BASE_URL}/') | Set-Content -LiteralPath ${quotePowerShell(settingsPath)} -Encoding ASCII`,
-    `$ErrorActionPreference = 'Stop'; $_nvm = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.nvmDir)}); $_sym = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.nvmWindowsSymlinkDir)}); $_ver = "$_nvm\\v${input.nodeVersion}"; $env:NVM_HOME = $_nvm; $env:NVM_SYMLINK = $_sym; $env:Path = $_nvm + ';' + $_sym + ';' + $env:Path; & "$_nvm\\nvm.exe" install ${input.nodeVersion}; if ($LASTEXITCODE -ne 0) { throw "nvm install failed (exit code $LASTEXITCODE)" }; & "$_nvm\\nvm.exe" use ${input.nodeVersion}; if (!(Test-Path "$_sym\\node.exe")) { if (Test-Path $_sym) { Remove-Item -LiteralPath $_sym -Recurse -Force }; cmd /c mklink /J "$_sym" "$_ver"; if (!(Test-Path "$_sym\\node.exe")) { throw "junction creation failed" } }; & "$_sym\\npm.cmd" config set cache ${quotePowerShell(input.npmCacheDir)}; & "$_sym\\npm.cmd" config set prefix ${quotePowerShell(input.npmGlobalPrefix)}`,
+    `$ErrorActionPreference = 'Stop'; $_nvm = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.nvmDir)}); $_sym = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.nvmWindowsSymlinkDir)}); $_ver = "$_nvm\\v${input.nodeVersion}"; $env:NVM_HOME = $_nvm; $env:NVM_SYMLINK = $_sym; $env:Path = $_nvm + ';' + $_sym + ';' + $env:Path; & "$_nvm\\nvm.exe" install ${input.nodeVersion}; if ($LASTEXITCODE -ne 0) { throw "nvm install failed (exit code $LASTEXITCODE)" }; & "$_nvm\\nvm.exe" use ${input.nodeVersion}; if (!(Test-Path "$_sym\\node.exe")) { if (Test-Path $_sym) { Remove-Item -LiteralPath $_sym -Recurse -Force }; cmd /c mklink /J "$_sym" "$_ver"; if (!(Test-Path "$_sym\\node.exe")) { throw "junction creation failed" } }`,
   )
 
   return commands
@@ -499,8 +496,8 @@ function buildVerifyCommands(input: NodePluginParams): string[] {
 
   if (input.platform === 'darwin' && input.nodeManager === 'nvm') {
     return [
-      `unset npm_config_prefix npm_config_globalconfig; if command -v npm >/dev/null 2>&1; then npm config delete prefix 2>/dev/null || true; npm config delete globalconfig 2>/dev/null || true; fi; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && nvm which ${input.nodeVersion}`,
-      `unset npm_config_prefix npm_config_globalconfig; if command -v npm >/dev/null 2>&1; then npm config delete prefix 2>/dev/null || true; npm config delete globalconfig 2>/dev/null || true; fi; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && npm config get cache && npm config get prefix`,
+      `unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG PREFIX; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && nvm which ${input.nodeVersion}`,
+      `unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG PREFIX; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && npm config get cache && npm config get prefix`,
     ]
   }
 
@@ -545,13 +542,11 @@ async function runCommands(
     try {
       const result =
         platform === 'win32'
-          ? await execFileAsync('powershell', [
-              '-NoProfile',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-Command',
-              command,
-            ], { signal })
+          ? await execFileAsync(
+              'powershell',
+              ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+              { signal },
+            )
           : await execFileAsync('sh', ['-c', command], { signal })
       if (result.stdout.trim()) output.push(result.stdout.trim())
       if (result.stderr.trim()) output.push(`stderr: ${result.stderr.trim()}`)
@@ -649,6 +644,7 @@ const nodeEnvPlugin = {
       }
 
       commands = buildInstallCommands(params, resolvedDownloads, preparedSources)
+      await checkpointInstall(input)
       const commandStartedAt = Date.now()
       const cmdOutput = await runCommands(commands, params.platform, input.onProgress, input.signal)
       logs.push(...cmdOutput)

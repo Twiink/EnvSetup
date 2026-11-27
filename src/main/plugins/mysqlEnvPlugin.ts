@@ -17,6 +17,16 @@ import type {
   TaskProgressEvent,
 } from '../core/contracts'
 import { DEFAULT_LOCALE } from '../../shared/locale'
+import { readInstalledVersion } from '../core/installedVersion'
+import { checkpointInstall } from '../core/installCheckpoint'
+import { preparePackageInstall } from '../core/packageInstall'
+import { installDatabaseService } from '../core/databaseInstall'
+import {
+  databaseServicePaths,
+  readDatabaseVersion,
+  readDatabaseService,
+  verifyDatabaseService,
+} from '../core/databaseService'
 
 const MYSQL_MACOS_ARCHIVE_BASE_URL = 'https://cdn.mysql.com/Downloads'
 const MYSQL_WINDOWS_ARCHIVE_BASE_URL = 'https://dev.mysql.com/get/Downloads'
@@ -352,13 +362,11 @@ async function runCommands(
     try {
       const result =
         platform === 'win32'
-          ? await execFileAsync('powershell', [
-              '-NoProfile',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-Command',
-              command,
-            ], { signal })
+          ? await execFileAsync(
+              'powershell',
+              ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+              { signal },
+            )
           : await execFileAsync('/bin/sh', ['-c', command], { signal })
       if (result.stdout.trim()) output.push(result.stdout.trim())
       if (result.stderr.trim()) output.push(`stderr: ${result.stderr.trim()}`)
@@ -404,11 +412,12 @@ const mysqlEnvPlugin = {
     const installPaths = resolveMysqlInstallPaths(params)
     const downloads = buildDownloadPlan(params)
     const envChanges = buildMysqlEnvChanges(params)
-    const rollbackCommands = buildRollbackCommands(params)
+    let rollbackCommands = buildRollbackCommands(params)
     let commands = buildInstallCommands(params)
 
     validateOfficialDownloads(downloads)
 
+    const servicePaths = databaseServicePaths(input, 'mysql')
     const logs = [
       `manager=${params.mysqlManager}`,
       `version=${resolveSelectedMysqlVersion(params)}`,
@@ -416,30 +425,55 @@ const mysqlEnvPlugin = {
       `mode=${params.dryRun ? 'dry-run' : 'real-run'}`,
     ]
 
+    const packagePlan = await preparePackageInstall(
+      'mysql',
+      { ...input, ...params },
+      rollbackCommands,
+    )
+    rollbackCommands = packagePlan.rollbackCommands
+    if (packagePlan.reuseExisting) {
+      commands = []
+      logs.push('Reusing the existing package without changing it.')
+    }
+    await checkpointInstall(input, { rollbackCommands, context: packagePlan.context })
+
     if (!params.dryRun) {
-      if (!params.downloadCacheDir) {
-        throw Object.assign(new Error('Download cache directory is required for real-run'), {
-          code: 'DOWNLOAD_FAILED',
+      if (!packagePlan.reuseExisting) {
+        if (!params.downloadCacheDir) {
+          throw Object.assign(new Error('Download cache directory is required for real-run'), {
+            code: 'DOWNLOAD_FAILED',
+          })
+        }
+
+        const downloadStartedAt = Date.now()
+        const resolvedDownloads = await downloadArtifacts({
+          downloads,
+          cacheDir: params.downloadCacheDir,
         })
+        logs.push(
+          ...resolvedDownloads.map(
+            (item) =>
+              `download_cache_hit=${item.cacheHit} ${item.artifact.url} localPath=${item.localPath}`,
+          ),
+        )
+        appendPhaseLog(logs, 'download', downloadStartedAt, `artifacts=${resolvedDownloads.length}`)
+
+        commands = buildInstallCommands(params, resolvedDownloads)
+        const commandStartedAt = Date.now()
+        logs.push(...(await runCommands(commands, params.platform, input.onProgress, input.signal)))
+        appendPhaseLog(logs, 'install_commands', commandStartedAt, `commands=${commands.length}`)
       }
-
-      const downloadStartedAt = Date.now()
-      const resolvedDownloads = await downloadArtifacts({
-        downloads,
-        cacheDir: params.downloadCacheDir,
-      })
-      logs.push(
-        ...resolvedDownloads.map(
-          (item) =>
-            `download_cache_hit=${item.cacheHit} ${item.artifact.url} localPath=${item.localPath}`,
-        ),
+      const service = await installDatabaseService(
+        {
+          ...params,
+          dataDir: input.dataDir,
+          port: input.port,
+          autoStart: input.autoStart,
+          signal: input.signal,
+        },
+        'mysql',
       )
-      appendPhaseLog(logs, 'download', downloadStartedAt, `artifacts=${resolvedDownloads.length}`)
-
-      commands = buildInstallCommands(params, resolvedDownloads)
-      const commandStartedAt = Date.now()
-      logs.push(...(await runCommands(commands, params.platform, input.onProgress, input.signal)))
-      appendPhaseLog(logs, 'install_commands', commandStartedAt, `commands=${commands.length}`)
+      if (service) logs.push(...(await verifyDatabaseService(service, input.signal)))
     }
 
     return {
@@ -447,6 +481,7 @@ const mysqlEnvPlugin = {
       executionMode: params.dryRun ? 'dry_run' : 'real_run',
       version: resolveSelectedMysqlVersion(params),
       paths: {
+        ...(servicePaths ? { dataDir: servicePaths.dataDir } : {}),
         installRootDir: params.installRootDir,
         mysqlDir: installPaths.standaloneMysqlDir,
         mysqlBinDir: installPaths.standaloneMysqlBinDir,
@@ -456,10 +491,17 @@ const mysqlEnvPlugin = {
       commands,
       rollbackCommands,
       logs,
-      summary: params.dryRun
-        ? 'Prepared an official-source dry-run plan for the MySQL environment.'
-        : 'Completed the official-source MySQL environment install commands.',
+      summary:
+        !params.dryRun && servicePaths
+          ? 'MySQL initialized and connected (SELECT 1 passed). 127.0.0.1:' +
+            servicePaths.port +
+            '\n' +
+            logs.slice(-1)[0]
+          : params.dryRun
+            ? 'Prepared an official-source dry-run plan for the MySQL environment.'
+            : 'Completed the official-source MySQL environment install commands.',
       context: {
+        ...packagePlan.context,
         mysqlManager: params.mysqlManager,
         mysqlVersion: resolveSelectedMysqlVersion(params),
       },
@@ -493,14 +535,27 @@ const mysqlEnvPlugin = {
       }
     }
 
+    const servicePaths = databaseServicePaths(input, 'mysql')
+    if (servicePaths) {
+      const service = await readDatabaseService(servicePaths.dataDir)
+      if (!service) throw new Error('Database service was not initialized.')
+      return {
+        status: 'verified_success',
+        checks: await verifyDatabaseService(service, input.signal),
+        version: await readDatabaseVersion(service, input.signal),
+      }
+    }
+
+    const checks = await runCommands(
+      buildVerifyCommands(params),
+      params.platform,
+      input.onProgress,
+      input.signal,
+    )
     return {
       status: 'verified_success',
-      checks: await runCommands(
-        buildVerifyCommands(params),
-        params.platform,
-        input.onProgress,
-        input.signal,
-      ),
+      checks,
+      version: readInstalledVersion('mysql', checks.join('\n')),
     }
   },
 }

@@ -113,6 +113,20 @@ export function collectTemplateNetworkTargets(
 ): NetworkCheckTarget[] {
   const downloads = collectTemplateDownloadArtifacts(template, values, options)
   const targetMap = new Map<string, NetworkCheckTarget>()
+  if (
+    (options.platform ?? resolveCurrentPlatform()) === 'darwin' &&
+    template.plugins.some((plugin) => plugin.pluginId === 'python-env') &&
+    values['python.pythonManager'] !== 'conda'
+  ) {
+    const url = 'https://pypi.org/simple/certifi/'
+    targetMap.set(url, {
+      id: `python:${url}`,
+      tool: 'python',
+      kind: 'mirror',
+      host: 'pypi.org',
+      url,
+    })
+  }
 
   for (const download of downloads) {
     const host = new URL(download.url).host

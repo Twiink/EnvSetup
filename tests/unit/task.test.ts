@@ -23,6 +23,7 @@ import type {
   PluginInstallResult,
   PluginVerifyResult,
 } from '../../src/main/core/contracts'
+import { checkpointInstall } from '../../src/main/core/installCheckpoint'
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -341,6 +342,74 @@ describe('executeTask', () => {
 
   afterEach(async () => {
     await rm(tasksDir, { recursive: true, force: true })
+  })
+
+  it('persists ownership before a partial install fails and retains it for retry', async () => {
+    const task = makeTask(['plugin-a'])
+    const result = await executeTask({
+      task,
+      tasksDir,
+      platform: 'darwin',
+      dryRun: false,
+      registry: {
+        'plugin-a': {
+          install: async (input) => {
+            await checkpointInstall(input, {
+              rollbackCommands: ['uninstall-owned-package'],
+              context: { packageBaselineRecorded: true, packageExistedBefore: false },
+            })
+            const stored = await loadTask(task.id, tasksDir)
+            expect(stored.plugins[0].lastResult?.rollbackCommands).toEqual([
+              'uninstall-owned-package',
+            ])
+            throw new Error('installation interrupted after writing files')
+          },
+          verify: vi.fn(),
+        },
+      },
+    })
+    expect(result.status).toBe('failed')
+    expect(result.plugins[0].lastResult?.context?.packageExistedBefore).toBe(false)
+    const retried = await prepareTaskPluginRetry({ task: result, pluginId: 'plugin-a', tasksDir })
+    expect(retried.plugins[0].lastResult?.rollbackCommands).toEqual(['uninstall-owned-package'])
+  })
+
+  it('retains rollback commands when verification throws', async () => {
+    const installResult = makeInstallResult({ rollbackCommands: ['uninstall-owned-tool'] })
+    const result = await executeTask({
+      task: makeTask(['plugin-a']),
+      tasksDir,
+      platform: 'darwin',
+      dryRun: true,
+      registry: {
+        'plugin-a': {
+          install: vi.fn().mockResolvedValue(installResult),
+          verify: vi.fn().mockRejectedValue(new Error('connection failed')),
+        },
+      },
+    })
+    expect(result.status).toBe('failed')
+    expect(result.plugins[0].lastResult?.rollbackCommands).toEqual(['uninstall-owned-tool'])
+  })
+
+  it('waits for environment persistence before reporting success', async () => {
+    const applyEnvironment = vi.fn().mockRejectedValue(new Error('profile is read-only'))
+    const result = await executeTask({
+      task: makeTask(['plugin-a']),
+      tasksDir,
+      platform: 'darwin',
+      dryRun: true,
+      applyEnvironment,
+      registry: {
+        'plugin-a': {
+          install: vi.fn().mockResolvedValue(makeInstallResult()),
+          verify: vi.fn().mockResolvedValue(makeVerifyResult()),
+        },
+      },
+    })
+    expect(applyEnvironment).toHaveBeenCalledOnce()
+    expect(result.status).toBe('failed')
+    expect(result.plugins[0].error).toBe('profile is read-only')
   })
 
   it('marks plugin failed when no implementation is registered', async () => {

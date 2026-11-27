@@ -19,9 +19,9 @@
   "defaults": {
     "node.nodeManager": "nvm",
     "node.nodeVersion": "20.11.1",
-    "node.installRootDir": "./.envsetup-data/toolchain",
-    "node.npmCacheDir": "./.envsetup-data/npm-cache",
-    "node.npmGlobalPrefix": "./.envsetup-data/npm-global"
+    "node.installRootDir": "~/.nvm",
+    "node.npmCacheDir": "~/.npm",
+    "node.npmGlobalPrefix": "~/.local"
   },
   "overrides": {
     "node.nodeManager": {
@@ -55,7 +55,11 @@
     "node.npmGlobalPrefix": {
       "type": "path",
       "editable": true,
-      "required": true
+      "required": true,
+      "dependsOn": {
+        "field": "node.nodeManager",
+        "equals": "node"
+      }
     }
   },
   "checks": ["node"],

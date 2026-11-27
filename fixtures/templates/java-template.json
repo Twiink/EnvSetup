@@ -19,7 +19,7 @@
   "defaults": {
     "java.javaManager": "sdkman",
     "java.javaVersion": "21",
-    "java.installRootDir": "./.envsetup-data/toolchain"
+    "java.installRootDir": "~/.sdkman"
   },
   "overrides": {
     "java.javaManager": {

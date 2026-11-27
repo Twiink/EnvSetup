@@ -181,7 +181,12 @@ function isAbortError(error: unknown): boolean {
     return true
   }
 
-  if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ABORT_ERR') {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'ABORT_ERR'
+  ) {
     return true
   }
 
@@ -248,7 +253,9 @@ export function applyPluginResult(
       throw new Error(`Unknown plugin snapshot: ${pluginId}`)
     }
 
-    plugin.lastResult = installResult
+    plugin.lastResult = verifyResult.version
+      ? { ...installResult, version: verifyResult.version }
+      : installResult
     plugin.verifyResult = verifyResult
     plugin.context = installResult.context ?? {}
     plugin.status =
@@ -289,6 +296,7 @@ export async function executeTask(options: {
   runtimeContext?: Record<string, Primitive>
   abortSignal?: AbortSignal
   emitTaskDone?: boolean
+  applyEnvironment?: (result: PluginInstallResult, pluginId: string) => Promise<void>
 }): Promise<InstallTask> {
   const dryRun = options.dryRun ?? true
   const emitTaskDone = options.emitTaskDone ?? true
@@ -381,6 +389,11 @@ export async function executeTask(options: {
       executionInput.onProgress = (event) => {
         options.onProgress?.({ ...event, taskId: nextTask.id })
       }
+      executionInput.previousInstallResult = draftPlugin.lastResult
+      executionInput.onInstallCheckpoint = async (result) => {
+        draftPlugin.lastResult = result
+        await persistTask(nextTask, options.tasksDir)
+      }
 
       // 执行顺序固定为 check -> prepare -> install -> verify，保证状态可预测。
       throwIfAborted(options.abortSignal)
@@ -398,11 +411,17 @@ export async function executeTask(options: {
 
       throwIfAborted(options.abortSignal)
       const installResult = await runner.install(executionInput)
+      // 验证失败或取消时仍保留卸载命令与服务信息，以便完整回滚。
+      draftPlugin.lastResult = installResult
+      await persistTask(nextTask, options.tasksDir)
       throwIfAborted(options.abortSignal)
       const verifyResult = await runner.verify({
         ...executionInput,
         installResult,
       })
+
+      if (verifyResult.status === 'verified_success')
+        await options.applyEnvironment?.(installResult, plugin.pluginId)
 
       nextTask = applyPluginResult(nextTask, plugin.pluginId, installResult, verifyResult)
       await appendTaskLog(
@@ -459,9 +478,7 @@ export async function executeTask(options: {
         context: {
           taskId: nextTask.id,
           errorCode: resolveErrorCode(error),
-          pluginLogs: nextTask.plugins
-            .find((p) => p.pluginId === plugin.pluginId)
-            ?.logs.slice(-10),
+          pluginLogs: nextTask.plugins.find((p) => p.pluginId === plugin.pluginId)?.logs.slice(-10),
         },
       })
       await appendTaskLog(
@@ -584,7 +601,7 @@ export async function prepareTaskPluginRetry(options: {
     plugin.logs = []
     plugin.error = undefined
     plugin.errorCode = undefined
-    plugin.lastResult = undefined
+    // 重试继续使用最初的安装归属和恢复信息，不能把上次失败新装的包当成外部软件。
     plugin.verifyResult = undefined
     plugin.context = {}
     plugin.finishedAt = undefined
