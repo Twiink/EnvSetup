@@ -1,5 +1,15 @@
 /**
- * 探测已安装工具链，并整理成渲染层可消费的环境快照。
+ * 已安装开发环境的检测、清理计划生成与执行。
+ *
+ * 检测同时覆盖三类来源：
+ * - 模板/任务正在使用的目标目录（managed_root）；
+ * - 环境变量声明或管理器根目录（manager_root/runtime_home）；
+ * - PATH 中实际可执行的二进制（runtime_executable）。
+ *
+ * 清理不能只依赖路径字符串推断，因此先由检测器给出 `cleanupPath`/`cleanupEnvKey`，
+ * 再由 `buildCleanupPlan` 识别 Homebrew、Scoop、nvm、SDKMAN、pyenv、Conda、
+ * Memurai 等安装方式，生成“官方卸载命令 + 可删除目录 + 环境变量 + profile 片段”
+ * 的组合计划。所有删除路径再次经过 protectedPaths 安全校验。
  */
 
 import { constants } from 'node:fs'
@@ -35,7 +45,11 @@ import {
   removeShellLines,
 } from './shellProfile'
 import { collectPluginInstallPaths } from './installTracking'
-import { readDatabaseService, stopDatabasesInPaths, removeDatabaseAutostartsInPaths } from './databaseService'
+import {
+  readDatabaseService,
+  stopDatabasesInPaths,
+  removeDatabaseAutostartsInPaths,
+} from './databaseService'
 import { nativePythonCleanup } from './nativePython'
 import { mapTemplateValuesToPluginParams } from './template'
 
@@ -51,6 +65,7 @@ const SUPPORTED_ENVIRONMENT_CHECKS = new Set<EnvironmentTool>([
   'maven',
 ])
 
+/** 单个检测环境展开后的清理范围；路径和命令在校验前仍可能为空。 */
 type CleanupPlan = {
   detection: DetectedEnvironment
   trackedPaths: string[]
@@ -70,6 +85,7 @@ const DARWIN_EXTRA_PATH_ENTRIES = [
   '/usr/local/sbin',
 ]
 
+/** 去重并丢弃空值；保持首次出现顺序，便于命令/路径输出稳定。 */
 function uniqueStrings(values: Array<string | undefined>): string[] {
   return [
     ...new Set(
@@ -78,14 +94,17 @@ function uniqueStrings(values: Array<string | undefined>): string[] {
   ]
 }
 
+/** 将字符串安全嵌入 profile 解析正则。 */
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+/** 返回路径最后一段的小写形式，用于识别可执行文件名。 */
 function lastPathSegment(targetPath: string): string {
   return targetPath.split(/[/\\]/).filter(Boolean).pop()?.toLowerCase() ?? ''
 }
 
+/** 不区分大小写地检查字符串是否包含任一关键词。 */
 function includesAnyKeyword(value: string, keywords: string[]): boolean {
   const normalizedValue = value.toLowerCase()
   return keywords.some((keyword) => normalizedValue.includes(keyword))
@@ -102,10 +121,12 @@ function candidateNameMatches(candidate: string, keywords: string[]): boolean {
   return /^v?\d+(?:[._-]\d+)*/.test(name) && includesAnyKeyword(segments.at(-2) ?? '', keywords)
 }
 
+/** POSIX shell 单引号转义。 */
 function quotePosixShell(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** 判断路径是否是 jenv 的 Java shim，而不是用户自行安装的 JDK。 */
 function isJenvShimPath(targetPath: string): boolean {
   const normalizedPath = resolve(targetPath).toLowerCase()
   const separator = process.platform === 'win32' ? '\\' : '/'
@@ -115,6 +136,7 @@ function isJenvShimPath(targetPath: string): boolean {
   )
 }
 
+/** 判断路径是否是 pyenv 的 Python shim。 */
 function isPyenvShimPath(targetPath: string): boolean {
   const normalizedPath = resolve(targetPath).toLowerCase()
   const separator = process.platform === 'win32' ? '\\' : '/'
@@ -124,16 +146,19 @@ function isPyenvShimPath(targetPath: string): boolean {
   )
 }
 
+/** 路径中包含 nvm/.nvm 时视为管理器路径；仍需后续候选路径校验。 */
 function isNvmManagedPath(targetPath: string): boolean {
   const normalizedPath = resolve(targetPath).toLowerCase()
   const separator = process.platform === 'win32' ? '\\' : '/'
   return normalizedPath.includes(`${separator}nvm`) || normalizedPath.includes(`${separator}.nvm`)
 }
 
+/** SDKMAN 的路径特征足够独特，可直接用于选择卸载流程。 */
 function isSdkmanManagedPath(targetPath: string): boolean {
   return resolve(targetPath).toLowerCase().includes('sdkman')
 }
 
+/** 识别 Miniconda/Anaconda、独立 conda 或 `envs/<name>` 环境。 */
 function isCondaManagedPath(targetPath: string): boolean {
   const normalizedPath = resolve(targetPath).toLowerCase()
   return (
@@ -155,6 +180,8 @@ const PYTHON_ROOT_KEYWORDS = [
 ]
 
 // 下面几组 infer* 函数会从可执行文件路径反推安装根目录，只在目录名能看出归属时才返回。
+// 这是清理计划的关键安全约束：不能仅凭 `bin/node` 就推断父目录属于 EnvSetup。
+/** 从 POSIX 或 Windows 的 Node 可执行文件路径反推可清理安装根。 */
 function inferNodeInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
@@ -182,6 +209,12 @@ function inferNodeInstallRootFromExecutable(executablePath: string): string | un
   return undefined
 }
 
+/**
+ * 从 Java 可执行文件路径反推 JAVA_HOME。
+ *
+ * macOS 的 `.app/Contents/Home`、Unix 的 `<root>/bin/java` 和 Windows 的
+ * `<root>\bin\java.exe` 布局不同；目录名必须带 Java/JDK 特征才接受。
+ */
 function inferJavaHomeFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
@@ -223,6 +256,12 @@ function inferJavaHomeFromExecutable(executablePath: string): string | undefined
   return undefined
 }
 
+/**
+ * 从 Python 可执行文件反推安装根。
+ *
+ * Windows 的 `Scripts\python.exe` 需要退到其上一级；Microsoft Store 的
+ * WindowsApps 别名目录被排除，避免把系统占位程序当作可清理安装。
+ */
 function inferPythonInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
@@ -245,6 +284,7 @@ function inferPythonInstallRootFromExecutable(executablePath: string): string | 
   return undefined
 }
 
+/** 从 Git 的 bin/cmd 可执行文件路径反推安装根。 */
 function inferGitInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
@@ -268,6 +308,7 @@ function inferGitInstallRootFromExecutable(executablePath: string): string | und
   return undefined
 }
 
+/** 从 mysql/mysqld 的 bin 路径反推 MySQL 或兼容发行版根目录。 */
 function inferMysqlInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
@@ -287,6 +328,7 @@ function inferMysqlInstallRootFromExecutable(executablePath: string): string | u
   return undefined
 }
 
+/** 从 redis-server/redis-cli 或 Windows Memurai 可执行文件反推安装根。 */
 function inferRedisInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
@@ -323,6 +365,12 @@ function inferRedisInstallRootFromExecutable(executablePath: string): string | u
   return undefined
 }
 
+/**
+ * 识别 Windows Memurai 安装根。
+ *
+ * 输入可以是可执行文件本身，也可以是安装目录；只在确实存在 Memurai
+ * 二进制时返回，避免仅凭 REDIS_HOME 文本误判。
+ */
 async function resolveMemuraiRedisRoot(targetPath: string): Promise<string | undefined> {
   if (process.platform !== 'win32') {
     return undefined
@@ -350,6 +398,7 @@ async function resolveMemuraiRedisRoot(targetPath: string): Promise<string | und
   return undefined
 }
 
+/** 从 mvn/mvn.cmd 的 bin 路径反推 Maven 安装根。 */
 function inferMavenInstallRootFromExecutable(executablePath: string): string | undefined {
   const normalizedPath = resolve(executablePath)
 
@@ -368,18 +417,22 @@ function inferMavenInstallRootFromExecutable(executablePath: string): string | u
   return undefined
 }
 
+/** jenv 的默认根目录；仅在环境变量与 profile 均未提供时使用。 */
 function buildJenvRootCandidate(): string {
   return join(homedir(), '.jenv')
 }
 
+/** pyenv 未通过环境变量声明时使用的默认安装根。 */
 function buildPyenvRootCandidate(): string {
   return join(homedir(), '.pyenv')
 }
 
+/** nvm 未通过 NVM_DIR 声明时使用的默认安装根。 */
 function buildNvmRootCandidate(): string {
   return join(homedir(), '.nvm')
 }
 
+/** Scoop 路径识别只在 Windows 启用，避免 POSIX 路径中偶然出现 scoop 目录。 */
 function isScoopManagedPath(targetPath: string): boolean {
   if (process.platform !== 'win32') {
     return false
@@ -388,6 +441,7 @@ function isScoopManagedPath(targetPath: string): boolean {
   return resolve(targetPath).toLowerCase().includes('\\scoop\\')
 }
 
+/** 判断路径是否位于 conda 根目录的 `envs/<name>` 下。 */
 function isNestedCondaEnv(targetPath: string): boolean {
   const normalizedPath = resolve(targetPath).toLowerCase()
   return process.platform === 'win32'
@@ -395,6 +449,7 @@ function isNestedCondaEnv(targetPath: string): boolean {
     : normalizedPath.includes('/envs/')
 }
 
+/** 从 Homebrew Cellar 路径解析出的 formula 和具体版本目录。 */
 type HomebrewKeg = {
   prefix: string
   formula: string
@@ -404,7 +459,12 @@ type HomebrewKeg = {
 const HOMEBREW_KNOWN_PREFIXES = ['/opt/homebrew', '/usr/local', '/usr/local/Homebrew']
 const HOMEBREW_FORMULA_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]*(?:@[A-Za-z0-9._+-]+)?$/
 
-// 只认 <prefix>/Cellar/<formula>/<version>/... 布局，/usr/bin/git、~/bin/mvn 这类路径不算 Homebrew 安装。
+/**
+ * 只认 `<prefix>/Cellar/<formula>/<version>/...` 布局。
+ *
+ * `/usr/bin/git`、`~/bin/mvn` 这类路径不算 Homebrew 安装；未知 prefix 还必须
+ * 实际存在 `bin/brew` 才接受，防止任意伪装目录触发 brew uninstall。
+ */
 async function resolveHomebrewKeg(targetPath: string): Promise<HomebrewKeg | undefined> {
   if (process.platform !== 'darwin') {
     return undefined
@@ -428,6 +488,7 @@ async function resolveHomebrewKeg(targetPath: string): Promise<HomebrewKeg | und
   return { prefix, formula, kegDir: join(prefix, 'Cellar', formula, version) }
 }
 
+/** 把 Scoop 根目录规范化为 `<root>/apps/<package>`；已指向 apps 子目录时保持。 */
 function resolveScoopPackagePath(scoopRoot: string, packageName: string): string {
   const normalizedPath = resolve(scoopRoot)
   const lowerPath = normalizedPath.toLowerCase()
@@ -436,10 +497,12 @@ function resolveScoopPackagePath(scoopRoot: string, packageName: string): string
     : join(normalizedPath, 'apps', packageName)
 }
 
+/** 返回 Scoop Git 包的应用目录。 */
 function resolveScoopGitPath(scoopRoot: string): string {
   return resolveScoopPackagePath(scoopRoot, 'git')
 }
 
+/** 返回 SDKMAN Java candidates 目录，兼容传入 SDKMAN 根或 candidates/java。 */
 function resolveSdkmanJavaPath(sdkmanPath: string): string {
   const normalizedPath = resolve(sdkmanPath)
   const javaSuffix = join('candidates', 'java')
@@ -448,7 +511,12 @@ function resolveSdkmanJavaPath(sdkmanPath: string): string {
     : join(normalizedPath, 'candidates', 'java')
 }
 
-// 卸载失败时命令返回非零，清理流程随之中止，不再手动删除 keg，避免破坏依赖它的其他 formula。
+/**
+ * 生成 Homebrew 卸载命令。
+ *
+ * 卸载失败时返回非零，清理流程随之中止，不再手动删除 keg，
+ * 避免破坏依赖该 formula 的其他包。
+ */
 function buildHomebrewFormulaCleanupCommand(keg: HomebrewKeg): string {
   const formula = quotePosixShell(keg.formula)
   return [
@@ -459,10 +527,17 @@ function buildHomebrewFormulaCleanupCommand(keg: HomebrewKeg): string {
   ].join('; ')
 }
 
+/** 在 PowerShell 中定位 scoop 并推导 `$env:SCOOP`，兼容 shim 不在 PATH 的情况。 */
 function buildResolveScoopCommand(): string {
   return "$scoop = $null; $candidate = Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd'; if (Test-Path $candidate) { $scoop = $candidate }; if (-not $scoop) { $scoop = Get-Command 'scoop.cmd' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if (-not $scoop) { $scoop = Get-Command 'scoop' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if ($scoop -and -not $env:SCOOP) { $env:SCOOP = Split-Path (Split-Path $scoop -Parent) -Parent }"
 }
 
+/**
+ * 生成 PowerShell 函数 `Get-ScoopGitPrefix`。
+ *
+ * 优先询问 `scoop prefix git`，失败时回退到 `apps\git\current` 或唯一版本目录；
+ * 返回 null 表示没有可验证的 Git 前缀。
+ */
 function buildResolveScoopGitPrefixFunction(): string {
   return [
     'function Get-ScoopGitPrefix {',
@@ -494,6 +569,12 @@ function buildResolveScoopGitPrefixFunction(): string {
   ].join('\n')
 }
 
+/**
+ * 生成 Scoop Git 清理命令。
+ *
+ * 先调用官方 uninstall，再验证安装前缀是否消失；只有官方卸载失败后才做
+ * 受限于 `apps\git` 和 git shim 的残留清理，绝不删除整个 Scoop。
+ */
 function buildScoopGitCleanupCommand(): string {
   return [
     buildResolveScoopGitPrefixFunction(),
@@ -514,6 +595,12 @@ function buildScoopGitCleanupCommand(): string {
   ].join('; ')
 }
 
+/**
+ * 生成通用 Scoop 包清理命令。
+ *
+ * 官方 uninstall 后移除指定 shim，并在包目录仍存在时清理该包的 apps 目录；
+ * 不处理其他包，也不修改 Scoop 全局配置。
+ */
 function buildScoopPackageCleanupCommand(packageName: string, shimNames: string[]): string {
   return [
     buildResolveScoopCommand(),
@@ -527,6 +614,7 @@ function buildScoopPackageCleanupCommand(packageName: string, shimNames: string[
   ].join('; ')
 }
 
+/** 生成 MySQL 的 Scoop 卸载脚本，只移除 MySQL 包自身和 shim。 */
 function buildScoopMysqlCleanupCommand(): string {
   return buildScoopPackageCleanupCommand('mysql', [
     'mysql.exe',
@@ -536,6 +624,7 @@ function buildScoopMysqlCleanupCommand(): string {
   ])
 }
 
+/** 生成 Redis 的 Scoop 卸载脚本，只移除 Redis 包自身和 shim。 */
 function buildScoopRedisCleanupCommand(): string {
   return buildScoopPackageCleanupCommand('redis', [
     'redis-server.exe',
@@ -545,6 +634,12 @@ function buildScoopRedisCleanupCommand(): string {
   ])
 }
 
+/**
+ * 生成 Memurai 的 MSI 卸载命令。
+ *
+ * Memurai 是 Windows 上 Redis 兼容服务；官方卸载入口在注册表 Uninstall 项中。
+ * 要求管理员权限，优先使用 QuietUninstallString/产品码，不直接删除 Program Files。
+ */
 function buildMemuraiRedisCleanupCommand(installDir?: string): string {
   const removeInstallDir = installDir
     ? `if (Test-Path '${installDir.replace(/'/g, "''")}') { Remove-Item -LiteralPath '${installDir.replace(/'/g, "''")}' -Recurse -Force -ErrorAction SilentlyContinue }`
@@ -570,10 +665,12 @@ function buildMemuraiRedisCleanupCommand(installDir?: string): string {
     .join('; ')
 }
 
+/** 生成 Maven 的 Scoop 卸载脚本，只移除 Maven 包自身和 shim。 */
 function buildScoopMavenCleanupCommand(): string {
   return buildScoopPackageCleanupCommand('maven', ['mvn.cmd'])
 }
 
+/** 用 conda 自身删除命名环境，避免留下 envs 目录和包缓存登记。 */
 function buildCondaEnvCleanupCommand(cleanupPath: string): string {
   if (process.platform === 'win32') {
     const windowsPath = cleanupPath.replace(/'/g, "''")
@@ -591,6 +688,7 @@ function buildCondaEnvCleanupCommand(cleanupPath: string): string {
   return `for CONDA_BIN in '${quotedPath}/bin/conda' '${parentPath}/bin/conda'; do if [ -x "$CONDA_BIN" ]; then "$CONDA_BIN" env remove -y --prefix '${quotedPath}' >/dev/null 2>&1 || true; break; fi; done`
 }
 
+/** 顺序执行卸载命令；单条失败不阻止其他工具清理，错误带命令序号返回。 */
 async function runCleanupCommands(
   commands: string[],
 ): Promise<Array<{ path: string; error: string }>> {
@@ -611,6 +709,14 @@ async function runCleanupCommands(
   return errors
 }
 
+/**
+ * 根据检测结果推导清理步骤。
+ *
+ * 顺序很重要：先从真实路径解析，再识别官方包管理器；否则 Homebrew Cellar
+ * 或 Scoop 目录会被当作普通目录直接删除，破坏包管理器数据库。
+ * `trackedPaths` 是快照范围，`removePaths` 是最终可删除范围，两者故意分开：
+ * 包管理器流可能只追踪 keg/包目录，却通过命令卸载。
+ */
 async function buildCleanupPlan(detection: DetectedEnvironment): Promise<CleanupPlan> {
   const trackedPaths: string[] = []
   const removePaths: string[] = []
@@ -661,6 +767,7 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
   }
 
   if (detection.source.endsWith('.dataDir')) {
+    // 数据库数据目录由独立服务生命周期管理，不再向上推断可执行文件根目录。
     addRemovePaths(resolvedCleanupPath)
     return buildPlan()
   }
@@ -668,6 +775,7 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
   // Homebrew 安装交给 brew uninstall，不直接删除 Cellar 里的文件。
   const homebrewKeg = await resolveHomebrewKeg(resolvedCleanupPath)
   if (homebrewKeg) {
+    // Homebrew 包必须走官方卸载；只快照 keg 目录，不追踪整个 Cellar 或 prefix。
     addTrackedPaths(homebrewKeg.kegDir)
     addCommands(buildHomebrewFormulaCleanupCommand(homebrewKeg))
     addProfileSubstrings(homebrewKeg.kegDir, join(homebrewKeg.prefix, 'opt', homebrewKeg.formula))
@@ -688,11 +796,13 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
         buildNvmRootCandidate(),
       )
       const nodeRoot = inferNodeInstallRootFromExecutable(resolvedCleanupPath)
+      // nvm 根与环境变量可能互相独立：删除前同时清理管理器根、当前版本根和持久化变量。
       addTrackedPaths(nvmRoot, nodeRoot)
       addRemovePaths(nvmRoot, nodeRoot, resolvedCleanupPath)
       addEnvKeys('NVM_DIR', 'NVM_HOME', 'NVM_SYMLINK', 'NVM_NODEJS_ORG_MIRROR', 'npm_config_prefix')
       addProfileSubstrings('nvm.sh', nvmRoot, buildNvmRootCandidate(), 'NVM_DIR', 'NVM_HOME')
     } else {
+      // 直装 Node 只清理版本化目录；不删除父级 Programs/共享前缀。
       const nodeRoot = inferNodeInstallRootFromExecutable(resolvedCleanupPath)
       addTrackedPaths(nodeRoot)
       addFirstRemovablePath(nodeRoot, resolvedCleanupPath)
@@ -708,6 +818,8 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
       const sdkmanRootCandidate =
         candidatesIndex >= 0 ? resolvedCleanupPath.slice(0, candidatesIndex) : resolvedCleanupPath
       const javaCandidatesDir = await firstExistingPath(resolveSdkmanJavaPath(sdkmanRootCandidate))
+      // SDKMAN 的目录结构是 <root>/candidates/java/<version>；
+      // 从候选路径反推出根目录，再交由官方卸载/删除逻辑处理。
       const sdkmanRoot = javaCandidatesDir ? sdkmanRootCandidate : undefined
       const javaHome = inferJavaHomeFromExecutable(resolvedCleanupPath)
       addTrackedPaths(javaCandidatesDir, javaHome)
@@ -715,10 +827,12 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
       addEnvKeys('SDKMAN_DIR', 'JAVA_HOME')
       addProfileSubstrings('sdkman-init.sh', sdkmanRoot, javaCandidatesDir, javaHome)
     } else if (detection.source === 'JAVA_HOME') {
+      // JAVA_HOME 指向具体 JDK；清理时只删该目录和变量，不推及其安装父目录。
       addRemovePaths(resolvedCleanupPath)
       addEnvKeys('JAVA_HOME')
       addProfileSubstrings(resolvedCleanupPath)
     } else if (isJenvShimPath(resolvedCleanupPath)) {
+      // jenv 的 shim 指向实际 JDK；删除 jenv 根和当前 JDK，但保留用户其他版本。
       const jenvRoot = await firstExistingPath(
         process.env.JENV_ROOT,
         await resolvePersistedEnvValue('JENV_ROOT'),
@@ -742,9 +856,13 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
   }
 
   if (detection.tool === 'python') {
-    const root = detection.kind === 'managed_root' ? resolvedCleanupPath : inferPythonInstallRootFromExecutable(resolvedCleanupPath)
+    const root =
+      detection.kind === 'managed_root'
+        ? resolvedCleanupPath
+        : inferPythonInstallRootFromExecutable(resolvedCleanupPath)
     const native = root ? await nativePythonCleanup(root) : undefined
     if (native && root) {
+      // 原生 Python 有 receipts/卸载器，必须走官方清理，不能仅删目录。
       addTrackedPaths(root, ...native.links)
       addRemovePaths(root, ...native.links)
       addCommands(...native.commands)
@@ -752,6 +870,7 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
       return buildPlan()
     }
     if (isPyenvShimPath(resolvedCleanupPath)) {
+      // pyenv 管理多个版本；清理当前 shim 对应根和 pyenv 根，其他版本随管理器删除。
       const pyenvRoot = await firstExistingPath(
         process.env.PYENV_ROOT,
         await resolvePersistedEnvValue('PYENV_ROOT'),
@@ -781,6 +900,7 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
         // 只删除这个 env，conda 本体和 conda init 区块保持不变。
         addCommands(buildCondaEnvCleanupCommand(pythonRoot))
       } else if (pythonRoot) {
+        // 独立 conda 根：记录 init 根，稍后只移除引用该根的 conda 初始化区块。
         condaInitRoots.push(pythonRoot)
       }
     } else {
@@ -794,6 +914,7 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
 
   if (detection.tool === 'git') {
     if (detection.source === 'SCOOP' || isScoopManagedPath(resolvedCleanupPath)) {
+      // Scoop 只卸载 git 包和 shim；不删除共享 Scoop 根，也不影响其他包。
       const scoopRoot = await firstExistingPath(
         process.env.SCOOP,
         await resolvePersistedEnvValue('SCOOP'),
@@ -846,6 +967,7 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
 
     if (detection.source === 'REDIS_HOME') {
       if (memuraiRoot) {
+        // Memurai 的 REDIS_HOME 指向安装目录；卸载必须通过 MSI 注册表入口。
         addTrackedPaths(memuraiRoot)
         addRemovePaths(memuraiRoot, resolvedCleanupPath)
         addCommands(buildMemuraiRedisCleanupCommand(memuraiRoot))
@@ -855,6 +977,7 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
       addEnvKeys('REDIS_HOME')
       addProfileSubstrings(memuraiRoot, resolvedCleanupPath)
     } else if (memuraiRoot) {
+      // 即便检测值来自 PATH，只要指向 Memurai 目录，也走同一 MSI 卸载流程。
       addTrackedPaths(memuraiRoot)
       addRemovePaths(memuraiRoot, resolvedCleanupPath)
       addCommands(buildMemuraiRedisCleanupCommand(memuraiRoot))
@@ -912,6 +1035,7 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
   return buildPlan()
 }
 
+/** 检查路径是否存在；只用于生成候选计划，不修改任何内容。 */
 async function pathExists(targetPath: string): Promise<boolean> {
   try {
     await access(targetPath, constants.F_OK)
@@ -921,6 +1045,7 @@ async function pathExists(targetPath: string): Promise<boolean> {
   }
 }
 
+/** 返回第一个存在的候选路径，用于环境变量/默认目录之间的优先级回退。 */
 async function firstExistingPath(
   ...candidatePaths: Array<string | undefined>
 ): Promise<string | undefined> {
@@ -933,10 +1058,17 @@ async function firstExistingPath(
   return undefined
 }
 
+/** 列出 EnvSetup 会读取/清理的 Unix shell profile 绝对路径。 */
 async function listUnixProfilePaths(): Promise<string[]> {
   return UNIX_PROFILE_FILE_NAMES.map((target) => join(homedir(), target))
 }
 
+/**
+ * 从 Unix profile 中读取持久化的变量值。
+ *
+ * 只解析简单的 `KEY=value`/`export KEY=value` 行，并取最后一次赋值；
+ * 不执行 shell 代码，因此解析失败时返回 undefined，而不是猜测。
+ */
 async function resolvePersistedEnvValue(key: string): Promise<string | undefined> {
   if (process.platform === 'win32') {
     return undefined
@@ -1007,7 +1139,12 @@ export function parseShellAssignedValue(raw: string): string | undefined {
   return quoted ? undefined : value
 }
 
-// 子串太短时容易误伤无关配置，路径类子串至少要有两级目录。
+/**
+ * 判断 profile 匹配子串是否足够具体。
+ *
+ * 太短的关键词会误删无关配置；受保护的系统路径也不应作为清理目标。
+ * 对非绝对路径（如 `nvm.sh`、`sdkman-init.sh`）只要求长度达到下限。
+ */
 function isSpecificProfileSubstring(substring: string): boolean {
   if (substring.length < 4) {
     return false
@@ -1020,6 +1157,10 @@ function isSpecificProfileSubstring(substring: string): boolean {
   return !isProtectedSystemPath(substring)
 }
 
+/**
+ * 检查一行是否引用了给定路径，并要求路径后不是版本/文件名继续字符。
+ * 例如 `/opt/node` 不应匹配 `/opt/node-tools`。
+ */
 function lineReferencesPath(line: string, needle: string): boolean {
   let index = line.indexOf(needle)
   while (index !== -1) {
@@ -1033,6 +1174,12 @@ function lineReferencesPath(line: string, needle: string): boolean {
   return false
 }
 
+/**
+ * 构造 profile 行匹配器。
+ *
+ * 生成多种等价写法：原始路径、shell 转义后的路径、反斜杠转路径、
+ * `$HOME/...`、`${HOME}/...`、`~/...`，以覆盖不同安装器/旧版本写入格式。
+ */
 function buildProfileLineMatcher(substrings: string[]): (line: string) => boolean {
   const needles = uniqueStrings(
     substrings.filter(isSpecificProfileSubstring).flatMap((substring) => {
@@ -1068,11 +1215,18 @@ function buildProfileLineMatcher(substrings: string[]): (line: string) => boolea
   }
 }
 
+/** 判断 conda init 块正文是否引用给定根目录；只删匹配根的块。 */
 function condaInitBlockMatchesRoot(bodyLines: string[], condaRoots: string[]): boolean {
   const body = bodyLines.join('\n')
   return condaRoots.some((condaRoot) => lineReferencesPath(body, condaRoot))
 }
 
+/**
+ * 清理 profile 中与待删工具相关的行。
+ *
+ * 先按根目录删除 conda 生成的标记块，再删除匹配具体工具路径的普通行，
+ * 最后清理空的 EnvSetup 托管块。返回新内容，不直接写文件，便于测试与 dry-run。
+ */
 export function cleanShellProfileContent(
   content: string,
   options: { substrings: string[]; condaInitRoots?: string[] },
@@ -1090,6 +1244,12 @@ export function cleanShellProfileContent(
   return next === content ? content : removeEmptyEnvsetupBlocks(next)
 }
 
+/**
+ * 依次清理所有 Unix profile。
+ *
+ * 只在内容实际变化时写文件，避免无意义的 mtime 更新；Windows 或没有任何
+ * 匹配条件时直接返回。
+ */
 async function cleanUnixProfiles(substrings: string[], condaInitRoots: string[]): Promise<void> {
   if ((substrings.length === 0 && condaInitRoots.length === 0) || process.platform === 'win32') {
     return
@@ -1111,6 +1271,7 @@ async function cleanUnixProfiles(substrings: string[], condaInitRoots: string[])
   }
 }
 
+/** 优先返回真实路径（解析符号链接），路径不存在时回退到原路径。 */
 async function resolveExistingRealPath(targetPath: string): Promise<string | undefined> {
   try {
     return await realpath(targetPath)
@@ -1119,6 +1280,7 @@ async function resolveExistingRealPath(targetPath: string): Promise<string | und
   }
 }
 
+/** 按工具/类型/路径/来源去重，保留第一次命中的检测信息。 */
 function uniqueDetections(detections: DetectedEnvironment[]): DetectedEnvironment[] {
   const seen = new Set<string>()
 
@@ -1132,6 +1294,7 @@ function uniqueDetections(detections: DetectedEnvironment[]): DetectedEnvironmen
   })
 }
 
+/** 在 Windows 上补充 .exe/.cmd/.bat 候选；POSIX 只使用原名称。 */
 function splitExecutableCandidates(binary: string): string[] {
   if (process.platform === 'win32') {
     return [binary, `${binary}.exe`, `${binary}.cmd`, `${binary}.bat`]
@@ -1140,10 +1303,17 @@ function splitExecutableCandidates(binary: string): string[] {
   return [binary]
 }
 
+/** 按名称排序后生成查找缓存键，使同一组候选名与顺序无关。 */
 function buildExecutableCacheKey(binaryNames: string[]): string {
   return [...binaryNames].sort().join('\u0000')
 }
 
+/**
+ * 在 PATH 与 macOS 常见 Homebrew 目录中查找可执行文件。
+ *
+ * 使用 `X_OK`，不只看文件存在；`lookupCache` 允许一次预检内复用同一次查找，
+ * 且缓存“未找到”结果，避免多个检测器重复扫描 PATH。
+ */
 export async function findExecutable(
   binaryNames: string[],
   lookupCache?: Map<string, string | undefined>,
@@ -1177,10 +1347,12 @@ export async function findExecutable(
   return undefined
 }
 
+/** 有明确环境变量键，或可安全删除的路径，才认为该检测项支持清理。 */
 function canCleanupDetection(cleanupPath?: string, cleanupEnvKey?: string): boolean {
   return Boolean(cleanupEnvKey) || Boolean(cleanupPath && isCleanupAllowedPath(cleanupPath))
 }
 
+/** 生成稳定检测 ID；渲染层用它关联清理结果与确认对话框。 */
 function buildDetection(input: Omit<DetectedEnvironment, 'id'>): DetectedEnvironment {
   return {
     id: `${input.tool}:${input.kind}:${input.source}:${input.path}`,
@@ -1188,11 +1360,16 @@ function buildDetection(input: Omit<DetectedEnvironment, 'id'>): DetectedEnviron
   }
 }
 
+/**
+ * 检测 Node 的模板目标、nvm 根、npm 全局前缀和 PATH 可执行文件。
+ * 只收集事实；是否支持清理由 cleanupPath/环境变量决定。
+ */
 async function detectNodeEnvironment(
   values: Record<string, Primitive>,
   executableLookupCache?: Map<string, string | undefined>,
 ): Promise<DetectedEnvironment[]> {
   const detections: DetectedEnvironment[] = []
+  // 模板显式配置的安装根优先于环境变量，代表本次任务真正会写入的位置。
   const installRootDir =
     typeof values.installRootDir === 'string'
       ? values.installRootDir
@@ -1213,6 +1390,7 @@ async function detectNodeEnvironment(
     )
   }
 
+  // nvm/npm 的持久化变量可能指向不同层级的管理器目录，分别展示并各自清理。
   if (process.env.NVM_DIR) {
     detections.push(
       buildDetection({
@@ -1255,6 +1433,7 @@ async function detectNodeEnvironment(
     )
   }
 
+  // PATH 只提供“当前实际可执行文件”的事实，回滚/清理仍由 infer* 和安全校验决定。
   const nodeExecutable = await findExecutable(['node'], executableLookupCache)
   if (nodeExecutable) {
     detections.push(
@@ -1272,12 +1451,14 @@ async function detectNodeEnvironment(
   return detections
 }
 
+/** 检测 Java 的模板目标、SDKMAN、JAVA_HOME 与 PATH 中的 java。 */
 async function detectJavaEnvironment(
   values: Record<string, Primitive>,
   executableLookupCache?: Map<string, string | undefined>,
 ): Promise<DetectedEnvironment[]> {
   const detections: DetectedEnvironment[] = []
 
+  // 任务模板目录、SDKMAN 管理器和 JAVA_HOME 都属于可展示的 Java 来源。
   const installRootDir =
     typeof values.installRootDir === 'string'
       ? values.installRootDir
@@ -1299,6 +1480,7 @@ async function detectJavaEnvironment(
   }
 
   if (process.env.SDKMAN_DIR) {
+    // SDKMAN 的 candidates/java 比 candidates 更具体；优先展示实际 Java 根。
     const sdkmanJavaPath = await firstExistingPath(
       join(process.env.SDKMAN_DIR, 'candidates', 'java'),
       join(process.env.SDKMAN_DIR, 'candidates'),
@@ -1332,6 +1514,7 @@ async function detectJavaEnvironment(
     )
   }
 
+  // PATH 上的 java 可能与 JAVA_HOME 不同，保留为独立检测项供用户辨析。
   const javaExecutable = await findExecutable(['java'], executableLookupCache)
   if (javaExecutable) {
     detections.push(
@@ -1349,12 +1532,14 @@ async function detectJavaEnvironment(
   return detections
 }
 
+/** 检测 Python 的模板目标、虚拟环境/Conda/pyenv 与 PATH 可执行文件。 */
 async function detectPythonEnvironment(
   values: Record<string, Primitive>,
   executableLookupCache?: Map<string, string | undefined>,
 ): Promise<DetectedEnvironment[]> {
   const detections: DetectedEnvironment[] = []
 
+  // 先记录模板目标，再补充虚拟环境、pyenv、conda 和 PATH 发现。
   const installRootDir =
     typeof values.installRootDir === 'string'
       ? values.installRootDir
@@ -1376,6 +1561,7 @@ async function detectPythonEnvironment(
   }
 
   for (const envKey of ['VIRTUAL_ENV', 'PYENV_ROOT', 'CONDA_PREFIX'] as const) {
+    // 每个变量只在存在时生成检测项，避免把空环境变量当作可清理对象。
     const envPath = process.env[envKey]
     if (!envPath) {
       continue
@@ -1411,12 +1597,14 @@ async function detectPythonEnvironment(
   return detections
 }
 
+/** 检测 Git 的模板目标、GIT_HOME、Scoop 包根与 PATH 可执行文件。 */
 async function detectGitEnvironment(
   values: Record<string, Primitive>,
   executableLookupCache?: Map<string, string | undefined>,
 ): Promise<DetectedEnvironment[]> {
   const detections: DetectedEnvironment[] = []
 
+  // 模板安装根是可清理范围；GIT_HOME 与 Scoop 根代表已有安装来源。
   const installRootDir =
     typeof values.installRootDir === 'string'
       ? values.installRootDir
@@ -1443,6 +1631,7 @@ async function detectGitEnvironment(
       continue
     }
 
+    // Scoop 根需要下钻到 apps/git，清理时不能把整个共享 Scoop 目录纳入范围。
     const resolvedGitPath =
       envKey === 'SCOOP' ? await firstExistingPath(resolveScoopGitPath(envPath)) : envPath
     if (!resolvedGitPath) {
@@ -1483,11 +1672,13 @@ async function detectGitEnvironment(
   return detections
 }
 
+/** 检测 MySQL 的模板目标、MYSQL_HOME 与 PATH 可执行文件。 */
 async function detectMysqlEnvironment(
   values: Record<string, Primitive>,
   executableLookupCache?: Map<string, string | undefined>,
 ): Promise<DetectedEnvironment[]> {
   const detections: DetectedEnvironment[] = []
+  // MySQL 数据目录由服务层另行检测；这里先收集安装与管理器位置。
   const installRootDir =
     typeof values.installRootDir === 'string'
       ? values.installRootDir
@@ -1522,6 +1713,7 @@ async function detectMysqlEnvironment(
     )
   }
 
+  // 服务端和客户端任一在 PATH 上都能说明系统已有 MySQL；二者只需展示首项。
   const mysqlExecutable = await findExecutable(['mysql', 'mysqld'], executableLookupCache)
   if (mysqlExecutable) {
     detections.push(
@@ -1539,11 +1731,13 @@ async function detectMysqlEnvironment(
   return detections
 }
 
+/** 检测 Redis/Memurai 的模板目标、REDIS_HOME 与 PATH 可执行文件。 */
 async function detectRedisEnvironment(
   values: Record<string, Primitive>,
   executableLookupCache?: Map<string, string | undefined>,
 ): Promise<DetectedEnvironment[]> {
   const detections: DetectedEnvironment[] = []
+  // 先识别任务目标与 REDIS_HOME，再按平台补充 Redis/Memurai 可执行文件。
   const installRootDir =
     typeof values.installRootDir === 'string'
       ? values.installRootDir
@@ -1579,6 +1773,7 @@ async function detectRedisEnvironment(
   }
 
   const redisExecutable = await findExecutable(
+    // Windows 直装实际是 Memurai，需要同时识别其 server/cli 名称。
     process.platform === 'win32'
       ? ['redis-server', 'redis-cli', 'memurai', 'memurai-cli']
       : ['redis-server', 'redis-cli'],
@@ -1600,11 +1795,13 @@ async function detectRedisEnvironment(
   return detections
 }
 
+/** 检测 Maven 的模板目标、MAVEN_HOME/M2_HOME、Scoop 包根与 PATH 可执行文件。 */
 async function detectMavenEnvironment(
   values: Record<string, Primitive>,
   executableLookupCache?: Map<string, string | undefined>,
 ): Promise<DetectedEnvironment[]> {
   const detections: DetectedEnvironment[] = []
+  // MAVEN_HOME 与历史 M2_HOME 均可能生效，任务安装根单独作为可清理目标。
   const installRootDir =
     typeof values.installRootDir === 'string'
       ? values.installRootDir
@@ -1645,6 +1842,7 @@ async function detectMavenEnvironment(
   }
 
   if (process.platform === 'win32' && process.env.SCOOP) {
+    // Scoop 只暴露 apps/maven 包目录，绝不把整个 Scoop 根当作 Maven 清理目标。
     const scoopMavenPath = await firstExistingPath(
       resolveScoopPackagePath(process.env.SCOOP, 'maven'),
     )
@@ -1680,6 +1878,12 @@ async function detectMavenEnvironment(
   return detections
 }
 
+/**
+ * 决定模板需要检测哪些工具。
+ *
+ * 优先使用模板显式 `checks`；未声明时按插件 ID 推导，保持旧模板可用。
+ * 只返回本应用支持检测的七个工具，未知 check 由插件自身负责。
+ */
 function resolveEnvironmentTargets(template: ResolvedTemplate): EnvironmentTool[] {
   const configuredChecks = template.checks.filter((check): check is EnvironmentTool =>
     SUPPORTED_ENVIRONMENT_CHECKS.has(check as EnvironmentTool),
@@ -1722,12 +1926,20 @@ function resolveEnvironmentTargets(template: ResolvedTemplate): EnvironmentTool[
   return targets
 }
 
+/**
+ * 检测模板涉及的全部工具，并关联数据库服务目录。
+ *
+ * 同一工具可能有多个检测项（模板目录、管理器、PATH），全部返回供 UI 展示；
+ * 共享一个 PATH 查找缓存，避免每个工具重复扫描目录。
+ */
 export async function detectTemplateEnvironments(
   template: ResolvedTemplate,
   values: Record<string, Primitive>,
 ): Promise<DetectedEnvironment[]> {
   const executableLookupCache = new Map<string, string | undefined>()
   const detectionParams = (pluginId: string) => {
+    // 把模板字段映射为插件参数，并通过安装路径解析器得到“本次会使用的”根目录，
+    // 使“已存在环境”检测能识别模板自定义安装目录。
     const params = mapTemplateValuesToPluginParams(pluginId, values)
     const installPath = collectPluginInstallPaths(
       pluginId,
@@ -1780,6 +1992,8 @@ export async function detectTemplateEnvironments(
   )
 
   for (const tool of ['mysql', 'redis'] as const) {
+    // 数据库数据目录中的服务状态会提供真实 server/client 路径；
+    // 若某个检测项包含这些二进制，给它附加 serviceDataDir，清理时可先停服务。
     const dataDir = values[`${tool}.dataDir`]
     const service = typeof dataDir === 'string' ? await readDatabaseService(dataDir) : undefined
     if (service?.tool === tool) {
@@ -1820,10 +2034,12 @@ export async function detectTemplateEnvironments(
   return uniqueDetections(detections.flat())
 }
 
+/** 清理调用选项；dry-run 只生成计划，不写入文件或操作系统状态。 */
 type CleanupOptions = {
   dryRun?: boolean
 }
 
+/** 根据清理计划生成 dry-run 结果；不触碰任何文件/进程。 */
 function buildDryRunCleanupResult(plan: CleanupPlan): CleanupEnvironmentResult {
   const parts = [
     `run ${plan.commands.length} cleanup command(s)`,
@@ -1842,11 +2058,19 @@ function buildDryRunCleanupResult(plan: CleanupPlan): CleanupEnvironmentResult {
   }
 }
 
+/**
+ * 执行单个环境的清理。
+ *
+ * 真跑按顺序：停止数据库 -> 撤销自启 -> 官方卸载命令 -> 删除路径 ->
+ * 清理环境变量 -> 清理 profile。路径删除失败会区分权限错误并尝试一次提权；
+ * 其他错误继续清理剩余资源，最后把聚合错误抛出，避免静默忽略部分失败。
+ */
 export async function cleanupDetectedEnvironment(
   detection: DetectedEnvironment,
   options: CleanupOptions = {},
 ): Promise<CleanupEnvironmentResult> {
   if (!detection.cleanupSupported) {
+    // cleanupSupported 来自检测器，不允许 UI 伪造一个 detection 绕过。
     throw new Error(`Cleanup is not supported for ${detection.path}`)
   }
 
@@ -1871,6 +2095,7 @@ export async function cleanupDetectedEnvironment(
   const platform = (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin'
 
   for (const removePath of plan.removePaths) {
+    // 记录清理前是否存在，避免把“本来不存在”报告为已删除。
     const existedBeforeCleanup = await pathExists(removePath)
     try {
       await rm(removePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
@@ -1903,6 +2128,8 @@ export async function cleanupDetectedEnvironment(
   }
 
   for (const envKey of plan.clearEnvKeys) {
+    // 先写持久化配置，再删除当前进程变量；这样即使写 profile 失败，
+    // 当前会话也不会继续误用待清理的路径。
     await clearPersistedEnvKey({
       key: envKey,
       platform: (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin',
@@ -1913,6 +2140,7 @@ export async function cleanupDetectedEnvironment(
   await cleanUnixProfiles(plan.profileSubstrings, plan.condaInitRoots)
 
   if (commandErrors.length > 0 || removalErrors.length > 0) {
+    // 环境变量/profile 已经尽可能清理；把命令和路径错误合并抛出供事务层展示。
     throw new Error([...commandErrors, ...removalErrors].map((error) => error.error).join(' | '))
   }
 
@@ -1940,6 +2168,12 @@ export async function cleanupDetectedEnvironment(
   }
 }
 
+/**
+ * 批量清理多个检测项。
+ *
+ * 先统一停止本次涉及的所有数据库，避免后续逐个清理时反复停止/启动；
+ * 单项失败记录但不阻止其他环境。真实清理返回不含 snapshotId，快照由 IPC 层创建。
+ */
 export async function cleanupDetectedEnvironments(
   detections: DetectedEnvironment[],
   options: CleanupOptions = {},
@@ -1983,6 +2217,12 @@ export async function cleanupDetectedEnvironments(
   }
 }
 
+/**
+ * 汇总批量清理将触及的路径，供清理前快照使用。
+ *
+ * 与真正删除的 removePaths 不完全相同：这里包含被跟踪但可能由命令卸载的
+ * 安装根，确保回滚快照能覆盖整个安装状态。受保护路径已由 buildCleanupPlan 过滤。
+ */
 export async function collectCleanupTrackedPaths(
   detections: DetectedEnvironment[],
 ): Promise<string[]> {

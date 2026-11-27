@@ -1,3 +1,8 @@
+/**
+ * 验证模板运行时的 Java、Redis 构建依赖和版本兼容性预检。
+ *
+ * 通过环境探测和命令输出 mock 覆盖缺失依赖、Java 版本过低/过新等分支。
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { findExecutable } from '../../src/main/core/environment'
 import { execFileAsync } from '../../src/main/core/exec'

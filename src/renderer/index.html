@@ -1,13 +1,21 @@
 <!doctype html>
-<!-- 提供 Electron 渲染层挂载 React 应用的 HTML 外壳。 -->
+<!--
+  Electron 渲染层的最小 HTML 外壳：
+  - `#root` 是 React 的唯一挂载点；
+  - `main.tsx` 以 ES module 加载，入口样式在模块内导入；
+  - 页面不加载远程脚本，内容全部来自本地打包资源。
+-->
 <html lang="zh-CN">
   <head>
+    <!-- 固定 UTF-8 与视口，避免不同平台的默认缩放和中文乱码。 -->
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>开工吧</title>
   </head>
   <body>
+    <!-- React 渲染树挂载点，具体界面由 main.tsx 创建。 -->
     <div id="root"></div>
+    <!-- Vite/electron-vite 会处理该入口并注入开发/生产资源。 -->
     <script type="module" src="./main.tsx"></script>
   </body>
 </html>

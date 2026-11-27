@@ -1,20 +1,26 @@
+# electron-builder 打包配置。
+# 应用只携带编译后的 out/ 与内置模板；图标和安装器资源来自 build/。
 appId: com.envsetup.app
 productName: 开工吧
 
+# 产物名带版本、平台和架构，发布到 GitHub Releases 时避免互相覆盖。
 artifactName: 'EnvSetup-${version}-${os}-${arch}.${ext}'
 
 publish:
   provider: github
 
 directories:
+  # 构建产物与构建资源分目录，避免把源码/测试打进安装包。
   output: dist
   buildResources: build
 
 files:
+  # 只打包运行必需文件；fixtures/templates 是主进程读取的内置模板。
   - out/**/*
   - fixtures/templates/**/*
 
 mac:
+  # macOS 生成 DMG 与可分发 zip，图标使用 build-icons.sh 产出的 icns。
   icon: build/icon.icns
   category: public.app-category.developer-tools
   target:
@@ -22,6 +28,7 @@ mac:
     - zip
 
 win:
+  # Windows 同时提供安装器和便携版，方便测试与无管理员场景。
   icon: build/icon.ico
   target:
     - nsis

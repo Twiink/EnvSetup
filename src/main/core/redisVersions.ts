@@ -2,15 +2,25 @@
  * 返回当前平台可用的 Redis 版本列表。
  */
 
+/** 应用支持获取 Redis/Memurai 版本的两个平台。 */
 type RedisPlatform = 'darwin' | 'win32'
 
+/** 把当前进程平台收敛为支持列表，非 Windows 一律按 macOS 分支处理。 */
 function currentPlatform(): RedisPlatform {
   return process.platform === 'win32' ? 'win32' : 'darwin'
 }
 
+/** macOS 使用 Redis 官方源码构建，列表来自已验证的稳定补丁版本。 */
 export const DEFAULT_REDIS_MACOS_VERSIONS = ['7.4.7', '7.4.6'] as const
+/** Windows 使用 Memurai Developer 安装包，版本列表与 macOS 分开维护。 */
 export const DEFAULT_REDIS_WINDOWS_VERSIONS = ['7.4.7'] as const
 
+/**
+ * 返回当前平台可直装的 Redis 版本。
+ *
+ * macOS 使用 Redis 官方源码构建，Windows 使用与官方合作的 Memurai Developer
+ * 安装包；两边分发来源不同，不能共用同一份版本列表。
+ */
 export async function listRedisVersions(
   platform: RedisPlatform = currentPlatform(),
 ): Promise<string[]> {

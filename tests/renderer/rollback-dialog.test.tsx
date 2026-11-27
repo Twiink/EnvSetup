@@ -63,7 +63,12 @@ describe('RollbackDialog', () => {
 
   it('renders suggestion list with radio buttons', () => {
     render(
-      <RollbackDialog locale="en" suggestions={suggestions} onExecute={vi.fn()} onClose={vi.fn()} />,
+      <RollbackDialog
+        locale="en"
+        suggestions={suggestions}
+        onExecute={vi.fn()}
+        onClose={vi.fn()}
+      />,
     )
 
     expect(screen.getByText('Before install')).toBeInTheDocument()
@@ -73,7 +78,12 @@ describe('RollbackDialog', () => {
 
   it('first suggestion is pre-selected', () => {
     render(
-      <RollbackDialog locale="en" suggestions={suggestions} onExecute={vi.fn()} onClose={vi.fn()} />,
+      <RollbackDialog
+        locale="en"
+        suggestions={suggestions}
+        onExecute={vi.fn()}
+        onClose={vi.fn()}
+      />,
     )
 
     expect(screen.getAllByRole('radio')[0]).toBeChecked()
@@ -82,7 +92,12 @@ describe('RollbackDialog', () => {
   it('calls onExecute with selected snapshot id when button clicked', () => {
     const onExecute = vi.fn()
     render(
-      <RollbackDialog locale="en" suggestions={suggestions} onExecute={onExecute} onClose={vi.fn()} />,
+      <RollbackDialog
+        locale="en"
+        suggestions={suggestions}
+        onExecute={onExecute}
+        onClose={vi.fn()}
+      />,
     )
 
     fireEvent.click(screen.getByRole('button', { name: 'Execute Rollback' }))
@@ -92,7 +107,12 @@ describe('RollbackDialog', () => {
   it('calls onClose when close button clicked', () => {
     const onClose = vi.fn()
     render(
-      <RollbackDialog locale="en" suggestions={suggestions} onExecute={vi.fn()} onClose={onClose} />,
+      <RollbackDialog
+        locale="en"
+        suggestions={suggestions}
+        onExecute={vi.fn()}
+        onClose={onClose}
+      />,
     )
 
     fireEvent.click(screen.getByRole('button', { name: 'Close' }))

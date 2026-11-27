@@ -12,8 +12,7 @@ import { suggestRollbackSnapshots, executeRollback } from '../../src/main/core/r
 
 const { execFileMock } = vi.hoisted(() => ({
   execFileMock: vi.fn((_file, _args, optionsOrCallback, maybeCallback) => {
-    const callback =
-      typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
+    const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
     callback(null, { stdout: '', stderr: '' })
   }),
 }))
@@ -300,8 +299,7 @@ describe('executeRollback', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     execFileMock.mockImplementation((_file, _args, optionsOrCallback, maybeCallback) => {
-      const callback =
-        typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
+      const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
       callback(null, { stdout: '', stderr: '' })
     })
     // Default: loadSnapshot returns a snapshot with empty shellConfigs
@@ -464,13 +462,11 @@ describe('executeRollback', () => {
 
     execFileMock
       .mockImplementationOnce((_file, _args, optionsOrCallback, maybeCallback) => {
-        const callback =
-          typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
+        const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
         callback(new Error('Permission denied'))
       })
       .mockImplementationOnce((_file, _args, optionsOrCallback, maybeCallback) => {
-        const callback =
-          typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
+        const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
         callback(null, { stdout: '', stderr: '' })
       })
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 将 icon/icon.png 转换为多平台图标，输出到 build/ 目录
 # 依赖：sips（macOS 内置）、iconutil（macOS 内置）、magick（ImageMagick 7）
+# 输入始终是同一张源 PNG；脚本会重建 iconset/临时目录，失败时由 set -e 中止。
 
 set -euo pipefail
 

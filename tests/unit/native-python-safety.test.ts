@@ -1,3 +1,9 @@
+/**
+ * 验证原生 Python 安装不会覆盖或接管已有版本。
+ *
+ * 覆盖精确命中、仅有版本前缀相似、以及用户已安装不同补丁版本时的复用和
+ * 回滚命令归属。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { access, readdir } from 'node:fs/promises'
 import { execFileAsync } from '../../src/main/core/exec'

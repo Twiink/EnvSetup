@@ -1,5 +1,9 @@
 /**
- * 基于插件结果与环境信息生成更丰富的增强预检结果。
+ * 增强预检：在执行前估算影响、冲突和磁盘/时间成本。
+ *
+ * 插件结果里已经包含下载清单、环境变量和计划路径，本模块据此构造“安装计划”。
+ * 由于这些结果来自各插件的 dry-run/规划阶段，而不是重新解析安装器，
+ * 文件大小和耗时属于保守估算，不应作为精确配额使用。
  */
 
 import { existsSync } from 'node:fs'
@@ -20,8 +24,11 @@ const MS_PER_COMMAND = 5_000
 const MS_PER_10MB_DOWNLOAD = 3_000
 
 /**
- * 从插件安装结果生成执行计划
- * 使用 PluginInstallResult.downloads 推断文件操作（从 URL 提取文件名）
+ * 从插件安装结果生成执行计划。
+ *
+ * 下载工件按文件名生成本地 create 操作，插件声明的 paths 也视为会创建/覆盖
+ * 的目标。重复路径会去重，避免两个插件引用同一目录时重复统计磁盘占用。
+ * 每个下载使用默认大小估算，因为规划阶段通常尚未拿到 Content-Length。
  */
 export function generateInstallPlan(pluginResults: PluginInstallResult[]): InstallPlan {
   const fileOperations: FileOperation[] = []
@@ -29,7 +36,8 @@ export function generateInstallPlan(pluginResults: PluginInstallResult[]): Insta
   let estimatedDownloadSize = 0
 
   for (const result of pluginResults) {
-    // 从 downloads 推断文件操作（create 操作，从 URL 提取文件名）
+    // 从 downloads 推断文件操作（create 操作，从 URL 提取文件名）；
+    // URL 无效时仍计入下载大小，只是不产生文件路径。
     for (const d of result.downloads) {
       estimatedDownloadSize += DEFAULT_DOWNLOAD_SIZE
       // 从 URL 推断目标文件名（URL 无效时跳过）
@@ -51,7 +59,8 @@ export function generateInstallPlan(pluginResults: PluginInstallResult[]): Insta
       }
     }
 
-    // 收集环境变量变更（映射 EnvChange.kind → action）
+    // 收集环境变量变更（映射 EnvChange.kind → action）。
+    // profile 片段在计划中表现为 set，真正的 shell 写入由环境持久化层处理。
     for (const e of result.envChanges) {
       const action: 'set' | 'append' | 'remove' =
         e.kind === 'env' ? 'set' : e.kind === 'path' ? 'append' : 'set'
@@ -59,7 +68,8 @@ export function generateInstallPlan(pluginResults: PluginInstallResult[]): Insta
     }
   }
 
-  // 磁盘占用：所有 create/modify 操作的 size 之和
+  // 磁盘占用：所有 create/modify 操作的 size 之和；
+  // 删除不计入占用，symlink 按普通文件估算。
   const estimatedDiskUsage = fileOperations
     .filter((f) => f.type === 'create' || f.type === 'modify')
     .reduce((sum, f) => sum + (f.size ?? DEFAULT_FILE_SIZE), 0)
@@ -81,7 +91,13 @@ export function generateInstallPlan(pluginResults: PluginInstallResult[]): Insta
 }
 
 /**
- * 检测安装计划中的冲突
+ * 检测安装计划与现有系统状态之间的冲突。
+ *
+ * - `create` 目标已存在：可能覆盖用户文件；
+ * - `set` 环境变量已有值：会改变用户现有配置；
+ * - 已安装版本与计划 `*_VERSION` 不一致：可能留下混装环境。
+ *
+ * 函数只报告冲突，不判断是否阻断；阻断策略由 `runEnhancedPrecheck` 统一决定。
  */
 export function detectConflicts(
   plan: InstallPlan,
@@ -114,7 +130,8 @@ export function detectConflicts(
     }
   }
 
-  // version_mismatch：检测已安装版本与计划版本冲突
+  // version_mismatch：只识别显式的 TOOL_VERSION 变量；
+  // 普通 PATH 条目无法可靠反推版本，因此不做猜测。
   if (installedVersions) {
     for (const change of plan.envChanges) {
       if (change.action === 'set') {
@@ -139,9 +156,7 @@ export function detectConflicts(
   return conflicts
 }
 
-/**
- * 生成影响摘要
- */
+/** 汇总会创建、修改、删除的文件数量以及环境变量/耗时估计。 */
 export function generateImpactSummary(plan: InstallPlan): ImpactSummary {
   let filesCreated = 0
   let filesModified = 0
@@ -164,7 +179,10 @@ export function generateImpactSummary(plan: InstallPlan): ImpactSummary {
 }
 
 /**
- * 整合：生成完整的增强预检结果
+ * 由安装计划生成完整的增强预检结果。
+ *
+ * 文件冲突和环境变量冲突视为阻断；版本不匹配只提示，因为用户可能明确想
+ * 覆盖或并存多个版本。`canProceed=false` 时渲染层应禁用执行按钮。
  */
 export function runEnhancedPrecheck(
   pluginResults: PluginInstallResult[],
@@ -190,13 +208,17 @@ export function runEnhancedPrecheck(
 }
 
 /**
- * 集成增强预检：自动读取磁盘状态后调用 runEnhancedPrecheck
+ * 便捷入口：从当前进程环境读取已存在路径/变量后执行增强预检。
+ *
+ * `existsSync` 只做快速检查；真正的权限和可写性仍由基础预检负责。
+ * 传入的 `installedVersions` 来自环境检测，键为小写工具名。
  */
 export async function runPrecheck(
   pluginResults: PluginInstallResult[],
   installedVersions?: Record<string, string>,
 ): Promise<EnhancedPrecheckResult> {
-  // 收集所有计划文件路径，检查磁盘已存在的文件
+  // 收集所有计划文件路径，检查磁盘已存在的文件；
+  // 这一步不针对目录展开，避免在预检阶段遍历大型安装根。
   const allPaths = pluginResults.flatMap((r) => Object.values(r.paths))
   const existingPaths = allPaths.filter((p) => p && existsSync(p))
 

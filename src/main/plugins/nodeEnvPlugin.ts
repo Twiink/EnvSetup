@@ -1,5 +1,14 @@
 /**
- * 实现 Node.js 在各平台上的安装、清理与回滚策略。
+ * Node.js 安装插件（直装归档 + nvm/nvm-windows）。
+ *
+ * 执行策略：
+ * - 直装：下载官方 nodejs.org 归档，校验 SHA-256，解压到版本化目录；
+ * - macOS nvm：安装固定版本 nvm 源码，通过 nvm install 当前 Node；
+ * - Windows nvm：解压 nvm-noinstall，写 settings.txt，执行 nvm install/use，
+ *   必要时创建 junction，避免 nvm use 因目标路径已存在而失败。
+ *
+ * 插件只生成命令计划；真实下载、解包和环境写入由核心层执行。返回的 commands/
+ * logs/rollback 信息会进入任务文件，供重试与回滚使用。
  */
 
 import { prepareExtractedArchive } from '../core/archiveCache'
@@ -25,22 +34,27 @@ const NVM_WINDOWS_RELEASE_BASE_URL = 'https://github.com/coreybutler/nvm-windows
 const PINNED_NVM_VERSION = '0.40.4'
 const PINNED_NVM_WINDOWS_VERSION = '1.2.2'
 
+/** 取当前语言对应文案；调用方保证两种语言都存在。 */
 function translate(locale: AppLocale, text: { 'zh-CN': string; en: string }): string {
   return text[locale]
 }
 
+/** POSIX 单引号转义。 */
 function quoteShell(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** POSIX 双引号转义；用于需要保留 `$PATH` 展开的命令。 */
 function quoteShellDouble(value: string): string {
   return `"${value.replace(/"/g, '\\"')}"`
 }
 
+/** PowerShell 双引号转义；路径/参数会嵌入字符串。 */
 function quotePowerShell(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
 }
 
+/** 从下载结果中按工具找到缓存文件；同工具只计划一个主归档。 */
 function resolveDownloadedArtifactPath(
   resolvedDownloads: DownloadResolvedArtifact[] | undefined,
   tool: DownloadArtifact['tool'],
@@ -48,11 +62,13 @@ function resolveDownloadedArtifactPath(
   return resolvedDownloads?.find((item) => item.artifact.tool === tool)?.localPath
 }
 
+/** 记录阶段耗时；durationMs 是诊断安装慢点的主要依据。 */
 function appendPhaseLog(logs: string[], phase: string, startedAt: number, detail?: string): void {
   const suffix = detail ? ` ${detail}` : ''
   logs.push(`phase=${phase} durationMs=${Date.now() - startedAt}${suffix}`)
 }
 
+/** 当前安装方式需要的解压缓存目录，以及供日志展示的命中信息。 */
 type PreparedNodeInstallSources = {
   nodeArchiveDir?: string
   nvmArchiveDir?: string
@@ -64,6 +80,12 @@ type PreparedNodeInstallSources = {
   }>
 }
 
+/**
+ * 为当前安装方式准备解压缓存。
+ *
+ * 只处理真正需要的归档，避免 nvm 流解压 Node 归档、直装流解压 nvm 归档。
+ * 返回可复制的内容根，后续命令可直接从缓存复制，跳过网络/解压步骤。
+ */
 async function prepareInstallSources(
   input: NodePluginParams,
   resolvedDownloads: DownloadResolvedArtifact[],
@@ -139,6 +161,7 @@ async function prepareInstallSources(
   return preparedSources
 }
 
+/** 官方 Node 归档名按平台/架构区分；字段版本不含 `v` 前缀。 */
 function resolveNodeArchiveBasename(input: NodePluginParams): string {
   const architecture = input.platform === 'win32' ? 'x64' : process.arch === 'x64' ? 'x64' : 'arm64'
 
@@ -147,15 +170,23 @@ function resolveNodeArchiveBasename(input: NodePluginParams): string {
     : `node-v${input.nodeVersion}-darwin-${architecture}.tar.gz`
 }
 
+/** 生成已选 Node 版本的官方归档地址；平台与架构由参数确定。 */
 function buildNodeArchiveUrl(input: NodePluginParams): string {
   const archiveName = resolveNodeArchiveBasename(input)
   return `${NODEJS_DIST_BASE_URL}/v${input.nodeVersion}/${archiveName}`
 }
 
+/** 返回该 Node 版本统一发布的 SHA-256 清单地址。 */
 function buildNodeChecksumUrl(input: NodePluginParams): string {
   return `${NODEJS_DIST_BASE_URL}/v${input.nodeVersion}/SHASUMS256.txt`
 }
 
+/**
+ * 生成 Node 安装的下载计划。
+ *
+ * 直装流必须带 checksum；nvm 流把 nodejs.org 作为 mirror 目标，让 nvm 自身
+ * 下载 Node，但仍可在预检阶段探测官方源。
+ */
 function buildDownloadPlan(input: NodePluginParams): DownloadArtifact[] {
   if (input.nodeManager === 'node') {
     return [
@@ -209,6 +240,10 @@ function buildDownloadPlan(input: NodePluginParams): DownloadArtifact[] {
   ]
 }
 
+/**
+ * 供网络预检/增强预检复用下载计划，不产生副作用。
+ * 这里会先标准化参数并校验主机白名单，保证预检和真实安装看到同一计划。
+ */
 export function planNodeDownloads(input: PluginExecutionInput): DownloadArtifact[] {
   const params = toNodeParams(input)
   const downloads = buildDownloadPlan(params)
@@ -216,10 +251,18 @@ export function planNodeDownloads(input: PluginExecutionInput): DownloadArtifact
   return downloads
 }
 
+/** 统一执行官方下载白名单校验，预检和安装共用。 */
 function assertOfficialDownloadPlan(downloads: DownloadArtifact[]): void {
   validateOfficialDownloads(downloads)
 }
 
+/**
+ * 校验并收窄插件输入。
+ *
+ * 所有必填路径必须在进入命令生成前可用；允许通过 `ENVSETUP_INSTALL_ROOT`
+ * 兼容命令行场景，但不会猜测用户主目录。平台/管理器/版本任一非法即失败，
+ * 避免生成半套 nvm 或直装命令。
+ */
 function toNodeParams(input: PluginExecutionInput): NodePluginParams {
   const locale = input.locale ?? DEFAULT_LOCALE
 
@@ -288,6 +331,13 @@ function toNodeParams(input: PluginExecutionInput): NodePluginParams {
   }
 }
 
+/**
+ * macOS 直装命令。
+ *
+ * 有下载结果时只解压本地归档；无下载结果（直接调用构建函数）时退化为
+ * curl + shasum 自包含脚本。缓存解压目录存在时复制到版本化安装目录，
+ * 避免把缓存当作可运行安装。
+ */
 function buildDarwinStandaloneCommands(
   input: NodePluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -336,6 +386,12 @@ function buildDarwinStandaloneCommands(
   return commands
 }
 
+/**
+ * macOS nvm 命令。
+ *
+ * nvm 是 shell 函数，必须 source nvm.sh 后执行；安装前清空 npm_command_prefix
+ * 相关变量，防止父进程的 npm 配置影响 nvm install 的全局目录。
+ */
 function buildDarwinNvmCommands(
   input: NodePluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -373,6 +429,13 @@ function buildDarwinNvmCommands(
   return commands
 }
 
+/**
+ * Windows 直装命令。
+ *
+ * 下载结果存在时使用核心层已完成校验的本地归档；否则在 PowerShell 内下载
+ * 并用 .NET SHA256 校验。归档解压后移动到独立的版本目录，避免官方 zip 的
+ * 顶层目录名变化导致 PATH 指错。
+ */
 function buildWindowsStandaloneCommands(
   input: NodePluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -430,6 +493,13 @@ function buildWindowsStandaloneCommands(
   return commands
 }
 
+/**
+ * Windows nvm 命令。
+ *
+ * settings.txt 固定 root/path/arch/node_mirror；nvm use 后若 junction 未生成，
+ * 主动用 mklink /J 创建。注意不能在 nvm use 前创建 node-current 普通目录，
+ * 否则 junction 无法建立。
+ */
 function buildWindowsNvmCommands(
   input: NodePluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -475,6 +545,7 @@ function buildWindowsNvmCommands(
   return commands
 }
 
+/** 根据平台和安装方式选择具体命令构建器；缓存目录按安装方式传入。 */
 export function buildInstallCommands(
   input: NodePluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -491,6 +562,12 @@ export function buildInstallCommands(
     : buildWindowsStandaloneCommands(input, resolvedDownloads, preparedSources?.nodeArchiveDir)
 }
 
+/**
+ * 验证命令。
+ *
+ * 不只检查 `node --version`，还读取 npm cache/prefix，确认 PATH 和 npm 配置
+ * 指向本次安装；nvm 流通过 nvm which 确认版本由 nvm 管理。
+ */
 function buildVerifyCommands(input: NodePluginParams): string[] {
   const installPaths = resolveNodeInstallPaths(input)
 
@@ -520,6 +597,12 @@ function buildVerifyCommands(input: NodePluginParams): string[] {
   ]
 }
 
+/**
+ * 顺序执行安装/验证命令并推送进度。
+ *
+ * 每条命令产生 command_start/done/error；失败时把已聚合输出附加到错误上，
+ * 便于上层保存完整安装日志。Windows 使用 PowerShell，其他平台使用 sh。
+ */
 async function runCommands(
   commands: string[],
   platform: NodePluginParams['platform'],
@@ -585,6 +668,7 @@ async function runCommands(
 
 const nodeEnvPlugin = {
   async install(input: PluginExecutionInput): Promise<PluginInstallResult> {
+    // dry-run 只返回计划与命令；real-run 才下载、解压并执行系统变更。
     const params = toNodeParams(input)
     const installPaths = resolveNodeInstallPaths(params)
     const downloads = buildDownloadPlan(params)
@@ -611,6 +695,7 @@ const nodeEnvPlugin = {
       }
 
       const downloadStartedAt = Date.now()
+      // 下载前先校验白名单；downloadArtifacts 内部仍会再次校验并校验 checksum。
       const resolvedDownloads = await downloadArtifacts({
         downloads,
         cacheDir: params.downloadCacheDir,
@@ -644,6 +729,7 @@ const nodeEnvPlugin = {
       }
 
       commands = buildInstallCommands(params, resolvedDownloads, preparedSources)
+      // 在第一条可能改变系统的命令前保存检查点，崩溃后仍可恢复/回滚。
       await checkpointInstall(input)
       const commandStartedAt = Date.now()
       const cmdOutput = await runCommands(commands, params.platform, input.onProgress, input.signal)
@@ -686,6 +772,7 @@ const nodeEnvPlugin = {
     assertOfficialDownloadPlan(downloads)
 
     if (params.dryRun) {
+      // dry-run 的“验证”只检查计划是否完整，不访问真实 Node。
       return {
         status: 'verified_success',
         checks:
@@ -715,6 +802,7 @@ const nodeEnvPlugin = {
     )
 
     return {
+      // 验证命令失败会抛错，由任务编排转成 VERIFY_FAILED；到达此处即成功。
       status: 'verified_success',
       checks: [
         ...(locale === 'zh-CN'

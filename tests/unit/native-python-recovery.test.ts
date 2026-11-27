@@ -1,3 +1,9 @@
+/**
+ * 验证快照回滚时 Python 原生安装登记的恢复边界。
+ *
+ * 只接受位于回滚根内、平台/版本合法且带官方安装器的所有权文件；不匹配时
+ * 必须拒绝，而不是执行快照中任意路径的安装程序。
+ */
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'

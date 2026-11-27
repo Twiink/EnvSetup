@@ -1,5 +1,10 @@
 /**
- * 实现 Maven 在各平台上的安装与校验策略。
+ * Maven 安装插件。
+ *
+ * 直装流下载 Apache 官方二进制归档到版本化目录，并设置 MAVEN_HOME/M2_HOME；
+ * 包管理器流在 macOS 使用 Homebrew、Windows 使用 Scoop。Maven 依赖已存在的
+ * JDK，安装前由模板/运行时预检负责检查 Java 版本，本插件只验证 `mvn -version`
+ * 能正常运行。
  */
 
 import { buildMavenEnvChanges, resolveMavenInstallPaths } from '../core/platform'
@@ -25,18 +30,22 @@ const MAVEN_ARCHIVE_BASE_URL = 'https://archive.apache.org/dist/maven/maven-3'
 const HOMEBREW_INSTALL_URL = 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
 const SCOOP_INSTALL_URL = 'https://get.scoop.sh'
 
+/** 当前语言文案。 */
 function translate(locale: AppLocale, text: { 'zh-CN': string; en: string }): string {
   return text[locale]
 }
 
+/** POSIX 单引号转义。 */
 function quoteShell(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** PowerShell 双引号转义。 */
 function quotePowerShell(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
 }
 
+/** 按工具查找下载缓存。 */
 function resolveDownloadedArtifactPath(
   resolvedDownloads: DownloadResolvedArtifact[] | undefined,
   tool: DownloadArtifact['tool'],
@@ -44,31 +53,41 @@ function resolveDownloadedArtifactPath(
   return resolvedDownloads?.find((item) => item.artifact.tool === tool)?.localPath
 }
 
+/** 记录阶段耗时。 */
 function appendPhaseLog(logs: string[], phase: string, startedAt: number, detail?: string): void {
   const suffix = detail ? ` ${detail}` : ''
   logs.push(`phase=${phase} durationMs=${Date.now() - startedAt}${suffix}`)
 }
 
+/** 包管理器流未选择版本时仍需要一个展示/上下文版本，默认使用构建时校验值。 */
 function resolveSelectedMavenVersion(input: MavenPluginParams): string {
   return input.mavenVersion ?? DEFAULT_MAVEN_VERSIONS[0]
 }
 
+/** Maven 的 Homebrew 公式名固定。 */
 function resolveMavenHomebrewFormula(_input: MavenPluginParams): string {
   return 'maven'
 }
 
+/** Maven 在 Scoop 中的包名固定。 */
 function resolveMavenScoopPackage(_input: MavenPluginParams): string {
   return 'maven'
 }
 
+/** 构造 macOS Homebrew 定位片段。 */
 function buildResolveHomebrewCommand(): string {
   return 'BREW_BIN="$(command -v brew || true)"; if [ -z "$BREW_BIN" ]; then for CANDIDATE in /opt/homebrew/bin/brew /usr/local/bin/brew; do if [ -x "$CANDIDATE" ]; then BREW_BIN="$CANDIDATE"; break; fi; done; fi'
 }
 
+/** 构造 Windows Scoop 定位片段。 */
 function buildResolveScoopCommand(): string {
   return "$scoop = $null; $candidate = Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd'; if (Test-Path $candidate) { $scoop = $candidate }; if (-not $scoop) { $scoop = Get-Command 'scoop.cmd' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if (-not $scoop) { $scoop = Get-Command 'scoop' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if ($scoop -and -not $env:SCOOP) { $env:SCOOP = Split-Path (Split-Path $scoop -Parent) -Parent }"
 }
 
+/**
+ * 生成 `Get-ScoopMavenCommand`：
+ * 先问 scoop prefix，再回退到 `$env:SCOOP/shims` 和用户默认 shims，返回可执行文件绝对路径。
+ */
 function buildResolveScoopMavenCommandFunction(): string {
   return [
     'function Get-ScoopMavenCommand {',
@@ -97,15 +116,22 @@ function buildResolveScoopMavenCommandFunction(): string {
   ].join('\n')
 }
 
+/** 官方 Maven 归档文件名；Windows 是 zip，macOS 是 tar.gz。 */
 function buildArchiveFileName(input: MavenPluginParams): string {
   const extension = input.platform === 'win32' ? 'zip' : 'tar.gz'
   return `apache-maven-${input.mavenVersion}-bin.${extension}`
 }
 
+/** 使用 Apache archive 固定版本路径，避免下载页重定向变化。 */
 function buildArchiveUrl(input: MavenPluginParams): string {
   return `${MAVEN_ARCHIVE_BASE_URL}/${input.mavenVersion}/binaries/${buildArchiveFileName(input)}`
 }
 
+/**
+ * 生成 Maven 下载计划。
+ *
+ * 直装流需要 Maven 归档；包管理器流只下载对应平台官方 bootstrap 脚本。
+ */
 function buildDownloadPlan(input: MavenPluginParams): DownloadArtifact[] {
   if (input.mavenManager === 'package') {
     return [
@@ -141,6 +167,7 @@ function buildDownloadPlan(input: MavenPluginParams): DownloadArtifact[] {
   ]
 }
 
+/** 供网络预检复用的下载计划入口。 */
 export function planMavenDownloads(input: PluginExecutionInput): DownloadArtifact[] {
   const params = toMavenParams(input)
   const downloads = buildDownloadPlan(params)
@@ -148,6 +175,12 @@ export function planMavenDownloads(input: PluginExecutionInput): DownloadArtifac
   return downloads
 }
 
+/**
+ * 校验 Maven 管理器/版本/目录/平台。
+ *
+ * 直装模式必须显式提供 mavenVersion；包管理器流允许省略，因为公式/包仓库
+ * 决定实际版本，界面也会隐藏该字段。
+ */
 function toMavenParams(input: PluginExecutionInput): MavenPluginParams {
   const locale = input.locale ?? DEFAULT_LOCALE
 
@@ -210,6 +243,12 @@ function toMavenParams(input: PluginExecutionInput): MavenPluginParams {
   }
 }
 
+/**
+ * macOS 直装命令。
+ *
+ * 先删除目标版本目录，再解压官方归档并移动为稳定目录名；只给 mvn 执行权限，
+ * 不修改系统 `/usr/local` 或 Homebrew 目录。
+ */
 function buildDarwinDirectCommands(
   input: MavenPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -230,6 +269,11 @@ function buildDarwinDirectCommands(
   ]
 }
 
+/**
+ * macOS Homebrew 命令。
+ *
+ * 已有 brew 时不重复安装；已存在 maven 公式时不升级，避免改变用户现有版本。
+ */
 function buildDarwinPackageCommands(
   input: MavenPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -245,6 +289,7 @@ function buildDarwinPackageCommands(
   ]
 }
 
+/** Windows 直装命令；解压后把官方顶层目录移动到版本化安装根。 */
 function buildWin32DirectCommands(
   input: MavenPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -265,6 +310,11 @@ function buildWin32DirectCommands(
   ]
 }
 
+/**
+ * Windows Scoop 命令。
+ *
+ * 若 Scoop 不存在，临时 shadow 执行策略后运行下载的安装脚本；然后安装 maven。
+ */
 function buildWin32PackageCommands(
   input: MavenPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -280,6 +330,7 @@ function buildWin32PackageCommands(
   ]
 }
 
+/** 按管理方式和平台选择命令构建器。 */
 function buildInstallCommands(
   input: MavenPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -295,6 +346,12 @@ function buildInstallCommands(
     : buildDarwinDirectCommands(input, resolvedDownloads)
 }
 
+/**
+ * 验证命令。
+ *
+ * 包管理器流通过 brew prefix 或 Scoop 专用函数定位 mvn，避免 PATH 上的
+ * 其他 Maven；直装流直接指向本次安装的 bin 目录。
+ */
 function buildVerifyCommands(input: MavenPluginParams): string[] {
   const installPaths = resolveMavenInstallPaths(input)
 
@@ -322,6 +379,11 @@ function buildVerifyCommands(input: MavenPluginParams): string[] {
   ]
 }
 
+/**
+ * 生成插件级回滚命令。
+ *
+ * 直装流不返回命令，依赖快照文件恢复；包管理器流卸载对应公式/包并移除 shim。
+ */
 function buildRollbackCommands(input: MavenPluginParams): string[] {
   if (input.mavenManager !== 'package') {
     return []
@@ -339,6 +401,7 @@ function buildRollbackCommands(input: MavenPluginParams): string[] {
   ]
 }
 
+/** 逐条执行 Maven 安装/验证命令，失败时附带已聚合输出。 */
 async function runCommands(
   commands: string[],
   platform: MavenPluginParams['platform'],
@@ -408,6 +471,7 @@ async function runCommands(
 
 const mavenEnvPlugin = {
   async install(input: PluginExecutionInput): Promise<PluginInstallResult> {
+    // 包管理器包若安装前已存在，则复用并禁止任务生成卸载命令。
     const params = toMavenParams(input)
     const installPaths = resolveMavenInstallPaths(params)
     const downloads = buildDownloadPlan(params)
@@ -509,6 +573,7 @@ const mavenEnvPlugin = {
     validateOfficialDownloads(downloads)
 
     if (params.dryRun) {
+      // dry-run 验证只报告计划，不调用 mvn。
       return {
         status: 'verified_success',
         checks:
@@ -533,6 +598,7 @@ const mavenEnvPlugin = {
       input.signal,
     )
     return {
+      // mvn -version 输出成功即可解析版本；解析失败会抛出 VERIFY_FAILED。
       status: 'verified_success',
       checks,
       version: readInstalledVersion('maven', checks.join('\n')),

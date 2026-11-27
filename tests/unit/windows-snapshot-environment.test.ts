@@ -1,3 +1,9 @@
+/**
+ * 验证 Windows 用户环境变量快照的类型保真和错误传播。
+ *
+ * 必须保留 ExpandString 类型与未展开的 %VAR%，并在注册表读取失败时抛错，
+ * 不能把失败静默当成空环境。
+ */
 import { execFile } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { restoreEnvironment } from '../../src/main/core/snapshot'

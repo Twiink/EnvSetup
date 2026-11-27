@@ -1,11 +1,24 @@
 /**
- * 提供新手知识页使用的结构化内容数据。
+ * 新手知识页的结构化内容库。
+ *
+ * 这里只描述“展示什么”，不包含安装逻辑或命令执行：每个工具由若干章节组成，
+ * 章节再包含卡片；卡片可以组合要点、命令示例、环境变量说明和 FAQ。内容会在
+ * 渲染层按 `platform` 分区，当前平台的条目优先显示，另一平台的内容折叠。
+ *
+ * 维护约定：
+ * - 对外展示的文本统一用 `t(中文, 英文)` 成对提供；
+ * - `id` 用于 React key、章节锚点和复制反馈，必须在一个工具内保持稳定且唯一；
+ * - 命令示例中的用户名/路径使用 `demo` 或 `<占位符>`，避免把真实个人路径写进文档；
+ * - 仅在某平台成立的命令/路径必须标注 `darwin` 或 `win32`，通用内容可省略；
+ * - `tip` 放可执行建议，`pitfall` 放高风险误区，避免把两者混成普通要点。
  */
 
 import type { LocalizedTextInput } from '../shared/locale'
 
+/** 知识条目的适用平台；省略时按通用处理，两个桌面平台都会展示。 */
 export type BeginnerGuidePlatform = 'generic' | 'darwin' | 'win32'
 
+/** 知识页顶部的工具导航 ID；`overview` 是跨工具的基础概念。 */
 export type BeginnerGuideToolId =
   | 'overview'
   | 'node'
@@ -16,11 +29,18 @@ export type BeginnerGuideToolId =
   | 'redis'
   | 'maven'
 
+/** 一条纯文本要点；平台限定只影响展示分组，不改变文本。 */
 export type BeginnerGuideBullet = {
   text: LocalizedTextInput
   platform?: BeginnerGuidePlatform
 }
 
+/**
+ * 一条可直接复制到终端的示例。
+ *
+ * `value` 会原样交给复制按钮，因此不要包含 Markdown 标记或说明性中文；
+ * `label` 仅用于展示示例用途/平台。
+ */
 export type BeginnerGuideCodeSample = {
   id: string
   label?: LocalizedTextInput
@@ -28,6 +48,7 @@ export type BeginnerGuideCodeSample = {
   platform?: BeginnerGuidePlatform
 }
 
+/** 环境变量说明；`name` 保持真实变量名，`example` 是可选的路径/值示例。 */
 export type BeginnerGuideEnvVar = {
   id: string
   name: string
@@ -36,6 +57,7 @@ export type BeginnerGuideEnvVar = {
   platform?: BeginnerGuidePlatform
 }
 
+/** 一条常见问题；问答都使用本地化文本，便于整页切换语言。 */
 export type BeginnerGuideFaq = {
   id: string
   question: LocalizedTextInput
@@ -43,6 +65,12 @@ export type BeginnerGuideFaq = {
   platform?: BeginnerGuidePlatform
 }
 
+/**
+ * 知识卡片：章节内最小的阅读单元。
+ *
+ * 只有 `title` 和 `description` 必填；其他字段按内容类型选填。渲染器会分别
+ * 处理各字段并按平台分区，因此卡片可以只包含一条命令，也可以组合多种说明。
+ */
 export type BeginnerGuideCard = {
   id: string
   eyebrow?: LocalizedTextInput
@@ -56,6 +84,7 @@ export type BeginnerGuideCard = {
   pitfall?: LocalizedTextInput
 }
 
+/** 工具内的一章；`id` 用于生成稳定的页面锚点。 */
 export type BeginnerGuideTopicSection = {
   id: string
   title: LocalizedTextInput
@@ -63,6 +92,7 @@ export type BeginnerGuideTopicSection = {
   cards: BeginnerGuideCard[]
 }
 
+/** 一个工具/主题的完整内容；导航顺序由数组顺序决定。 */
 export type BeginnerGuideTopic = {
   id: BeginnerGuideToolId
   title: LocalizedTextInput
@@ -70,14 +100,22 @@ export type BeginnerGuideTopic = {
   sections: BeginnerGuideTopicSection[]
 }
 
+/** 将中英文文本组合成渲染层统一的本地化结构。 */
 function t(zh: string, en: string): LocalizedTextInput {
   return { 'zh-CN': zh, en }
 }
 
+/** 构造要点，保留可选平台限定。 */
 function bullet(text: LocalizedTextInput, platform?: BeginnerGuidePlatform): BeginnerGuideBullet {
   return { text, platform }
 }
 
+/**
+ * 构造命令示例。
+ *
+ * 参数顺序是 `id → value → label → platform`，新增示例时必须提供稳定的 id，
+ * 否则复制按钮无法为不同示例维护独立反馈。
+ */
 function sample(
   id: string,
   value: string,
@@ -87,6 +125,7 @@ function sample(
   return { id, value, label, platform }
 }
 
+/** 构造环境变量说明；描述与示例值分开，避免把路径误当成变量定义。 */
 function envVar(
   id: string,
   name: string,
@@ -97,6 +136,7 @@ function envVar(
   return { id, name, description, example, platform }
 }
 
+/** 构造 FAQ 条目；问题/答案都保留双语结构。 */
 function faq(
   id: string,
   question: LocalizedTextInput,
@@ -106,13 +146,21 @@ function faq(
   return { id, question, answer, platform }
 }
 
-// 示例以用户名 demo 为例；默认路径都在当前用户的主目录下。
+// 示例统一使用用户名 demo；这些常量只用于文档展示，不代表运行时真实路径。
 const MAC_ROOT = '/Users/demo/.envsetup-data'
 const WIN_ROOT = 'C:\\Users\\demo\\.envsetup-data'
 const MAC_TOOLCHAIN = `${MAC_ROOT}/toolchain`
 const WIN_TOOLCHAIN = `${WIN_ROOT}\\toolchain`
 
+/**
+ * 知识页的全部主题。
+ *
+ * 数组顺序就是导航顺序：先讲总览，再按 Node、Java、Python、Git、MySQL、
+ * Redis、Maven 排列。每个主题内部的章节顺序也按“概念 → 安装方式 →
+ * 常用命令 → 变量/路径 → 排错”组织，方便新手从前往后阅读。
+ */
 export const beginnerGuideTopics: BeginnerGuideTopic[] = [
+  // 总览：命令阅读、目录意识、PATH、默认路径和通用排错顺序。
   {
     id: 'overview',
     title: t('总览', 'Overview'),
@@ -121,6 +169,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       'Understand commands, folders, environment variables, and default install paths first. The individual tools become much easier after that.',
     ),
     sections: [
+      // 基础概念：命令占位符、当前目录和 PATH，是后续所有工具的共同前提。
       {
         id: 'basics',
         title: t('基础概念', 'Foundations'),
@@ -213,7 +262,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           {
             id: 'path-and-env',
             eyebrow: t('环境变量', 'Environment Variables'),
-            title: t('`PATH` 和环境变量到底是什么', 'What `PATH` and Environment Variables Really Are'),
+            title: t(
+              '`PATH` 和环境变量到底是什么',
+              'What `PATH` and Environment Variables Really Are',
+            ),
             description: t(
               '环境变量是终端或进程读取的一组键值；`PATH` 是其中最常见、最重要的一项。',
               'Environment variables are key-value pairs that a terminal or process reads. `PATH` is the most common and important one.',
@@ -271,6 +323,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // 默认路径：解释 ~/.envsetup-data 的展开规则和安装/缓存/全局目录的职责。
       {
         id: 'paths',
         title: t('默认路径与目录职责', 'Default Paths and Folder Roles'),
@@ -371,6 +424,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // 通用排错：先目录、再安装、再 PATH、再版本，最后才查网络和权限。
       {
         id: 'troubleshooting',
         title: t('通用排错顺序', 'A General Troubleshooting Order'),
@@ -422,7 +476,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               faq(
                 'overview-check-permission',
-                t('5. 是权限或管理员问题吗？', '5. Could this be a permission or administrator issue?'),
+                t(
+                  '5. 是权限或管理员问题吗？',
+                  '5. Could this be a permission or administrator issue?',
+                ),
                 t(
                   'Windows 安装器、系统目录写入、服务注册等场景，经常需要管理员权限。',
                   'Windows installers, writing to system directories, and service registration often require administrator privileges.',
@@ -446,6 +503,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       },
     ],
   },
+  // Node：区分 Node.js、npm、npx，并说明直装与 nvm 两种目录布局。
   {
     id: 'node',
     title: t('Node.js', 'Node.js'),
@@ -454,10 +512,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       'This page covers common Node commands and also explains how `nvm`, `PATH`, npm cache folders, and the global prefix fit together.',
     ),
     sections: [
+      // Node 概览：明确 Node.js 运行时、npm、npx 各自负责什么。
       {
         id: 'overview',
         title: t('概览', 'Overview'),
-        description: t('先把 Node.js、npm 和 npx 分清楚。', 'Start by separating Node.js, npm, and npx.'),
+        description: t(
+          '先把 Node.js、npm 和 npx 分清楚。',
+          'Start by separating Node.js, npm, and npx.',
+        ),
         cards: [
           {
             id: 'node-basics',
@@ -491,7 +553,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           {
             id: 'node-envsetup-modes',
             eyebrow: t('项目支持', 'What EnvSetup Supports'),
-            title: t('EnvSetup 支持 `node` 直装和 `nvm` 管理', 'EnvSetup Supports Direct `node` and Managed `nvm`'),
+            title: t(
+              'EnvSetup 支持 `node` 直装和 `nvm` 管理',
+              'EnvSetup Supports Direct `node` and Managed `nvm`',
+            ),
             description: t(
               '两种模式都能安装 Node，但安装结果和后续维护方式不同。',
               'Both modes install Node, but the installation result and follow-up maintenance are different.',
@@ -517,15 +582,22 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Node 安装方式：直装使用固定 installRootDir，nvm 则由管理器维护版本目录。
       {
         id: 'install-modes',
         title: t('安装方式', 'Install Modes'),
-        description: t('Node 的两种安装方式对应不同的目录布局。', 'The two Node install modes produce different folder layouts.'),
+        description: t(
+          'Node 的两种安装方式对应不同的目录布局。',
+          'The two Node install modes produce different folder layouts.',
+        ),
         cards: [
           {
             id: 'node-direct-mode',
             eyebrow: t('直装模式', 'Direct Install'),
-            title: t('`node` 直装会得到一个固定版本目录', 'Direct `node` Install Creates One Fixed Version Folder'),
+            title: t(
+              '`node` 直装会得到一个固定版本目录',
+              'Direct `node` Install Creates One Fixed Version Folder',
+            ),
             description: t(
               '适合“这个项目只认一个 Node 版本”的场景，目录结构最直接。',
               'This is best when one project expects one fixed Node version and you want the simplest layout.',
@@ -556,7 +628,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           {
             id: 'node-nvm-mode',
             eyebrow: t('管理器模式', 'Managed Mode'),
-            title: t('`nvm` 模式会维护版本目录和当前活动版本', '`nvm` Maintains Versions and an Active Selection'),
+            title: t(
+              '`nvm` 模式会维护版本目录和当前活动版本',
+              '`nvm` Maintains Versions and an Active Selection',
+            ),
             description: t(
               '`nvm` 不只是装一个 Node，它还会维护版本列表和当前使用的版本。',
               '`nvm` does more than install one Node version. It tracks multiple versions and the active one.',
@@ -574,13 +649,13 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
                 t('Windows 当前版本入口', 'Windows active version entry'),
                 'win32',
               ),
-              sample('node-nvm-ls', 'nvm ls', t('查看已安装版本', 'List installed versions'), 'darwin'),
               sample(
-                'node-nvm-use',
-                'nvm use 20.11.1',
-                t('切换版本', 'Switch versions'),
+                'node-nvm-ls',
+                'nvm ls',
+                t('查看已安装版本', 'List installed versions'),
                 'darwin',
               ),
+              sample('node-nvm-use', 'nvm use 20.11.1', t('切换版本', 'Switch versions'), 'darwin'),
             ],
             envVars: [
               envVar(
@@ -599,10 +674,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Node 常用命令：在含 package.json 的项目目录中安装依赖和运行脚本。
       {
         id: 'commands',
         title: t('常用命令', 'Common Commands'),
-        description: t('日常开发里最常敲的几类 Node 命令。', 'These are the Node commands you will type most often in daily work.'),
+        description: t(
+          '日常开发里最常敲的几类 Node 命令。',
+          'These are the Node commands you will type most often in daily work.',
+        ),
         cards: [
           {
             id: 'node-verify',
@@ -612,10 +691,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               '开始排查前，先确认命令能跑，再看版本对不对。',
               'Before deeper debugging, first confirm the commands run at all and then check whether the versions are correct.',
             ),
-            codeSamples: [
-              sample('node-check-node', 'node -v'),
-              sample('node-check-npm', 'npm -v'),
-            ],
+            codeSamples: [sample('node-check-node', 'node -v'), sample('node-check-npm', 'npm -v')],
             tip: t(
               '如果 `node -v` 能跑但项目依旧失败，下一步就该查版本是否满足项目要求。',
               'If `node -v` works but the project still fails, the next step is checking whether the version matches the project requirement.',
@@ -631,7 +707,11 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             ),
             codeSamples: [
               sample('node-install-deps', 'npm install', t('安装依赖', 'Install dependencies')),
-              sample('node-run-dev', 'npm run dev', t('启动开发环境', 'Start development environment')),
+              sample(
+                'node-run-dev',
+                'npm run dev',
+                t('启动开发环境', 'Start development environment'),
+              ),
               sample('node-run-build', 'npm run build', t('构建产物', 'Build output')),
               sample('node-run-test', 'npm test', t('运行测试', 'Run tests')),
             ],
@@ -663,6 +743,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Node 路径：PATH、npm 缓存和全局前缀是三个不同概念，不能互相替代。
       {
         id: 'env-and-paths',
         title: t('环境变量与路径', 'Environment Variables and Paths'),
@@ -691,24 +772,36 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               envVar(
                 'node-var-nvm-dir',
                 'NVM_DIR',
-                t('告诉 shell `nvm` 根目录在哪里。', 'Tells the shell where the `nvm` root directory is.'),
+                t(
+                  '告诉 shell `nvm` 根目录在哪里。',
+                  'Tells the shell where the `nvm` root directory is.',
+                ),
               ),
               envVar(
                 'node-var-cache',
                 'npm_config_cache',
-                t('控制 npm 下载缓存位置。', 'Controls where npm stores downloaded package caches.'),
+                t(
+                  '控制 npm 下载缓存位置。',
+                  'Controls where npm stores downloaded package caches.',
+                ),
               ),
               envVar(
                 'node-var-prefix',
                 'npm_config_prefix',
-                t('控制 `npm install -g` 的全局安装位置。', 'Controls where `npm install -g` stores global packages.'),
+                t(
+                  '控制 `npm install -g` 的全局安装位置。',
+                  'Controls where `npm install -g` stores global packages.',
+                ),
               ),
             ],
           },
           {
             id: 'node-path-examples',
             eyebrow: t('路径示例', 'Path Examples'),
-            title: t('Node 模板里的默认目录长什么样', 'What the Default Node Directories Look Like'),
+            title: t(
+              'Node 模板里的默认目录长什么样',
+              'What the Default Node Directories Look Like',
+            ),
             description: t(
               'EnvSetup 的默认模板不只定义 Node 版本，也会定义 cache 和 global prefix 目录。',
               'EnvSetup’s default template defines more than a Node version. It also defines cache and global prefix folders.',
@@ -754,10 +847,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Node 排错：优先核对版本、命令解析到的路径和当前项目目录。
       {
         id: 'troubleshooting',
         title: t('常见问题', 'Troubleshooting'),
-        description: t('Node 报错时，最常见的是版本、PATH 和目录问题。', 'Most Node issues come from version mismatches, PATH problems, or wrong folders.'),
+        description: t(
+          'Node 报错时，最常见的是版本、PATH 和目录问题。',
+          'Most Node issues come from version mismatches, PATH problems, or wrong folders.',
+        ),
         cards: [
           {
             id: 'node-faq',
@@ -770,7 +867,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             faqs: [
               faq(
                 'node-faq-not-found',
-                t('`node` / `npm` 提示 command not found 怎么办？', 'What if `node` or `npm` says command not found?'),
+                t(
+                  '`node` / `npm` 提示 command not found 怎么办？',
+                  'What if `node` or `npm` says command not found?',
+                ),
                 t(
                   '先开一个新终端；如果还是不行，再看 `PATH` 是否包含 Node 目录或 `nvm` 相关初始化脚本。',
                   'Open a new terminal first. If the error remains, check whether `PATH` includes the Node directory or the `nvm` init script.',
@@ -778,7 +878,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               faq(
                 'node-faq-version',
-                t('Node 能跑，但项目还是不工作？', 'What if Node runs but the project still fails?'),
+                t(
+                  'Node 能跑，但项目还是不工作？',
+                  'What if Node runs but the project still fails?',
+                ),
                 t(
                   '先用 `node -v` 看版本，再去项目文档、`.nvmrc` 或 CI 版本要求里核对。',
                   'Check `node -v` first, then compare it with the project docs, `.nvmrc`, or CI version requirements.',
@@ -786,7 +889,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               faq(
                 'node-faq-package-json',
-                t('`npm run dev` 报错找不到脚本？', 'What if `npm run dev` says the script is missing?'),
+                t(
+                  '`npm run dev` 报错找不到脚本？',
+                  'What if `npm run dev` says the script is missing?',
+                ),
                 t(
                   '说明当前目录的 `package.json` 里没有 `dev` 脚本。先确认目录，再打开 `package.json` 看 `scripts` 字段。',
                   'That means the current folder’s `package.json` has no `dev` script. Confirm the directory first, then inspect the `scripts` field.',
@@ -798,6 +904,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       },
     ],
   },
+  // Java：从 JDK/JRE 关系讲起，覆盖 Temurin、SDKMAN、JAVA_HOME 和 PATH。
   {
     id: 'java',
     title: t('Java', 'Java'),
@@ -806,10 +913,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       'This page focuses on JDKs, SDKMAN, `JAVA_HOME`, `PATH`, and why tools like Maven and Gradle depend on them.',
     ),
     sections: [
+      // Java 概览：JDK 包含编译/运行工具，JRE 只是运行环境，JAVA_HOME 指向安装根。
       {
         id: 'overview',
         title: t('概览', 'Overview'),
-        description: t('先理解 JDK 和运行命令的关系。', 'Start by understanding the relationship between the JDK and Java commands.'),
+        description: t(
+          '先理解 JDK 和运行命令的关系。',
+          'Start by understanding the relationship between the JDK and Java commands.',
+        ),
         cards: [
           {
             id: 'java-basics',
@@ -843,7 +954,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           {
             id: 'java-envsetup-modes',
             eyebrow: t('项目支持', 'What EnvSetup Supports'),
-            title: t('EnvSetup 支持 `jdk` 直装和 `sdkman` 管理', 'EnvSetup Supports Direct `jdk` and Managed `sdkman`'),
+            title: t(
+              'EnvSetup 支持 `jdk` 直装和 `sdkman` 管理',
+              'EnvSetup Supports Direct `jdk` and Managed `sdkman`',
+            ),
             description: t(
               '两种模式都能装 JDK，但使用体验不同：一个偏固定目录，一个偏版本管理。',
               'Both modes install a JDK, but one focuses on a fixed directory and the other on version management.',
@@ -865,10 +979,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Java 安装方式：Temurin 直装与 SDKMAN 管理会产生不同目录和切换方式。
       {
         id: 'install-modes',
         title: t('安装方式', 'Install Modes'),
-        description: t('JDK 直装和 SDKMAN 会生成不同的目录结构。', 'Direct JDK installs and SDKMAN create different layouts.'),
+        description: t(
+          'JDK 直装和 SDKMAN 会生成不同的目录结构。',
+          'Direct JDK installs and SDKMAN create different layouts.',
+        ),
         cards: [
           {
             id: 'java-jdk-mode',
@@ -896,14 +1014,20 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               envVar(
                 'java-java-home',
                 'JAVA_HOME',
-                t('应指向 JDK 根目录，而不是 `bin` 目录。', 'Should point to the JDK root directory, not the `bin` directory.'),
+                t(
+                  '应指向 JDK 根目录，而不是 `bin` 目录。',
+                  'Should point to the JDK root directory, not the `bin` directory.',
+                ),
               ),
             ],
           },
           {
             id: 'java-sdkman-mode',
             eyebrow: t('管理器模式', 'Managed Mode'),
-            title: t('`sdkman` 会维护本地 JDK 和当前候选版本', '`sdkman` Maintains Local JDKs and the Active Candidate'),
+            title: t(
+              '`sdkman` 会维护本地 JDK 和当前候选版本',
+              '`sdkman` Maintains Local JDKs and the Active Candidate',
+            ),
             description: t(
               '它会生成 `candidates/java/current` 这样的目录结构，所以“当前使用哪个 JDK”是可以切换的。',
               'It creates a layout like `candidates/java/current`, so the active JDK can be switched.',
@@ -941,15 +1065,22 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Java 常用命令：版本检查、编译和运行通常最先用到。
       {
         id: 'commands',
         title: t('常用命令', 'Common Commands'),
-        description: t('Java 日常最常用的是确认版本和确认变量。', 'In daily Java work, the most common checks are version and environment variables.'),
+        description: t(
+          'Java 日常最常用的是确认版本和确认变量。',
+          'In daily Java work, the most common checks are version and environment variables.',
+        ),
         cards: [
           {
             id: 'java-verify',
             eyebrow: t('版本确认', 'Version Checks'),
-            title: t('先确认 Java 和编译器都可用', 'Confirm That Java and the Compiler Are Available'),
+            title: t(
+              '先确认 Java 和编译器都可用',
+              'Confirm That Java and the Compiler Are Available',
+            ),
             description: t(
               '先看运行时，再看编译器，能区分“只装了运行环境”还是“完整 JDK 可用”。',
               'Check the runtime first and then the compiler. That separates “runtime only” from “a full usable JDK”.',
@@ -984,15 +1115,22 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Java 路径：JAVA_HOME 指向 JDK 根目录，PATH 负责让 java/javac 可直接执行。
       {
         id: 'env-and-paths',
         title: t('环境变量与路径', 'Environment Variables and Paths'),
-        description: t('Java 相关问题里，变量和路径几乎永远值得先查。', 'With Java issues, variables and paths are almost always worth checking first.'),
+        description: t(
+          'Java 相关问题里，变量和路径几乎永远值得先查。',
+          'With Java issues, variables and paths are almost always worth checking first.',
+        ),
         cards: [
           {
             id: 'java-vars',
             eyebrow: t('关键变量', 'Key Variables'),
-            title: t('Java 最关键的是 `JAVA_HOME` 和 `PATH`', 'The Key Java Variables Are `JAVA_HOME` and `PATH`'),
+            title: t(
+              'Java 最关键的是 `JAVA_HOME` 和 `PATH`',
+              'The Key Java Variables Are `JAVA_HOME` and `PATH`',
+            ),
             description: t(
               '大多数 Java 工具都会间接依赖这两个变量。',
               'Most Java tools depend on these two variables directly or indirectly.',
@@ -1001,12 +1139,18 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               envVar(
                 'java-var-home',
                 'JAVA_HOME',
-                t('指定 JDK 根目录，是很多 Java 工具查找 JDK 的第一入口。', 'Points to the JDK root directory and is the first lookup path for many Java tools.'),
+                t(
+                  '指定 JDK 根目录，是很多 Java 工具查找 JDK 的第一入口。',
+                  'Points to the JDK root directory and is the first lookup path for many Java tools.',
+                ),
               ),
               envVar(
                 'java-var-path',
                 'PATH',
-                t('让终端直接找到 `java`、`javac` 等命令。', 'Lets the terminal find `java`, `javac`, and related commands directly.'),
+                t(
+                  '让终端直接找到 `java`、`javac` 等命令。',
+                  'Lets the terminal find `java`, `javac`, and related commands directly.',
+                ),
               ),
             ],
           },
@@ -1047,16 +1191,23 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Java 排错：先确认 java 实际指向哪个版本，再检查 JAVA_HOME 是否一致。
       {
         id: 'troubleshooting',
         title: t('常见问题', 'Troubleshooting'),
-        description: t('Java 报错时，版本和变量通常比源码更值得先查。', 'When Java fails, the version and variables usually matter more than the source code at first.'),
+        description: t(
+          'Java 报错时，版本和变量通常比源码更值得先查。',
+          'When Java fails, the version and variables usually matter more than the source code at first.',
+        ),
         cards: [
           {
             id: 'java-faq',
             eyebrow: t('排错', 'Troubleshooting'),
             title: t('Java 常见问题怎么排', 'How to Debug Common Java Problems'),
-            description: t('很多问题都能先用版本和变量定位。', 'Many Java issues can be located through version and variable checks first.'),
+            description: t(
+              '很多问题都能先用版本和变量定位。',
+              'Many Java issues can be located through version and variable checks first.',
+            ),
             faqs: [
               faq(
                 'java-faq-command',
@@ -1088,6 +1239,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       },
     ],
   },
+  // Python：解释器、pip、虚拟环境和 Conda 的职责分工。
   {
     id: 'python',
     title: t('Python', 'Python'),
@@ -1096,15 +1248,22 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       'This page covers the interpreter, `pip`, `venv`, Conda, and how they relate to EnvSetup templates.',
     ),
     sections: [
+      // Python 概览：解释器、pip 和虚拟环境各自解决不同问题。
       {
         id: 'overview',
         title: t('概览', 'Overview'),
-        description: t('先把解释器、包管理和虚拟环境分开看。', 'Start by separating the interpreter, package management, and virtual environments.'),
+        description: t(
+          '先把解释器、包管理和虚拟环境分开看。',
+          'Start by separating the interpreter, package management, and virtual environments.',
+        ),
         cards: [
           {
             id: 'python-basics',
             eyebrow: t('基础概念', 'Core Concepts'),
-            title: t('Python、`pip`、`venv`、Conda 分别是什么', 'What Python, `pip`, `venv`, and Conda Each Are'),
+            title: t(
+              'Python、`pip`、`venv`、Conda 分别是什么',
+              'What Python, `pip`, `venv`, and Conda Each Are',
+            ),
             description: t(
               'Python 新手最容易混淆的是“语言本体”和“环境管理方式”。',
               'Python beginners most often confuse the language itself with environment management.',
@@ -1164,15 +1323,22 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Python 安装方式：直装、Conda、macOS pkg 的目录和依赖隔离策略不同。
       {
         id: 'install-modes',
         title: t('安装方式与环境管理', 'Install Modes and Environment Management'),
-        description: t('Python 不只要装解释器，还要考虑后续怎么隔离依赖。', 'With Python, installing the interpreter is only half the story. You also need to isolate dependencies.'),
+        description: t(
+          'Python 不只要装解释器，还要考虑后续怎么隔离依赖。',
+          'With Python, installing the interpreter is only half the story. You also need to isolate dependencies.',
+        ),
         cards: [
           {
             id: 'python-direct-mode',
             eyebrow: t('直装模式', 'Direct Install'),
-            title: t('`python` / `pkg` 模式先给你一个解释器', '`python` / `pkg` Mode Gives You an Interpreter First'),
+            title: t(
+              '`python` / `pkg` 模式先给你一个解释器',
+              '`python` / `pkg` Mode Gives You an Interpreter First',
+            ),
             description: t(
               '装完以后，你通常还会再决定要不要给项目额外创建 `venv`。',
               'After installation, you usually still decide whether each project should get its own `venv`.',
@@ -1204,7 +1370,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           {
             id: 'python-conda-mode',
             eyebrow: t('管理器模式', 'Managed Mode'),
-            title: t('`conda` 模式同时管理解释器和环境', '`conda` Manages Both the Interpreter and Environments'),
+            title: t(
+              '`conda` 模式同时管理解释器和环境',
+              '`conda` Manages Both the Interpreter and Environments',
+            ),
             description: t(
               'Conda 不只是装 Python，还管理 base 环境和你创建出来的其他环境。',
               'Conda does more than install Python. It manages the base environment and any environments you create later.',
@@ -1237,14 +1406,20 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               envVar(
                 'python-conda-prefix',
                 'CONDA_PREFIX',
-                t('表示当前激活的 Conda 环境目录。', 'Points to the currently active Conda environment directory.'),
+                t(
+                  '表示当前激活的 Conda 环境目录。',
+                  'Points to the currently active Conda environment directory.',
+                ),
               ),
             ],
           },
           {
             id: 'python-venv-flow',
             eyebrow: t('项目隔离', 'Project Isolation'),
-            title: t('`venv` 依然值得学，因为它和解释器安装不是一回事', '`venv` Is Still Worth Learning Because It Is Separate from Interpreter Installation'),
+            title: t(
+              '`venv` 依然值得学，因为它和解释器安装不是一回事',
+              '`venv` Is Still Worth Learning Because It Is Separate from Interpreter Installation',
+            ),
             description: t(
               '就算你已经通过 EnvSetup 装好了 Python，很多项目仍然建议你为项目单独建一个 `venv`。',
               'Even after EnvSetup installs Python, many projects still expect you to create a separate `venv` for that project.',
@@ -1267,15 +1442,22 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Python 常用命令：版本确认、pip 安装与 venv 激活。
       {
         id: 'commands',
         title: t('常用命令', 'Common Commands'),
-        description: t('Python 最常见的是版本确认、包安装和环境激活。', 'With Python, the most common actions are version checks, package installation, and environment activation.'),
+        description: t(
+          'Python 最常见的是版本确认、包安装和环境激活。',
+          'With Python, the most common actions are version checks, package installation, and environment activation.',
+        ),
         cards: [
           {
             id: 'python-verify',
             eyebrow: t('版本确认', 'Version Checks'),
-            title: t('先确认解释器和 `pip` 指向的是谁', 'Confirm Which Interpreter and `pip` You Are Using'),
+            title: t(
+              '先确认解释器和 `pip` 指向的是谁',
+              'Confirm Which Interpreter and `pip` You Are Using',
+            ),
             description: t(
               'Python 里最怕“命令能跑，但跑的不是你以为的那个解释器”。',
               'In Python, the dangerous case is when the command runs but uses a different interpreter than you expected.',
@@ -1283,21 +1465,42 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             codeSamples: [
               sample('python-version-check', 'python --version'),
               sample('python-pip-version-check', 'pip --version'),
-              sample('python-which-python', 'which python', t('macOS / Linux 查解释器', 'macOS / Linux interpreter lookup'), 'darwin'),
-              sample('python-which-win', 'Get-Command python', t('Windows 查解释器', 'Windows interpreter lookup'), 'win32'),
+              sample(
+                'python-which-python',
+                'which python',
+                t('macOS / Linux 查解释器', 'macOS / Linux interpreter lookup'),
+                'darwin',
+              ),
+              sample(
+                'python-which-win',
+                'Get-Command python',
+                t('Windows 查解释器', 'Windows interpreter lookup'),
+                'win32',
+              ),
             ],
           },
           {
             id: 'python-install-packages',
             eyebrow: t('依赖安装', 'Package Installation'),
-            title: t('安装依赖前先确认环境，再执行 `pip install`', 'Confirm the Environment Before Running `pip install`'),
+            title: t(
+              '安装依赖前先确认环境，再执行 `pip install`',
+              'Confirm the Environment Before Running `pip install`',
+            ),
             description: t(
               'Python 的依赖问题常常不是包本身出错，而是装到了错误的解释器里。',
               'Many Python dependency problems come not from the package itself but from installing into the wrong interpreter.',
             ),
             codeSamples: [
-              sample('python-pip-install', 'pip install requests', t('安装一个包', 'Install one package')),
-              sample('python-pip-freeze', 'pip freeze', t('查看当前环境依赖', 'List current environment dependencies')),
+              sample(
+                'python-pip-install',
+                'pip install requests',
+                t('安装一个包', 'Install one package'),
+              ),
+              sample(
+                'python-pip-freeze',
+                'pip freeze',
+                t('查看当前环境依赖', 'List current environment dependencies'),
+              ),
             ],
             pitfall: t(
               '如果你没有先激活 `venv` / Conda 环境，`pip install` 很可能会装到全局解释器里。',
@@ -1306,15 +1509,22 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Python 路径：PATH 决定 python 指向哪个解释器，虚拟环境变量只影响当前环境。
       {
         id: 'env-and-paths',
         title: t('环境变量与路径', 'Environment Variables and Paths'),
-        description: t('Python 的变量问题通常表现成“装对了，但运行错了”。', 'Python variable issues usually look like “installation succeeded, but the wrong thing runs”.'),
+        description: t(
+          'Python 的变量问题通常表现成“装对了，但运行错了”。',
+          'Python variable issues usually look like “installation succeeded, but the wrong thing runs”.',
+        ),
         cards: [
           {
             id: 'python-vars',
             eyebrow: t('关键变量', 'Key Variables'),
-            title: t('Python 里最重要的是 `PATH` 和 Conda 活动环境', 'The Most Important Python Signals Are `PATH` and the Active Conda Environment'),
+            title: t(
+              'Python 里最重要的是 `PATH` 和 Conda 活动环境',
+              'The Most Important Python Signals Are `PATH` and the Active Conda Environment',
+            ),
             description: t(
               'Python 没有一个统一的 `PYTHON_HOME` 约定，所以“当前解释器是谁”通常靠路径和环境激活状态来判断。',
               'Python has no single standard `PYTHON_HOME` convention, so the active interpreter is usually inferred from paths and environment activation.',
@@ -1323,12 +1533,18 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               envVar(
                 'python-var-path',
                 'PATH',
-                t('决定终端默认先找到哪个 Python 可执行文件。', 'Decides which Python executable the terminal finds first.'),
+                t(
+                  '决定终端默认先找到哪个 Python 可执行文件。',
+                  'Decides which Python executable the terminal finds first.',
+                ),
               ),
               envVar(
                 'python-var-conda-prefix',
                 'CONDA_PREFIX',
-                t('当你激活 Conda 环境时，它会指向当前环境目录。', 'When you activate a Conda environment, it points to that environment directory.'),
+                t(
+                  '当你激活 Conda 环境时，它会指向当前环境目录。',
+                  'When you activate a Conda environment, it points to that environment directory.',
+                ),
               ),
             ],
           },
@@ -1369,20 +1585,30 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Python 排错：先确认解释器，再确认 pip 与解释器是否属于同一环境。
       {
         id: 'troubleshooting',
         title: t('常见问题', 'Troubleshooting'),
-        description: t('Python 出问题时，先分清“解释器错了”还是“包没装对”。', 'When Python fails, first decide whether the interpreter is wrong or the package installation is wrong.'),
+        description: t(
+          'Python 出问题时，先分清“解释器错了”还是“包没装对”。',
+          'When Python fails, first decide whether the interpreter is wrong or the package installation is wrong.',
+        ),
         cards: [
           {
             id: 'python-faq',
             eyebrow: t('排错', 'Troubleshooting'),
             title: t('Python 常见问题怎么排', 'How to Debug Common Python Problems'),
-            description: t('优先围绕解释器、环境激活和 `pip` 指向来排。', 'Start with the interpreter, environment activation, and where `pip` points.'),
+            description: t(
+              '优先围绕解释器、环境激活和 `pip` 指向来排。',
+              'Start with the interpreter, environment activation, and where `pip` points.',
+            ),
             faqs: [
               faq(
                 'python-faq-pip',
-                t('明明装了包，运行时却说模块不存在？', 'What if a package was installed but import still fails?'),
+                t(
+                  '明明装了包，运行时却说模块不存在？',
+                  'What if a package was installed but import still fails?',
+                ),
                 t(
                   '通常是包装到了错误环境。先查 `python --version`、`pip --version`、再确认当前虚拟环境是否已激活。',
                   'The package is usually installed into the wrong environment. Check `python --version`, `pip --version`, and confirm the current virtual environment is activated.',
@@ -1398,7 +1624,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               faq(
                 'python-faq-venv',
-                t('激活 `venv` 后依然像没激活？', 'What if a `venv` still seems inactive after activation?'),
+                t(
+                  '激活 `venv` 后依然像没激活？',
+                  'What if a `venv` still seems inactive after activation?',
+                ),
                 t(
                   '先看提示符是否变化，再跑 `which python` 或 `Get-Command python` 确认当前解释器路径。',
                   'Check whether the prompt changed, then run `which python` or `Get-Command python` to confirm the active interpreter path.',
@@ -1410,6 +1639,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       },
     ],
   },
+  // Git：先理解仓库/提交/远程，再掌握状态、暂存、提交和同步命令。
   {
     id: 'git',
     title: t('Git', 'Git'),
@@ -1418,15 +1648,22 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       'This page covers the working tree, staging area, commits, remote sync, and the direct / Homebrew / Scoop modes supported in the project.',
     ),
     sections: [
+      // Git 概览：工作区、暂存区、本地仓库和远程仓库的关系。
       {
         id: 'overview',
         title: t('概览', 'Overview'),
-        description: t('Git 先学概念，再学命令。', 'With Git, learn the model first and the commands second.'),
+        description: t(
+          'Git 先学概念，再学命令。',
+          'With Git, learn the model first and the commands second.',
+        ),
         cards: [
           {
             id: 'git-concepts',
             eyebrow: t('基础概念', 'Core Concepts'),
-            title: t('工作区、暂存区、提交的关系', 'How the Working Tree, Staging Area, and Commits Relate'),
+            title: t(
+              '工作区、暂存区、提交的关系',
+              'How the Working Tree, Staging Area, and Commits Relate',
+            ),
             description: t(
               '很多 Git 命令看起来难，是因为你没把这三层分开。',
               'Many Git commands only seem hard because these three layers are not separated clearly.',
@@ -1445,21 +1682,30 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
                 ),
               ),
               bullet(
-                t('提交是已经被 Git 正式记录的一次快照。', 'A commit is the snapshot Git has officially recorded.'),
+                t(
+                  '提交是已经被 Git 正式记录的一次快照。',
+                  'A commit is the snapshot Git has officially recorded.',
+                ),
               ),
             ],
           },
           {
             id: 'git-envsetup-modes',
             eyebrow: t('项目支持', 'What EnvSetup Supports'),
-            title: t('Git 支持直装、Homebrew 和 Scoop', 'Git Supports Direct Install, Homebrew, and Scoop'),
+            title: t(
+              'Git 支持直装、Homebrew 和 Scoop',
+              'Git Supports Direct Install, Homebrew, and Scoop',
+            ),
             description: t(
               'Git 功能本身变化不大，主要差异在安装目录和后续卸载方式。',
               'Git behaves similarly in all modes. The real differences are install paths and cleanup flows.',
             ),
             bullets: [
               bullet(
-                t('`git` 直装会把 Git 本体放到 `toolchain/git` 下。', 'Direct `git` install places Git itself under `toolchain/git`.'),
+                t(
+                  '`git` 直装会把 Git 本体放到 `toolchain/git` 下。',
+                  'Direct `git` install places Git itself under `toolchain/git`.',
+                ),
               ),
               bullet(
                 t(
@@ -1471,10 +1717,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Git 常用命令：查看状态、暂存、提交、拉取和推送的基本闭环。
       {
         id: 'commands',
         title: t('常用命令', 'Common Commands'),
-        description: t('新手最常用的是查看改动、暂存、提交、拉取和推送。', 'Beginners mostly use status, staging, committing, pulling, and pushing.'),
+        description: t(
+          '新手最常用的是查看改动、暂存、提交、拉取和推送。',
+          'Beginners mostly use status, staging, committing, pulling, and pushing.',
+        ),
         cards: [
           {
             id: 'git-daily',
@@ -1500,22 +1750,33 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           {
             id: 'git-inspection',
             eyebrow: t('补充命令', 'Extra Inspection Commands'),
-            title: t('查看分支和提交历史也很重要', 'Viewing Branches and History Is Also Important'),
+            title: t(
+              '查看分支和提交历史也很重要',
+              'Viewing Branches and History Is Also Important',
+            ),
             description: t(
               '当你不知道自己现在在哪个分支、最近发生了什么时，这些命令很好用。',
               'These commands are useful when you are unsure which branch you are on or what happened recently.',
             ),
             codeSamples: [
               sample('git-branch', 'git branch', t('查看本地分支', 'Show local branches')),
-              sample('git-log', 'git log --oneline -5', t('查看最近 5 次提交', 'Show the latest 5 commits')),
+              sample(
+                'git-log',
+                'git log --oneline -5',
+                t('查看最近 5 次提交', 'Show the latest 5 commits'),
+              ),
             ],
           },
         ],
       },
+      // Git 路径：PATH 让 git 可直接执行，仓库根目录决定命令的作用范围。
       {
         id: 'env-and-paths',
         title: t('环境变量与路径', 'Environment Variables and Paths'),
-        description: t('Git 的变量不如 Java 那么多，但 `PATH` 仍然很关键。', 'Git uses fewer variables than Java, but `PATH` still matters a lot.'),
+        description: t(
+          'Git 的变量不如 Java 那么多，但 `PATH` 仍然很关键。',
+          'Git uses fewer variables than Java, but `PATH` still matters a lot.',
+        ),
         cards: [
           {
             id: 'git-vars',
@@ -1573,16 +1834,23 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Git 排错：先区分仓库问题、提交问题和远程同步问题。
       {
         id: 'troubleshooting',
         title: t('常见问题', 'Troubleshooting'),
-        description: t('Git 报错时，先分清是不是仓库问题、提交问题还是同步问题。', 'When Git fails, first decide whether the problem is the repository, the commit, or remote sync.'),
+        description: t(
+          'Git 报错时，先分清是不是仓库问题、提交问题还是同步问题。',
+          'When Git fails, first decide whether the problem is the repository, the commit, or remote sync.',
+        ),
         cards: [
           {
             id: 'git-faq',
             eyebrow: t('排错', 'Troubleshooting'),
             title: t('Git 常见报错怎么分类型', 'How to Classify Common Git Errors'),
-            description: t('先把问题归类，会比一味记命令更有效。', 'Classifying the problem first is more useful than memorizing more commands.'),
+            description: t(
+              '先把问题归类，会比一味记命令更有效。',
+              'Classifying the problem first is more useful than memorizing more commands.',
+            ),
             faqs: [
               faq(
                 'git-faq-repo',
@@ -1594,7 +1862,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               faq(
                 'git-faq-commit',
-                t('为什么 `git commit` 说没有内容可提交？', 'Why does `git commit` say there is nothing to commit?'),
+                t(
+                  '为什么 `git commit` 说没有内容可提交？',
+                  'Why does `git commit` say there is nothing to commit?',
+                ),
                 t(
                   '通常是因为你还没 `git add`，或者你已经提交过了。',
                   'Usually because you have not run `git add` yet, or because everything is already committed.',
@@ -1614,6 +1885,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       },
     ],
   },
+  // MySQL：客户端与服务端、初始化、连接检查以及数据目录排错。
   {
     id: 'mysql',
     title: t('MySQL', 'MySQL'),
@@ -1622,6 +1894,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       'This page focuses on the MySQL client vs. server, direct vs. package-manager modes, `MYSQL_HOME` / `PATH`, and basic verification commands.',
     ),
     sections: [
+      // MySQL 概览：mysqld 是服务端，mysql 客户端负责连接和执行 SQL。
       {
         id: 'overview',
         title: t('概览', 'Overview'),
@@ -1630,43 +1903,65 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           {
             id: 'mysql-basics',
             eyebrow: t('基础概念', 'Core Concepts'),
-            title: t('`mysql` 和 `mysqld` 不是同一个命令', '`mysql` and `mysqld` Are Not the Same Command'),
+            title: t(
+              '`mysql` 和 `mysqld` 不是同一个命令',
+              '`mysql` and `mysqld` Are Not the Same Command',
+            ),
             description: t(
               '很多新手看到 MySQL 能运行，就以为数据库服务一定也已经启动了。',
               'Many beginners assume that if MySQL runs, the database server must also be running. That is not always true.',
             ),
             bullets: [
               bullet(
-                t('`mysql` 更偏客户端，用来连数据库、执行 SQL。', '`mysql` is more client-oriented. It connects to the database and runs SQL.'),
+                t(
+                  '`mysql` 更偏客户端，用来连数据库、执行 SQL。',
+                  '`mysql` is more client-oriented. It connects to the database and runs SQL.',
+                ),
               ),
               bullet(
-                t('`mysqld` 更偏服务端，用来表示数据库服务程序。', '`mysqld` is the server process for the database service itself.'),
+                t(
+                  '`mysqld` 更偏服务端，用来表示数据库服务程序。',
+                  '`mysqld` is the server process for the database service itself.',
+                ),
               ),
             ],
           },
           {
             id: 'mysql-envsetup-modes',
             eyebrow: t('项目支持', 'What EnvSetup Supports'),
-            title: t('MySQL 支持官方归档直装，也支持平台包管理器', 'MySQL Supports Official Archives and Platform Package Managers'),
+            title: t(
+              'MySQL 支持官方归档直装，也支持平台包管理器',
+              'MySQL Supports Official Archives and Platform Package Managers',
+            ),
             description: t(
               'macOS 包管理器模式是 Homebrew，Windows 包管理器模式是 Scoop。',
               'On macOS the package-manager mode uses Homebrew. On Windows it uses Scoop.',
             ),
             bullets: [
               bullet(
-                t('直装模式更像“把 MySQL 本体解到自己的工具目录里”。', 'Direct mode is closer to “unpack MySQL itself into your own tool directory.”'),
+                t(
+                  '直装模式更像“把 MySQL 本体解到自己的工具目录里”。',
+                  'Direct mode is closer to “unpack MySQL itself into your own tool directory.”',
+                ),
               ),
               bullet(
-                t('包管理器模式更像“让 Homebrew / Scoop 负责真实安装与卸载”。', 'Package-manager mode is closer to “let Homebrew or Scoop own the real install and uninstall.”'),
+                t(
+                  '包管理器模式更像“让 Homebrew / Scoop 负责真实安装与卸载”。',
+                  'Package-manager mode is closer to “let Homebrew or Scoop own the real install and uninstall.”',
+                ),
               ),
             ],
           },
         ],
       },
+      // MySQL 常用命令：确认安装、连接服务和执行基础管理命令。
       {
         id: 'commands',
         title: t('常用命令', 'Common Commands'),
-        description: t('先学确认安装，再学确认能否连上。', 'Learn to verify the install first, then verify the connection.'),
+        description: t(
+          '先学确认安装，再学确认能否连上。',
+          'Learn to verify the install first, then verify the connection.',
+        ),
         cards: [
           {
             id: 'mysql-verify',
@@ -1678,7 +1973,11 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             ),
             codeSamples: [
               sample('mysql-version', 'mysql --version'),
-              sample('mysql-server-version', 'mysqld --version', t('查看服务端版本', 'Check the server version')),
+              sample(
+                'mysql-server-version',
+                'mysqld --version',
+                t('查看服务端版本', 'Check the server version'),
+              ),
             ],
           },
           {
@@ -1690,20 +1989,31 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               'Once the client runs, the next question is whether the server is listening and the credentials are correct.',
             ),
             codeSamples: [
-              sample('mysql-connect-root', 'mysql -u root -p', t('使用 root 登录', 'Sign in as root')),
+              sample(
+                'mysql-connect-root',
+                'mysql -u root -p',
+                t('使用 root 登录', 'Sign in as root'),
+              ),
             ],
           },
         ],
       },
+      // MySQL 路径：安装根、数据目录和配置文件是三个不同位置。
       {
         id: 'env-and-paths',
         title: t('环境变量与路径', 'Environment Variables and Paths'),
-        description: t('MySQL 常见问题里也绕不开路径。', 'Path-related issues matter for MySQL too.'),
+        description: t(
+          'MySQL 常见问题里也绕不开路径。',
+          'Path-related issues matter for MySQL too.',
+        ),
         cards: [
           {
             id: 'mysql-vars',
             eyebrow: t('关键变量', 'Key Variables'),
-            title: t('MySQL 里最常见的是 `MYSQL_HOME` 和 `PATH`', 'The Most Common MySQL Variables Are `MYSQL_HOME` and `PATH`'),
+            title: t(
+              'MySQL 里最常见的是 `MYSQL_HOME` 和 `PATH`',
+              'The Most Common MySQL Variables Are `MYSQL_HOME` and `PATH`',
+            ),
             description: t(
               '不是所有安装方式都会显式设置 `MYSQL_HOME`，但你应该理解它代表什么。',
               'Not every install mode explicitly sets `MYSQL_HOME`, but you should still understand what it means.',
@@ -1712,12 +2022,18 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               envVar(
                 'mysql-var-home',
                 'MYSQL_HOME',
-                t('通常表示 MySQL 安装根目录。', 'Usually refers to the MySQL installation root directory.'),
+                t(
+                  '通常表示 MySQL 安装根目录。',
+                  'Usually refers to the MySQL installation root directory.',
+                ),
               ),
               envVar(
                 'mysql-var-path',
                 'PATH',
-                t('决定终端是否能直接找到 `mysql` 和相关命令。', 'Determines whether the terminal can find `mysql` and related commands directly.'),
+                t(
+                  '决定终端是否能直接找到 `mysql` 和相关命令。',
+                  'Determines whether the terminal can find `mysql` and related commands directly.',
+                ),
               ),
             ],
           },
@@ -1758,16 +2074,23 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // MySQL 排错：先区分“客户端命令找不到”和“服务端连不上”。
       {
         id: 'troubleshooting',
         title: t('常见问题', 'Troubleshooting'),
-        description: t('MySQL 问题通常分为“命令找不到”和“数据库连不上”两类。', 'MySQL problems usually split into “command missing” and “database unavailable”.'),
+        description: t(
+          'MySQL 问题通常分为“命令找不到”和“数据库连不上”两类。',
+          'MySQL problems usually split into “command missing” and “database unavailable”.',
+        ),
         cards: [
           {
             id: 'mysql-faq',
             eyebrow: t('排错', 'Troubleshooting'),
             title: t('MySQL 常见问题怎么排', 'How to Debug Common MySQL Problems'),
-            description: t('先判断是客户端问题还是服务端问题。', 'First decide whether the problem is on the client side or the server side.'),
+            description: t(
+              '先判断是客户端问题还是服务端问题。',
+              'First decide whether the problem is on the client side or the server side.',
+            ),
             faqs: [
               faq(
                 'mysql-faq-command',
@@ -1779,7 +2102,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               faq(
                 'mysql-faq-connect',
-                t('客户端能跑，但连接不上数据库？', 'What if the client works but cannot connect to the database?'),
+                t(
+                  '客户端能跑，但连接不上数据库？',
+                  'What if the client works but cannot connect to the database?',
+                ),
                 t(
                   '这通常说明命令本体没问题，下一步要查的是服务是否已启动、端口是否可用、账号密码是否正确。',
                   'That usually means the command itself is fine. Next, check whether the service is running, the port is available, and the credentials are correct.',
@@ -1791,6 +2117,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       },
     ],
   },
+  // Redis：服务端与客户端、端口/配置文件、启动检查和常见连接问题。
   {
     id: 'redis',
     title: t('Redis', 'Redis'),
@@ -1799,6 +2126,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       'This page explains `redis-server`, `redis-cli`, direct vs. package-manager installs, and why Memurai appears in direct Windows installs.',
     ),
     sections: [
+      // Redis 概览：redis-server 负责服务，redis-cli 负责连接和操作。
       {
         id: 'overview',
         title: t('概览', 'Overview'),
@@ -1807,24 +2135,36 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           {
             id: 'redis-basics',
             eyebrow: t('基础概念', 'Core Concepts'),
-            title: t('`redis-server` 和 `redis-cli` 分别负责什么', 'What `redis-server` and `redis-cli` Each Do'),
+            title: t(
+              '`redis-server` 和 `redis-cli` 分别负责什么',
+              'What `redis-server` and `redis-cli` Each Do',
+            ),
             description: t(
               '一个是服务端，一个是客户端，角色和用途不同。',
               'One is the server and the other is the client. Their roles are different.',
             ),
             bullets: [
               bullet(
-                t('`redis-server` 负责真正提供 Redis 服务。', '`redis-server` is the actual Redis server process.'),
+                t(
+                  '`redis-server` 负责真正提供 Redis 服务。',
+                  '`redis-server` is the actual Redis server process.',
+                ),
               ),
               bullet(
-                t('`redis-cli` 是用来连服务、执行命令、做健康检查的客户端。', '`redis-cli` is the client used to connect, run commands, and perform health checks.'),
+                t(
+                  '`redis-cli` 是用来连服务、执行命令、做健康检查的客户端。',
+                  '`redis-cli` is the client used to connect, run commands, and perform health checks.',
+                ),
               ),
             ],
           },
           {
             id: 'redis-envsetup-modes',
             eyebrow: t('项目支持', 'What EnvSetup Supports'),
-            title: t('Redis 直装和包管理器模式在 Windows 上差异更大', 'Redis Direct and Package Modes Differ More on Windows'),
+            title: t(
+              'Redis 直装和包管理器模式在 Windows 上差异更大',
+              'Redis Direct and Package Modes Differ More on Windows',
+            ),
             description: t(
               'macOS 直装用的是 Redis 官方源码包；Windows 直装对应的是 Redis 官方合作方 Memurai 开发版。',
               'On macOS, direct install uses the official Redis source archive. On Windows, direct install maps to the Redis partner Memurai Developer build.',
@@ -1836,10 +2176,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Redis 常用命令：确认客户端存在，再检查服务端口是否可连接。
       {
         id: 'commands',
         title: t('常用命令', 'Common Commands'),
-        description: t('先确认命令存在，再确认服务是否可连。', 'Confirm the commands exist first, then confirm the service is reachable.'),
+        description: t(
+          '先确认命令存在，再确认服务是否可连。',
+          'Confirm the commands exist first, then confirm the service is reachable.',
+        ),
         cards: [
           {
             id: 'redis-verify',
@@ -1862,21 +2206,26 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               'Redis 安装好了不等于服务已经在跑，`ping` 是最常见的验证命令。',
               'Installing Redis does not guarantee the service is already running. `ping` is the most common verification command.',
             ),
-            codeSamples: [
-              sample('redis-cli-ping', 'redis-cli ping'),
-            ],
+            codeSamples: [sample('redis-cli-ping', 'redis-cli ping')],
           },
         ],
       },
+      // Redis 路径：配置文件、数据目录和可执行文件位置随安装方式变化。
       {
         id: 'env-and-paths',
         title: t('环境变量与路径', 'Environment Variables and Paths'),
-        description: t('Redis 的变量不多，但路径差异非常明显。', 'Redis does not use many variables, but the path differences are very visible.'),
+        description: t(
+          'Redis 的变量不多，但路径差异非常明显。',
+          'Redis does not use many variables, but the path differences are very visible.',
+        ),
         cards: [
           {
             id: 'redis-vars',
             eyebrow: t('关键变量', 'Key Variables'),
-            title: t('Redis 里常见的是 `REDIS_HOME` 和 `PATH`', 'Redis Commonly Uses `REDIS_HOME` and `PATH`'),
+            title: t(
+              'Redis 里常见的是 `REDIS_HOME` 和 `PATH`',
+              'Redis Commonly Uses `REDIS_HOME` and `PATH`',
+            ),
             description: t(
               '和 MySQL 类似，不是每种安装方式都会强依赖 `REDIS_HOME`，但理解它有助于识别目录结构。',
               'Like MySQL, not every install mode depends heavily on `REDIS_HOME`, but understanding it helps you read the directory structure.',
@@ -1885,12 +2234,18 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               envVar(
                 'redis-var-home',
                 'REDIS_HOME',
-                t('通常表示 Redis 安装根目录。', 'Usually refers to the Redis installation root directory.'),
+                t(
+                  '通常表示 Redis 安装根目录。',
+                  'Usually refers to the Redis installation root directory.',
+                ),
               ),
               envVar(
                 'redis-var-path',
                 'PATH',
-                t('决定终端是否能直接找到 `redis-server` 和 `redis-cli`。', 'Determines whether the terminal can find `redis-server` and `redis-cli` directly.'),
+                t(
+                  '决定终端是否能直接找到 `redis-server` 和 `redis-cli`。',
+                  'Determines whether the terminal can find `redis-server` and `redis-cli` directly.',
+                ),
               ),
             ],
           },
@@ -1931,16 +2286,23 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Redis 排错：多数问题来自服务未启动或端口/配置不匹配，而非客户端损坏。
       {
         id: 'troubleshooting',
         title: t('常见问题', 'Troubleshooting'),
-        description: t('Redis 问题常见在“服务没启动”而不是“客户端命令坏了”。', 'Redis issues often come from the service not running rather than the client command being broken.'),
+        description: t(
+          'Redis 问题常见在“服务没启动”而不是“客户端命令坏了”。',
+          'Redis issues often come from the service not running rather than the client command being broken.',
+        ),
         cards: [
           {
             id: 'redis-faq',
             eyebrow: t('排错', 'Troubleshooting'),
             title: t('Redis 常见问题怎么排', 'How to Debug Common Redis Problems'),
-            description: t('先分清命令是否存在，再看服务是否正在响应。', 'First confirm the commands exist, then check whether the service is actually responding.'),
+            description: t(
+              '先分清命令是否存在，再看服务是否正在响应。',
+              'First confirm the commands exist, then check whether the service is actually responding.',
+            ),
             faqs: [
               faq(
                 'redis-faq-command',
@@ -1952,7 +2314,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               faq(
                 'redis-faq-ping',
-                t('`redis-cli ping` 不返回 `PONG` 怎么办？', 'What if `redis-cli ping` does not return `PONG`?'),
+                t(
+                  '`redis-cli ping` 不返回 `PONG` 怎么办？',
+                  'What if `redis-cli ping` does not return `PONG`?',
+                ),
                 t(
                   '优先怀疑 Redis 服务没有启动、端口不对，或者连接的不是预期实例。',
                   'First suspect that the Redis service is not running, the port is wrong, or you are connecting to an unexpected instance.',
@@ -1964,6 +2329,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       },
     ],
   },
+  // Maven：构建工具定位、Java 依赖、常用生命周期命令和本地仓库。
   {
     id: 'maven',
     title: t('Maven', 'Maven'),
@@ -1972,10 +2338,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
       'This page covers `pom.xml`, common build commands, `MAVEN_HOME` / `M2_HOME`, and how Maven depends on Java.',
     ),
     sections: [
+      // Maven 概览：Maven 是构建工具，依赖 Java，但不是 Java 运行时本身。
       {
         id: 'overview',
         title: t('概览', 'Overview'),
-        description: t('先明确 Maven 是“构建工具”，不是 Java 本身。', 'Start by remembering that Maven is a build tool, not Java itself.'),
+        description: t(
+          '先明确 Maven 是“构建工具”，不是 Java 本身。',
+          'Start by remembering that Maven is a build tool, not Java itself.',
+        ),
         cards: [
           {
             id: 'maven-basics',
@@ -1987,17 +2357,26 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
             ),
             bullets: [
               bullet(
-                t('Maven 负责依赖下载、编译、测试、打包。', 'Maven handles dependency downloads, compilation, testing, and packaging.'),
+                t(
+                  'Maven 负责依赖下载、编译、测试、打包。',
+                  'Maven handles dependency downloads, compilation, testing, and packaging.',
+                ),
               ),
               bullet(
-                t('`pom.xml` 是 Maven 项目的核心配置文件。', '`pom.xml` is the main configuration file of a Maven project.'),
+                t(
+                  '`pom.xml` 是 Maven 项目的核心配置文件。',
+                  '`pom.xml` is the main configuration file of a Maven project.',
+                ),
               ),
             ],
           },
           {
             id: 'maven-envsetup-modes',
             eyebrow: t('项目支持', 'What EnvSetup Supports'),
-            title: t('Maven 支持官方归档直装和包管理器模式', 'Maven Supports Official Archive Installs and Package Managers'),
+            title: t(
+              'Maven 支持官方归档直装和包管理器模式',
+              'Maven Supports Official Archive Installs and Package Managers',
+            ),
             description: t(
               '直装模式目录更清晰，包管理器模式更接近系统统一维护。',
               'Direct mode gives a clearer directory layout, while package-manager mode fits system-level maintenance better.',
@@ -2005,10 +2384,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Maven 常用命令：版本确认、测试、打包和本地仓库相关操作。
       {
         id: 'commands',
         title: t('常用命令', 'Common Commands'),
-        description: t('Maven 常用命令都围绕版本、测试和构建。', 'The most common Maven commands revolve around version checks, testing, and building.'),
+        description: t(
+          'Maven 常用命令都围绕版本、测试和构建。',
+          'The most common Maven commands revolve around version checks, testing, and building.',
+        ),
         cards: [
           {
             id: 'maven-verify',
@@ -2018,9 +2401,7 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               'Maven 一旦能跑，输出里通常还会顺带告诉你它绑定的是哪个 Java。',
               'Once Maven runs, its output also often tells you which Java it is bound to.',
             ),
-            codeSamples: [
-              sample('maven-version', 'mvn -version'),
-            ],
+            codeSamples: [sample('maven-version', 'mvn -version')],
           },
           {
             id: 'maven-build-commands',
@@ -2037,15 +2418,22 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Maven 路径：MAVEN_HOME、PATH 和本地仓库分别承担安装、执行和依赖缓存。
       {
         id: 'env-and-paths',
         title: t('环境变量与路径', 'Environment Variables and Paths'),
-        description: t('Maven 的变量问题通常会和 Java 连在一起出现。', 'Maven variable issues usually appear together with Java issues.'),
+        description: t(
+          'Maven 的变量问题通常会和 Java 连在一起出现。',
+          'Maven variable issues usually appear together with Java issues.',
+        ),
         cards: [
           {
             id: 'maven-vars',
             eyebrow: t('关键变量', 'Key Variables'),
-            title: t('Maven 常见变量：`MAVEN_HOME`、`M2_HOME`、`PATH`', 'Common Maven Variables: `MAVEN_HOME`, `M2_HOME`, and `PATH`'),
+            title: t(
+              'Maven 常见变量：`MAVEN_HOME`、`M2_HOME`、`PATH`',
+              'Common Maven Variables: `MAVEN_HOME`, `M2_HOME`, and `PATH`',
+            ),
             description: t(
               '如果 `mvn` 找不到，或者 Maven 绑定了错误 Java，这几个变量都值得看。',
               'If `mvn` is missing or Maven uses the wrong Java, these variables are all worth checking.',
@@ -2054,12 +2442,18 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               envVar(
                 'maven-var-home',
                 'MAVEN_HOME',
-                t('通常表示 Maven 安装根目录。', 'Usually refers to the Maven installation root directory.'),
+                t(
+                  '通常表示 Maven 安装根目录。',
+                  'Usually refers to the Maven installation root directory.',
+                ),
               ),
               envVar(
                 'maven-var-m2-home',
                 'M2_HOME',
-                t('很多老文档仍会提到它，本质上也是 Maven 根目录概念。', 'Many older docs still mention it. It also refers to the Maven root concept.'),
+                t(
+                  '很多老文档仍会提到它，本质上也是 Maven 根目录概念。',
+                  'Many older docs still mention it. It also refers to the Maven root concept.',
+                ),
               ),
               envVar(
                 'maven-var-path',
@@ -2105,10 +2499,14 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
           },
         ],
       },
+      // Maven 排错：先确认 Java/JAVA_HOME，再检查 Maven 本身和本地仓库。
       {
         id: 'troubleshooting',
         title: t('常见问题', 'Troubleshooting'),
-        description: t('Maven 出问题时，先查 Java，再查 Maven。', 'When Maven fails, check Java first and Maven second.'),
+        description: t(
+          'Maven 出问题时，先查 Java，再查 Maven。',
+          'When Maven fails, check Java first and Maven second.',
+        ),
         cards: [
           {
             id: 'maven-faq',
@@ -2129,7 +2527,10 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
               ),
               faq(
                 'maven-faq-java',
-                t('Maven 能跑，但提示 Java 版本不对？', 'What if Maven runs but says the Java version is wrong?'),
+                t(
+                  'Maven 能跑，但提示 Java 版本不对？',
+                  'What if Maven runs but says the Java version is wrong?',
+                ),
                 t(
                   '优先跑 `java -version` 和 `mvn -version` 对照看。很多时候 Maven 绑定到的是另一个 JDK。',
                   'Run `java -version` and `mvn -version` together and compare them. Maven is often bound to a different JDK than expected.',
@@ -2143,6 +2544,9 @@ export const beginnerGuideTopics: BeginnerGuideTopic[] = [
   },
 ]
 
+/**
+ * 按 ID 取得知识主题；未知 ID 回退到总览，保证导航不会渲染空白页。
+ */
 export function getBeginnerGuideTopic(toolId: BeginnerGuideToolId): BeginnerGuideTopic {
   return beginnerGuideTopics.find((topic) => topic.id === toolId) ?? beginnerGuideTopics[0]
 }

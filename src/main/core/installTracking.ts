@@ -20,7 +20,18 @@ import {
 } from './platform'
 import { nativePythonTrackedPaths } from './nativePython'
 
-/** 只追踪本次工具目录，不追踪 Programs、Homebrew、Scoop 或 npm 的共享根目录。 */
+/**
+ * 计算一次安装真正拥有、可安全纳入快照和清理的工具路径。
+ *
+ * 关键约束是“只追踪本次安装独占的目录”：
+ * - nvm/SDKMAN/Conda 只追踪其管理器根目录；
+ * - 直装 Node/Java/Python/Git/MySQL/Redis/Maven 只追踪版本化工具目录；
+ * - Homebrew、Scoop、npm 全局前缀等共享根目录绝不整体追踪，否则回滚可能
+ *   删除用户已有的其他包。
+ *
+ * 未知插件退回到模板显式提供的 `installRootDir`，由插件 manifest 控制其语义。
+ * 参数不完整时返回空数组，让调用方跳过快照，而不是猜测路径。
+ */
 export function collectPluginInstallPaths(
   pluginId: string,
   params: Record<string, Primitive>,

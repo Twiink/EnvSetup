@@ -6,8 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { execFileMock } = vi.hoisted(() => ({
   execFileMock: vi.fn((_file, _args, optionsOrCallback, maybeCallback) => {
-    const callback =
-      typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
+    const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
     callback(null, { stdout: 'ok', stderr: '' })
   }),
 }))
@@ -30,8 +29,7 @@ describe('elevation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     execFileMock.mockImplementation((_file, _args, optionsOrCallback, maybeCallback) => {
-      const callback =
-        typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
+      const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
       callback(null, { stdout: 'ok', stderr: '' })
     })
   })
@@ -57,13 +55,11 @@ describe('elevation', () => {
   it('retries with elevation after permission errors', async () => {
     execFileMock
       .mockImplementationOnce((_file, _args, optionsOrCallback, maybeCallback) => {
-        const callback =
-          typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
+        const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
         callback(new Error('Permission denied'))
       })
       .mockImplementationOnce((_file, _args, optionsOrCallback, maybeCallback) => {
-        const callback =
-          typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
+        const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
         callback(null, { stdout: 'ok', stderr: '' })
       })
 

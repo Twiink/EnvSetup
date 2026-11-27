@@ -1,5 +1,15 @@
 /**
- * 在安装或清理失败后根据快照恢复环境状态。
+ * 快照回滚的推荐与执行编排。
+ *
+ * 回滚不是简单的文件复制，而是一个跨资源事务：
+ * 1. 先停止快照涉及的数据库并撤销登录自启；
+ * 2. 执行插件提供的官方卸载命令；
+ * 3. 恢复 Python 等原生安装的系统登记；
+ * 4. 恢复普通文件、环境变量和 shell profile；
+ * 5. 按快照精确协调目录（补回缺失、删除新增），最后恢复数据库运行状态。
+ *
+ * 任一步失败都会记录到 `RollbackResult.errors`；不会因为部分成功就把 overall
+ * `success` 置为 true，也不会自动删除不属于快照的受保护目录。
  */
 
 import type { AppPlatform, FailureAnalysis, RollbackResult, RollbackSuggestion } from './contracts'
@@ -21,6 +31,7 @@ import {
   removeDatabaseAutostartsInPaths,
 } from './databaseService'
 
+/** 回滚执行选项；dry-run 和跳过插件命令用于预览与实际执行共享同一编排。 */
 type ExecuteRollbackOptions = {
   dryRun?: boolean
   rollbackCommands?: string[]
@@ -28,8 +39,11 @@ type ExecuteRollbackOptions = {
 }
 
 /**
- * 根据失败分析找到最合适的回滚快照
- * 返回建议列表（按置信度排序，最多 3 个）
+ * 根据失败类型推荐最多三个快照。
+ *
+ * 冲突类失败通常发生在安装前、由其他任务遗留的状态造成，因此优先推荐
+ * “其他任务的最新自动快照”；普通失败则优先推荐当前任务最新的自动快照。
+ * 置信度只用于排序，执行前仍由用户确认，绝不自动回滚。
  */
 export async function suggestRollbackSnapshots(
   baseDir: string,
@@ -40,13 +54,14 @@ export async function suggestRollbackSnapshots(
 
   if (meta.snapshots.length === 0) return []
 
-  // 按 createdAt 降序排列（最新在前）
+  // 按 createdAt 降序排列（最新在前）；同置信度下保持这个时间顺序。
   const sorted = [...meta.snapshots].sort(
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
   )
 
   const isConflict = failureAnalysis?.category === 'conflict'
 
+  /** 候选快照及其推荐置信度，排序后再截取前三条展示。 */
   type Scored = {
     snap: (typeof sorted)[0]
     confidence: 'high' | 'medium' | 'low'
@@ -62,7 +77,8 @@ export async function suggestRollbackSnapshots(
     const isAuto = snap.type === 'auto'
 
     if (isConflict) {
-      // conflict 类别：优先找任务开始前（其他 taskId）的快照
+      // conflict 类别：优先找任务开始前（其他 taskId）的快照。
+      // 当前任务的自动快照已经包含冲突发生时的状态，修复价值较低。
       if (!sameTask && isAuto && !foundFirstAutoOtherTask) {
         foundFirstAutoOtherTask = true
         scored.push({
@@ -93,7 +109,7 @@ export async function suggestRollbackSnapshots(
         })
       }
     } else {
-      // 普通失败：最新的同 taskId auto 快照为最佳候选
+      // 普通失败：最新的同 taskId auto 快照最接近本次操作前的干净状态。
       if (isAuto && sameTask && !foundFirstAutoSameTask) {
         foundFirstAutoSameTask = true
         scored.push({
@@ -133,9 +149,14 @@ export async function suggestRollbackSnapshots(
 }
 
 /**
- * 执行回滚到指定快照
- * trackedPaths 非空时使用 partial 模式，否则使用 full 模式
- * installPaths 可选，补充需要按快照协调的工具目录；快照中的原有内容必须保留。
+ * 回滚到指定快照。
+ *
+ * `trackedPaths` 非空时只恢复这些路径（部分回滚），否则恢复快照记录的全部
+ * 路径（全量回滚）。`installPaths` 用于补充“本次任务新装、快照时还不存在”
+ * 的工具目录，它们仍需按快照协调，不能简单整目录删除。
+ *
+ * dry-run 会计算将恢复的文件/profile 数量和受保护路径错误，但不停止服务、
+ * 不执行命令、不写文件。
  */
 export async function executeRollback(
   baseDir: string,
@@ -191,6 +212,8 @@ export async function executeRollback(
       ...(installPaths ?? []),
     ])
     if (!options.skipRollbackCommands && rollbackCommands.length > 0) {
+      // 官方卸载命令是恢复系统登记/包管理器状态的唯一可靠方式；
+      // 任何一条失败都终止后续回滚，避免文件先被覆盖而卸载器失去可执行文件。
       const errors = await runRollbackCommands(rollbackCommands, currentPlatform)
       if (errors.length > 0) throw new Error(errors.map((item) => item.error).join('\n'))
     }
@@ -210,6 +233,7 @@ export async function executeRollback(
     })
 
     // 第 2 步：恢复 shell 配置文件，让终端初始化脚本回到快照时状态。
+    // profile 失败不会中止文件回滚，但会作为独立错误返回给用户。
     let shellConfigsRestored = 0
     try {
       if (
@@ -288,6 +312,12 @@ export async function executeRollback(
   }
 }
 
+/**
+ * 顺序执行插件声明的回滚命令，并收集每条命令的错误。
+ *
+ * 使用提权回退：普通权限失败且属于权限错误时，才请求一次管理员授权。
+ * 不因一条失败而跳过其余命令，以便尽可能恢复不同工具。
+ */
 async function runRollbackCommands(
   commands: string[],
   platform: AppPlatform,

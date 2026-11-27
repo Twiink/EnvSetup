@@ -1,5 +1,13 @@
 /**
- * 协调任务执行、进度事件、取消与结果聚合。
+ * 安装任务的状态机与执行编排。
+ *
+ * 一个任务包含多个插件快照，按模板顺序串行执行：
+ * check -> prepare -> install -> verify -> 环境持久化。
+ * 任何插件失败都不会自动回滚整台机器；任务先记录精确的插件级结果，
+ * 由失败分析、快照建议和用户确认决定后续回滚，避免把“重试一次网络错误”
+ * 变成“自动撤销已成功的其他工具”。
+ *
+ * 每次状态变化都会立即持久化，确保 Electron 崩溃或用户取消后仍能恢复任务。
  */
 
 import { randomUUID } from 'node:crypto'
@@ -26,6 +34,7 @@ import type {
 import { ERROR_CODES } from './contracts'
 import { DEFAULT_LOCALE } from '../../shared/locale'
 
+/** 创建任务所需的模板、冻结参数和插件快照。 */
 export type CreateTaskInput = {
   templateId: string
   templateVersion: string
@@ -40,6 +49,7 @@ export type CreateTaskInput = {
   precheck?: PrecheckResult
 }
 
+/** 判断已有插件结果能否直接复用；参数、版本或安装上下文变化都必须重跑。 */
 export type RerunComparison = {
   previous: {
     params: Record<string, Primitive>
@@ -53,16 +63,20 @@ export type RerunComparison = {
   }
 }
 
+/** 按 `pluginId@version` 或 `pluginId` 索引的插件生命周期表。 */
 export type PluginRegistry = Record<string, PluginLifecycle>
 
+/** 生成统一格式的 ISO 时间戳，所有任务状态变化共享同一时间语义。 */
 function timestamp(): string {
   return new Date().toISOString()
 }
 
+/** 收窄持久化/插件抛出值中的错误码，拒绝未知字符串。 */
 function isErrorCode(value: unknown): value is ErrorCode {
   return typeof value === 'string' && ERROR_CODES.includes(value as ErrorCode)
 }
 
+/** 把取消、带 code 的错误和普通异常统一映射到稳定错误码。 */
 function resolveErrorCode(error: unknown): ErrorCode {
   if (isAbortError(error)) {
     return 'USER_CANCELLED'
@@ -75,10 +89,12 @@ function resolveErrorCode(error: unknown): ErrorCode {
   return 'PLUGIN_EXECUTION_FAILED'
 }
 
+/** 深拷贝任务，保证状态更新函数不会修改调用方持有的旧快照。 */
 function cloneTask(task: InstallTask): InstallTask {
   return JSON.parse(JSON.stringify(task)) as InstallTask
 }
 
+/** 任务收口时统一计算状态，避免不同执行路径对“部分成功”有不同定义。 */
 function finalizeTaskStatus(task: InstallTask): TaskStatus {
   if (task.status === 'cancelled') {
     return 'cancelled'
@@ -116,7 +132,9 @@ function finalizeTaskStatus(task: InstallTask): TaskStatus {
   return task.status
 }
 
+/** 不可变地应用一次任务修改，并统一刷新更新时间、状态和完成时间。 */
 function withTaskUpdate(task: InstallTask, updater: (draft: InstallTask) => void): InstallTask {
+  // 使用深拷贝而不是可变更新，调用方持有的旧快照不会被后续事件意外改写。
   const draft = cloneTask(task)
   updater(draft)
   draft.updatedAt = timestamp()
@@ -131,10 +149,13 @@ function withTaskUpdate(task: InstallTask, updater: (draft: InstallTask) => void
   return draft
 }
 
+/** 把安装与验证结果展平为脱敏日志行，保留下载、命令和环境变更证据。 */
 function buildPluginLogs(
   installResult: PluginInstallResult,
   verifyResult: PluginVerifyResult,
 ): string[] {
+  // 将结构化安装结果扁平化为可持久化日志；最终统一脱敏，
+  // 因为 URL、命令和环境变量值都可能带凭据。
   return [
     ...installResult.logs,
     ...installResult.downloads.map((download) => `download=${download.tool}:${download.url}`),
@@ -144,6 +165,7 @@ function buildPluginLogs(
   ].map((line) => sanitizeLog(line))
 }
 
+/** 合并前置插件上下文并构造当前插件的生命周期输入。 */
 function buildExecutionInput(
   task: InstallTask,
   plugin: TaskPluginSnapshot,
@@ -162,6 +184,8 @@ function buildExecutionInput(
   }
 
   return {
+    // 优先级：前置插件上下文 < 调用方运行时上下文 < 当前插件参数。
+    // 平台和 dryRun 由编排器强制覆盖，插件不能通过参数篡改执行模式。
     ...precedingContext,
     ...runtimeContext,
     ...plugin.params,
@@ -172,6 +196,7 @@ function buildExecutionInput(
   }
 }
 
+/** 识别标准 AbortSignal 错误；文本兜底只用于子进程封装的取消场景。 */
 function isAbortError(error: unknown): boolean {
   if (!error) {
     return false
@@ -190,25 +215,36 @@ function isAbortError(error: unknown): boolean {
     return true
   }
 
+  // 某些子进程封装不会保留 AbortError 名称，只留下包含 abort 的文本；
+  // 该兜底只用于任务取消，不能替代正常错误分类。
   const message = error instanceof Error ? error.message : String(error)
   return message.toLowerCase().includes('abort')
 }
 
+/** 生成带稳定名称和错误码的用户取消异常。 */
 function buildUserCancelledError(): Error {
   const error = new Error('Task cancelled by user')
   error.name = 'AbortError'
   return Object.assign(error, { code: 'USER_CANCELLED' })
 }
 
+/** 在插件生命周期的每个阶段之间检查取消，尽量缩短无法中断的外部命令窗口。 */
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw buildUserCancelledError()
   }
 }
 
+/**
+ * 创建尚未执行的任务快照。
+ *
+ * 每个插件都初始化为 not_started，并复制自己的参数副本；
+ * 任务 ID 使用 UUID，状态文件由调用方写入 tasksDir。
+ */
 export function createTask(input: CreateTaskInput): InstallTask {
   const createdAt = timestamp()
 
+  // 冻结模板版本、参数和插件清单，后续编辑模板不会改变已创建任务的含义。
   return {
     id: randomUUID(),
     templateId: input.templateId,
@@ -233,6 +269,7 @@ export function createTask(input: CreateTaskInput): InstallTask {
   }
 }
 
+/** 比较前后参数是否完全一致；JSON 序列化只用于小型 Primitive 参数对象。 */
 export function shouldRerunPlugin(input: RerunComparison): boolean {
   return (
     JSON.stringify(input.previous.params) !== JSON.stringify(input.next.params) ||
@@ -241,6 +278,12 @@ export function shouldRerunPlugin(input: RerunComparison): boolean {
   )
 }
 
+/**
+ * 合并插件的安装/验证结果并重新计算任务状态。
+ *
+ * 验证成功时以验证阶段报告的版本覆盖安装结果；验证失败时保留安装结果中的
+ * 路径/回滚命令，状态仍标记失败，防止半成品被当作可复用安装。
+ */
 export function applyPluginResult(
   task: InstallTask,
   pluginId: string,
@@ -253,6 +296,7 @@ export function applyPluginResult(
       throw new Error(`Unknown plugin snapshot: ${pluginId}`)
     }
 
+    // 安装结果可能已生成路径/回滚依据；验证版本只覆盖展示版本，不丢弃这些证据。
     plugin.lastResult = verifyResult.version
       ? { ...installResult, version: verifyResult.version }
       : installResult
@@ -271,11 +315,13 @@ export function applyPluginResult(
   })
 }
 
+/** 原子性由“每次完整写 JSON”提供；调用方不能用部分字段覆盖任务文件。 */
 export async function persistTask(task: InstallTask, tasksDir: string): Promise<void> {
   await mkdir(tasksDir, { recursive: true })
   await writeFile(join(tasksDir, `${task.id}.json`), JSON.stringify(task, null, 2), 'utf8')
 }
 
+/** 读取旧任务时补齐后来新增的可选字段，保持向后兼容。 */
 export async function loadTask(taskId: string, tasksDir: string): Promise<InstallTask> {
   const raw = await readFile(join(tasksDir, `${taskId}.json`), 'utf8')
   const task = JSON.parse(raw) as InstallTask
@@ -285,6 +331,16 @@ export async function loadTask(taskId: string, tasksDir: string): Promise<Instal
   }
 }
 
+/**
+ * 串行执行任务中的插件，并持续持久化状态与进度。
+ *
+ * 关键语义：
+ * - 全量执行跳过已验证插件；单插件重试通过 `pluginFilter` 绕过；
+ * - 未注册插件标记为依赖缺失，但继续执行后续不依赖它的插件；
+ * - 用户取消会停止后续插件，并把尚未完成的项标记为 USER_CANCELLED；
+ * - 单个插件抛错只标记该插件失败，任务继续跑其他独立插件；
+ * - 只有 verify 成功后才调用 applyEnvironment，防止把无效路径持久化。
+ */
 export async function executeTask(options: {
   task: InstallTask
   registry: PluginRegistry
@@ -357,6 +413,8 @@ export async function executeTask(options: {
       draftPlugin.errorCode = undefined
       draftPlugin.startedAt = draftPlugin.startedAt ?? timestamp()
       if (options.pluginFilter) {
+        // 重试模式清空历史日志，任务文件只保留本次重试的输出；
+        // 安装归属（lastResult/context）由 prepareTaskPluginRetry 保留。
         draftPlugin.logs = []
       }
     })
@@ -391,6 +449,7 @@ export async function executeTask(options: {
       }
       executionInput.previousInstallResult = draftPlugin.lastResult
       executionInput.onInstallCheckpoint = async (result) => {
+        // 检查点在外部命令之间回写，确保下一次 persistTask 不会丢失恢复信息。
         draftPlugin.lastResult = result
         await persistTask(nextTask, options.tasksDir)
       }
@@ -421,6 +480,7 @@ export async function executeTask(options: {
       })
 
       if (verifyResult.status === 'verified_success')
+        // 环境变量只在验证通过后写入；安装失败或验证失败都保留旧的 shell 配置。
         await options.applyEnvironment?.(installResult, plugin.pluginId)
 
       nextTask = applyPluginResult(nextTask, plugin.pluginId, installResult, verifyResult)
@@ -444,6 +504,7 @@ export async function executeTask(options: {
       })
     } catch (error) {
       if (isAbortError(error) || options.abortSignal?.aborted) {
+        // 取消不是插件故障：统一转入 cancelTask，避免被失败分析误分类。
         nextTask = await cancelTask({
           task: nextTask,
           tasksDir: options.tasksDir,
@@ -471,6 +532,7 @@ export async function executeTask(options: {
         failedPlugin.errorCode = resolveErrorCode(error)
         failedPlugin.error = error instanceof Error ? error.message : String(error)
         failedPlugin.logs.push(failedPlugin.error)
+        // 失败日志同时进入插件快照和任务日志文件，方便 UI 与导出诊断分工展示。
         failedPlugin.finishedAt = timestamp()
       })
       logError('task', `plugin failed: ${plugin.pluginId}`, {
@@ -514,6 +576,7 @@ export async function executeTask(options: {
   })
   await persistTask(nextTask, options.tasksDir)
   if (emitTaskDone) {
+    // 子任务/恢复流程可关闭 task_done，避免向主任务频道发送重复完成事件。
     options.onProgress?.({
       taskId: nextTask.id,
       pluginId: options.pluginFilter ?? 'task',
@@ -532,6 +595,13 @@ export async function executeTask(options: {
   return nextTask
 }
 
+/**
+ * 取消未结束任务。
+ *
+ * 已结束任务直接返回，避免把成功/失败结果改写成 cancelled；
+ * 未开始、待重跑和正在运行的插件统一标记失败，但错误码固定为
+ * USER_CANCELLED，保留用户主动操作与真实故障的区别。
+ */
 export async function cancelTask(options: {
   task: InstallTask
   tasksDir: string
@@ -548,6 +618,7 @@ export async function cancelTask(options: {
   const cancelledTask = withTaskUpdate(options.task, (draft) => {
     draft.status = 'cancelled'
     draft.finishedAt = timestamp()
+    // 只改写尚未结束的插件；已经验证成功的插件保留真实结果，便于之后手动回滚。
     for (const plugin of draft.plugins) {
       if (
         plugin.status === 'not_started' ||
@@ -566,6 +637,7 @@ export async function cancelTask(options: {
   return cancelledTask
 }
 
+/** 重置单个插件后，以 pluginFilter 模式重新进入同一任务执行器。 */
 export async function retryTaskPlugin(options: {
   task: InstallTask
   pluginId: string
@@ -586,6 +658,12 @@ export async function retryTaskPlugin(options: {
   })
 }
 
+/**
+ * 只重置目标插件，保留其他插件结果和任务级快照基线。
+ *
+ * 清除 verifyResult/context 是为了避免复用上次失败留下的“已验证”假象；
+ * 保留 lastResult 则让插件知道上次已经安装到哪一步，从而执行幂等的补齐逻辑。
+ */
 export async function prepareTaskPluginRetry(options: {
   task: InstallTask
   pluginId: string
@@ -597,6 +675,7 @@ export async function prepareTaskPluginRetry(options: {
       throw new Error(`Unknown plugin snapshot: ${options.pluginId}`)
     }
 
+    // 重试只重置目标插件；保留 lastResult，让插件判断已有文件是否需要幂等补齐。
     plugin.status = 'needs_rerun'
     plugin.logs = []
     plugin.error = undefined

@@ -1,5 +1,12 @@
 /**
- * 注册渲染层可调用的模板、任务、快照与回滚 IPC 接口。
+ * 主进程 IPC 注册层：渲染层能力的唯一安全入口。
+ *
+ * 每个 handler 负责把 renderer 传来的普通对象转换成受信任的内部调用：
+ * 校验任务/数据目录、标准化语言、解析绝对路径、复用缓存，并在安装/清理/
+ * 回滚后统一失效派生缓存。这里不实现安装细节，但决定哪些操作可并发、
+ * 哪些必须等待任务结束，以及失败时如何持久化任务状态。
+ *
+ * preload 只暴露这里注册的通道；新增通道必须同步更新 contracts.EnvSetupApi。
  */
 
 import { app, BrowserWindow, dialog, ipcMain } from 'electron'
@@ -102,6 +109,7 @@ const BUILTIN_PLUGINS: PluginRegistry = {
   'maven-env': mavenEnvPlugin,
 }
 
+// 缓存只覆盖可重建的派生数据；任务/快照等用户状态永远以磁盘 JSON 为准。
 const TEMPLATE_CACHE_TTL_MS = 60_000
 const VERSION_CACHE_TTL_MS = 5 * 60_000
 const BOOTSTRAP_CACHE_TTL_MS = 60_000
@@ -139,16 +147,24 @@ const runningTaskControllers = new Map<string, AbortController>()
 const runningTaskExecutions = new Map<string, Promise<InstallTask>>()
 let ipcRegistered = false
 
+/** 对话框优先依附当前聚焦窗口；无窗口时退化为全局对话框。 */
 function showOpenDialog(options: OpenDialogOptions) {
   const parent = BrowserWindow.getFocusedWindow()
   return parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options)
 }
 
+/** 同 showOpenDialog，用于日志导出保存对话框。 */
 function showSaveDialog(options: SaveDialogOptions) {
   const parent = BrowserWindow.getFocusedWindow()
   return parent ? dialog.showSaveDialog(parent, options) : dialog.showSaveDialog(options)
 }
 
+/**
+ * 加载内置模板并合并导入插件模板。
+ *
+ * 模板默认值先按平台补全，再展开 `~`，确保 renderer 显示和任务参数都是
+ * 绝对路径；导入模板放在内置模板之后，避免覆盖同 ID 的内置资源。
+ */
 async function listTemplates(): Promise<ResolvedTemplate[]> {
   return templatesCache.getOrLoad('builtin-templates', TEMPLATE_CACHE_TTL_MS, async () => {
     const [paths, loadedTemplates] = await Promise.all([
@@ -172,6 +188,7 @@ async function listTemplates(): Promise<ResolvedTemplate[]> {
   })
 }
 
+/** 把预检依赖的环境变量折叠成稳定指纹，用于缓存键区分不同机器状态。 */
 function buildPrecheckEnvironmentFingerprint(): string {
   // 把预检依赖的关键环境变量折叠成指纹，环境变化后自动绕开旧缓存。
   return JSON.stringify(
@@ -179,38 +196,51 @@ function buildPrecheckEnvironmentFingerprint(): string {
   )
 }
 
+/** 版本 API 结果在短时间内共享，减少对官方站点的请求和首屏延迟。 */
 async function listNodeLtsVersionsCached(): Promise<string[]> {
   return versionsCache.getOrLoad('node-lts', VERSION_CACHE_TTL_MS, () => fetchNodeLtsVersions())
 }
 
+/** 缓存 Adoptium Java LTS 版本，避免首屏和预检重复请求。 */
 async function listJavaLtsVersionsCached(): Promise<string[]> {
   return versionsCache.getOrLoad('java-lts', VERSION_CACHE_TTL_MS, () => fetchJavaLtsVersions())
 }
 
+/** 缓存 Python 可选版本；实际安装仍会重新校验安装器可用性。 */
 async function listPythonVersionsCached(): Promise<string[]> {
   return versionsCache.getOrLoad('python', VERSION_CACHE_TTL_MS, () => fetchPythonVersions())
 }
 
+/** 按当前平台缓存 Git 版本列表。 */
 async function listGitVersionsCached(): Promise<string[]> {
   return versionsCache.getOrLoad('git', VERSION_CACHE_TTL_MS, () =>
     fetchGitVersions(process.platform === 'win32' ? 'win32' : 'darwin'),
   )
 }
 
+/** 缓存 MySQL 可选版本列表。 */
 async function listMysqlVersionsCached(): Promise<string[]> {
   return versionsCache.getOrLoad('mysql', VERSION_CACHE_TTL_MS, () => fetchMysqlVersions())
 }
 
+/** 按当前平台缓存 Redis/Memurai 版本列表。 */
 async function listRedisVersionsCached(): Promise<string[]> {
   return versionsCache.getOrLoad('redis', VERSION_CACHE_TTL_MS, () =>
     fetchRedisVersions(process.platform === 'win32' ? 'win32' : 'darwin'),
   )
 }
 
+/** 缓存 Maven 可选版本列表。 */
 async function listMavenVersionsCached(): Promise<string[]> {
   return versionsCache.getOrLoad('maven', VERSION_CACHE_TTL_MS, () => fetchMavenVersions())
 }
 
+/**
+ * 首屏引导数据：模板与所有工具版本一次性返回。
+ *
+ * 各版本请求本身已独立缓存；这里再缓存整体结果，避免启动时模板加载和版本
+ * 请求在多个 renderer 刷新之间重复执行。
+ */
 async function loadBootstrap(): Promise<BootstrapData> {
   return bootstrapCache.getOrLoad('bootstrap', BOOTSTRAP_CACHE_TTL_MS, async () => {
     // 首屏把模板和版本列表一次性并发拉齐，减少 renderer 多次 IPC 往返。
@@ -248,12 +278,16 @@ async function loadBootstrap(): Promise<BootstrapData> {
   })
 }
 
+/** 安装/清理/回滚改变系统状态后，清空模板、预检和首屏派生缓存。 */
 function clearRuntimeDerivedCaches(): void {
+  // 版本列表不随安装状态变化，因此只清模板/预检/首屏数据；
+  // 下次渲染会重新检测环境，避免沿用“安装前”的结论。
   precheckCache.clear()
   bootstrapCache.delete('bootstrap')
   templatesCache.clear()
 }
 
+/** 把最新任务快照写入内存缓存，并广播给当前渲染窗口。 */
 function emitTaskProgress(event: TaskProgressEvent): void {
   if (event.taskSnapshot) {
     taskCache.set(event.taskSnapshot.id, event.taskSnapshot)
@@ -261,6 +295,7 @@ function emitTaskProgress(event: TaskProgressEvent): void {
   getMainWindow()?.webContents.send('task:progress', event)
 }
 
+/** 按 ID 获取模板；未知模板在进入任务前直接失败。 */
 async function getTemplate(templateId: string): Promise<ResolvedTemplate> {
   const template = (await listTemplates()).find((entry) => entry.id === templateId)
   if (!template) {
@@ -269,10 +304,17 @@ async function getTemplate(templateId: string): Promise<ResolvedTemplate> {
   return template
 }
 
+/** 优先返回内存中最新任务，避免读回尚未落盘的进度快照。 */
 async function getTask(taskId: string, tasksDir: string): Promise<InstallTask> {
   return taskCache.get(taskId) ?? loadTask(taskId, tasksDir)
 }
 
+/**
+ * 合并内置插件与导入插件。
+ *
+ * 同时注册 `id@version` 与 `id`：前者保证任务使用导入时的精确版本，
+ * 后者作为兼容回退。导入插件不会覆盖已注册的同名内置实现。
+ */
 async function buildPluginRegistry(paths: { pluginsDir: string }): Promise<PluginRegistry> {
   const importedPlugins = await listImportedPluginsFromRegistry(paths.pluginsDir, {
     appVersion: app.getVersion(),
@@ -295,6 +337,12 @@ async function buildPluginRegistry(paths: { pluginsDir: string }): Promise<Plugi
   }
 }
 
+/**
+ * 构造一次任务执行所需的共享选项。
+ *
+ * 真实安装只允许 macOS/Windows；dry-run 可在开发环境运行。缓存目录通过
+ * runtimeContext 传给插件，而不是污染任务参数或用户配置。
+ */
 async function getExecutionOptions(paths: {
   tasksDir: string
   downloadCacheDir: string
@@ -321,6 +369,12 @@ async function getExecutionOptions(paths: {
   }
 }
 
+/**
+ * 过滤清理目标并拒绝空集合。
+ *
+ * renderer 可以提供检测项，但只有 cleanupSupported=true 的项能进入核心；
+ * 否则一个被篡改的 detection 可能绕过路径安全判断。
+ */
 function selectCleanupTargets(
   detections: DetectedEnvironment[] | undefined,
 ): DetectedEnvironment[] {
@@ -333,6 +387,7 @@ function selectCleanupTargets(
   return cleanupTargets
 }
 
+/** 汇总任务会修改的工具目录，并为数据库追加数据目录，供快照覆盖完整状态。 */
 function collectTaskTrackedPaths(task: InstallTask): string[] {
   return [
     ...new Set(
@@ -349,6 +404,12 @@ function collectTaskTrackedPaths(task: InstallTask): string[] {
   ]
 }
 
+/**
+ * 把任务标记为运行中，并清理上一次运行留下的完成/建议字段。
+ *
+ * 失败插件的 finishedAt 会被清空，让它有机会重新进入运行态；
+ * 已验证插件保持原状态，以便全量执行时跳过。
+ */
 function markTaskAsRunning(task: InstallTask): InstallTask {
   const now = new Date().toISOString()
   return {
@@ -366,6 +427,12 @@ function markTaskAsRunning(task: InstallTask): InstallTask {
   }
 }
 
+/**
+ * 任务在后台完成后的统一收口。
+ *
+ * 成功任务把自动快照标记为可删除；失败/部分成功任务生成回滚建议。
+ * 辅助操作失败只记录日志，不覆盖主任务结果。
+ */
 async function finalizeBackgroundTask(
   task: InstallTask,
   paths: { snapshotsDir: string; tasksDir: string },
@@ -409,6 +476,13 @@ async function finalizeBackgroundTask(
   return nextTask
 }
 
+/**
+ * 启动一次后台任务执行。
+ *
+ * 返回前只完成“运行中”状态落盘，实际插件执行在 Promise 链中继续；
+ * 通过 controller/execution Map 提供取消和并发保护。执行结果统一交给
+ * finalizeBackgroundTask，避免 IPC 返回后状态丢失。
+ */
 async function beginTaskExecution(options: {
   task: InstallTask
   paths: Awaited<ReturnType<typeof ensureAppPaths>>
@@ -488,6 +562,13 @@ async function beginTaskExecution(options: {
   return runningTask
 }
 
+/**
+ * 幂等注册全部 IPC handler。
+ *
+ * 应用激活时可能重复调用；用 `ipcRegistered` 防止 Electron 抛出
+ * “handler already registered”。handler 内部才读取路径/模板，保证
+ * app ready 后注册也能正常工作。
+ */
 export function registerIpcHandlers(): void {
   if (ipcRegistered) {
     return
@@ -499,6 +580,7 @@ export function registerIpcHandlers(): void {
     return getDatabaseStatus(tool, dataDir)
   })
   ipcMain.handle('database:control', async (_event, payload) => {
+    // 数据库状态切换会影响安装/快照一致性，安装任务运行期间禁止并发控制。
     if (runningTaskExecutions.size > 0)
       throw new Error('请等待安装任务结束 / Wait for the installation task to finish.')
     return controlManagedDatabase(payload)
@@ -539,6 +621,7 @@ export function registerIpcHandlers(): void {
 
     const paths = await ensureAppPaths()
     const trackedPaths = await collectCleanupTrackedPaths(cleanupTargets)
+    // 先停服务再拍快照，避免正在写入的数据/二进制导致快照不一致或删除失败。
     const stopped = await stopDatabasesInPaths(trackedPaths)
     // 快照失败会直接抛错：没有备份时不执行清理。
     let snapshot: Awaited<ReturnType<typeof createSnapshot>>
@@ -552,6 +635,7 @@ export function registerIpcHandlers(): void {
       })
       await updateSnapshotMeta(paths.snapshotsDir, snapshot)
     } catch (error) {
+      // 快照失败时恢复已停服务，任务保持“未清理”状态。
       await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
       throw error
     }
@@ -599,6 +683,7 @@ export function registerIpcHandlers(): void {
       payload: { templateId: string; values: Record<string, Primitive>; locale: string },
     ) => {
       const normalizedLocale = normalizeLocale(payload.locale)
+      // 缓存键包含模板、全部字段值、语言和关键环境变量；其中任一项变化都重新检测。
       const cacheKey = JSON.stringify({
         templateId: payload.templateId,
         values: payload.values,
@@ -666,6 +751,7 @@ export function registerIpcHandlers(): void {
     const task = await getTask(taskId, paths.tasksDir)
 
     if (runningTaskExecutions.has(task.id)) {
+      // 重复点击“开始”返回当前内存任务，不创建第二个执行器。
       return taskCache.get(task.id) ?? task
     }
 
@@ -681,6 +767,7 @@ export function registerIpcHandlers(): void {
 
     let snapshotId: string | undefined
     try {
+      // 重试已有任务时复用基线快照；首次执行才创建新的自动快照。
       if (task.snapshotId) {
         await loadSnapshot(paths.snapshotsDir, task.snapshotId)
         snapshotId = task.snapshotId
@@ -695,6 +782,7 @@ export function registerIpcHandlers(): void {
         snapshotId = snapshot.id
       }
     } catch (err) {
+      // 没有快照就不允许真实安装，避免失败后无法回滚。
       await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
       throw new Error(`Cannot start installation without a rollback snapshot: ${String(err)}`)
     }
@@ -746,6 +834,7 @@ export function registerIpcHandlers(): void {
           )
         : []
       try {
+        // 重试只运行目标插件；已完成插件保留结果，不重复安装。
         return await beginTaskExecution({
           task: {
             ...nextTask,
@@ -881,6 +970,7 @@ export function registerIpcHandlers(): void {
         const task = await getTask(snapshot.taskId, paths.tasksDir)
         if (task.rollbackBaseSnapshotId && task.snapshotId === payload.snapshotId) {
           // 如果当前失败任务是建立在清理快照之上的，则回滚到清理前的基线快照。
+          // 此时任务自己的 rollbackCommands 来自安装过程，不应在清理回滚中执行。
           targetSnapshotId = task.rollbackBaseSnapshotId
           skipRollbackCommands = true
         }

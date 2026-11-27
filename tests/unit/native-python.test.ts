@@ -1,3 +1,8 @@
+/**
+ * 验证 macOS Python pkg 的组件选择、Windows 安装命令与开发依赖检查。
+ *
+ * 系统调用被 mock，测试只检查生成的参数和选择清单，不执行真实安装器。
+ */
 import { execFile } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { promisify } from 'node:util'

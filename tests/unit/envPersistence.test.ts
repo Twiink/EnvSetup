@@ -340,9 +340,17 @@ describe('applyEnvChanges (darwin, per-plugin blocks)', () => {
     })
     await writeFile(profilePath, 'export BEFORE=1\n', 'utf8')
 
-    await applyEnvChanges({ changes: [change('/opt/jdk-17')], platform: 'darwin', blockId: 'java-env' })
+    await applyEnvChanges({
+      changes: [change('/opt/jdk-17')],
+      platform: 'darwin',
+      blockId: 'java-env',
+    })
     await writeFile(profilePath, `${await readFile(profilePath, 'utf8')}export AFTER=1\n`, 'utf8')
-    await applyEnvChanges({ changes: [change('/opt/jdk-21')], platform: 'darwin', blockId: 'java-env' })
+    await applyEnvChanges({
+      changes: [change('/opt/jdk-21')],
+      platform: 'darwin',
+      blockId: 'java-env',
+    })
     const unchanged = await applyEnvChanges({
       changes: [change('/opt/jdk-21')],
       platform: 'darwin',
@@ -605,7 +613,11 @@ describe('applyEnvChanges (darwin, per-plugin blocks)', () => {
       'utf8',
     )
 
-    await clearPersistedEnvKey({ key: 'JAVA_HOME', platform: 'darwin', profileTargets: [profilePath] })
+    await clearPersistedEnvKey({
+      key: 'JAVA_HOME',
+      platform: 'darwin',
+      profileTargets: [profilePath],
+    })
 
     const content = await readFile(profilePath, 'utf8')
     expect(content).toBe(
@@ -633,7 +645,11 @@ describe('applyEnvChanges (darwin, per-plugin blocks)', () => {
       'utf8',
     )
 
-    await clearPersistedEnvKey({ key: 'JAVA_HOME', platform: 'darwin', profileTargets: [profilePath] })
+    await clearPersistedEnvKey({
+      key: 'JAVA_HOME',
+      platform: 'darwin',
+      profileTargets: [profilePath],
+    })
 
     expect(await readFile(profilePath, 'utf8')).toBe('export KEEP=1\n')
   })
@@ -660,7 +676,9 @@ describe('buildWindowsUserEnvScript', () => {
 
     expect(script).not.toContain('setx')
     expect(script).toContain('DoNotExpandEnvironmentNames')
-    expect(script).toContain("$key.SetValue('Path', ($entries -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)")
+    expect(script).toContain(
+      "$key.SetValue('Path', ($entries -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)",
+    )
     expect(script).toContain(
       `$additions = @((ConvertFrom-EnvSetupBase64 '${toBase64('%NVM_HOME%')}'), (ConvertFrom-EnvSetupBase64 '${toBase64('%NVM_SYMLINK%')}'))`,
     )
@@ -732,7 +750,9 @@ describe('applyEnvChanges (win32)', () => {
     expect(result.applied).toHaveLength(1)
     expect(result.applied[0].kind).toBe('path')
     const script = lastPowerShellScript()
-    expect(script).toContain(`$additions = @((ConvertFrom-EnvSetupBase64 '${toBase64('C:\\nodejs\\bin')}'))`)
+    expect(script).toContain(
+      `$additions = @((ConvertFrom-EnvSetupBase64 '${toBase64('C:\\nodejs\\bin')}'))`,
+    )
     expect(script).toContain("$candidates = @($additions) + @($current -split ';')")
   })
 

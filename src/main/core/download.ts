@@ -1,5 +1,12 @@
 /**
- * 校验官方下载源、下载工件，并将其写入本地下载缓存。
+ * 官方下载的安全边界与缓存管理。
+ *
+ * 安装器会执行下载到的二进制，因此插件不能直接调用 `fetch`：
+ * - 每个工件按工具维护可信主机白名单；
+ * - JSON 中间跳转也必须落到白名单主机；
+ * - 支持 sha256 校验，缓存命中时仍会重新验证，发现脏缓存后自动删除重下；
+ * - 同一工件的并发下载共享 Promise，避免写坏同一个文件；
+ * - 网络抖动有限重试，最终错误保留稳定 ErrorCode 供预检/故障分析使用。
  */
 
 import { createHash } from 'node:crypto'
@@ -29,14 +36,17 @@ const OFFICIAL_DOWNLOAD_HOSTS: Record<DownloadArtifact['tool'], Set<string>> = {
 
 const DOWNLOAD_RETRYABLE_CODES = new Set<ErrorCode>(['DOWNLOAD_FAILED'])
 
+/** 下载层内部错误类型；`code` 用于上层区分安全拒绝与可重试网络失败。 */
 type DownloadError = Error & { code: ErrorCode }
 
+/** 下载完成后的工件定位信息；`cacheHit` 只表示是否复用已有文件。 */
 export type DownloadResolvedArtifact = {
   artifact: DownloadArtifact
   localPath: string
   cacheHit: boolean
 }
 
+/** 批量下载参数；测试可注入 fetch 和重试次数。 */
 export type DownloadArtifactsOptions = {
   downloads: DownloadArtifact[]
   cacheDir: string
@@ -48,18 +58,21 @@ const inFlightDownloads = new Map<string, Promise<DownloadResolvedArtifact>>()
 const inFlightChecksums = new Map<string, Promise<string>>()
 // 以缓存文件路径为键做并发去重，避免多个插件同时下载同一个工件。
 
+/** 构造带稳定错误码的错误，避免上层依赖错误文本做判断。 */
 function makeError(code: ErrorCode, message: string): DownloadError {
   const error = new Error(message) as DownloadError
   error.code = code
   return error
 }
 
+/** 只有 archive/installer 需要下载；mirror 类型通常由脚本自行处理。 */
 function getDownloadableArtifacts(downloads: DownloadArtifact[]): DownloadArtifact[] {
   return downloads.filter(
     (download) => download.kind === 'archive' || download.kind === 'installer',
   )
 }
 
+/** 同时校验工件正文和 checksum 来源，防止从可信站点跳到不可信地址。 */
 function ensureOfficialHost(download: DownloadArtifact): void {
   const host = new URL(download.url).host
   ensureOfficialHostForTool(download.tool, host, download.url)
@@ -70,6 +83,7 @@ function ensureOfficialHost(download: DownloadArtifact): void {
   }
 }
 
+/** 对单个 URL 执行工具级主机白名单校验，并生成稳定下载错误。 */
 function ensureOfficialHostForTool(
   tool: DownloadArtifact['tool'],
   host: string,
@@ -78,10 +92,12 @@ function ensureOfficialHostForTool(
 ): void {
   const allowedHosts = OFFICIAL_DOWNLOAD_HOSTS[tool]
   if (!allowedHosts.has(host)) {
+    // 使用 host 而非完整 URL 判断，避免路径中包含伪造域名；不匹配即拒绝。
     throw makeError('DOWNLOAD_HOST_UNTRUSTED', `Unofficial ${kind} host: ${url}`)
   }
 }
 
+/** 缓存键包含影响内容的全部字段，URL/checksum 变化时会落到不同文件。 */
 function buildCacheKey(download: DownloadArtifact): string {
   const payload = JSON.stringify({
     kind: download.kind,
@@ -92,6 +108,7 @@ function buildCacheKey(download: DownloadArtifact): string {
   return createHash('sha256').update(payload).digest('hex')
 }
 
+/** checksum 文本通常很小，单独缓存可被多个工件复用。 */
 function buildChecksumCacheKey(download: DownloadArtifact): string {
   const payload = JSON.stringify({
     checksumUrl: download.checksumUrl,
@@ -100,6 +117,7 @@ function buildChecksumCacheKey(download: DownloadArtifact): string {
   return createHash('sha256').update(payload).digest('hex')
 }
 
+/** 优先使用插件显式文件名（官方存档命名可能有特殊规则），否则从 URL 取 basename。 */
 function inferFileName(download: DownloadArtifact): string {
   if (download.fileName) {
     return download.fileName
@@ -109,6 +127,7 @@ function inferFileName(download: DownloadArtifact): string {
   return basename(urlPath)
 }
 
+/** 计算 checksum 文件中应匹配的文件名，优先使用插件显式指定的下载文件名。 */
 function inferChecksumTargetName(download: DownloadArtifact): string {
   if (download.fileName) {
     return download.fileName
@@ -117,18 +136,22 @@ function inferChecksumTargetName(download: DownloadArtifact): string {
   return basename(new URL(download.url).pathname)
 }
 
+/** 把下载键和原始文件名组合成缓存路径，保留扩展名便于解包器识别格式。 */
 function resolveCacheFile(cacheDir: string, download: DownloadArtifact): string {
   return join(cacheDir, `${buildCacheKey(download)}-${inferFileName(download)}`)
 }
 
+/** checksum 文本单独放在子目录，同一份哈希清单可被多个工件共享。 */
 function resolveChecksumCacheFile(cacheDir: string, download: DownloadArtifact): string {
   return join(cacheDir, 'checksums', `${buildChecksumCacheKey(download)}.txt`)
 }
 
+/** 判断离线预检能否直接复用缓存；有 checksum 时必须连 checksum 文本也缓存。 */
 export async function isDownloadArtifactAvailableOffline(
   download: DownloadArtifact,
   cacheDir: string,
 ): Promise<boolean> {
+  // 主工件必须存在且是普通文件；任何 stat 失败都按“离线不可用”处理。
   try {
     const cacheStat = await stat(resolveCacheFile(cacheDir, download))
     if (!cacheStat.isFile()) {
@@ -142,6 +165,7 @@ export async function isDownloadArtifactAvailableOffline(
     return true
   }
 
+  // 有校验要求时，缓存中的 checksum 文本也必须同时存在，否则安装阶段仍需联网。
   try {
     const checksumStat = await stat(resolveChecksumCacheFile(cacheDir, download))
     return checksumStat.isFile()
@@ -150,6 +174,13 @@ export async function isDownloadArtifactAvailableOffline(
   }
 }
 
+/**
+ * 带有限重试的请求。
+ *
+ * 只有无错误码的网络异常和 `DOWNLOAD_FAILED` 会重试；主机不受信任、
+ * checksum 失败等安全错误不会通过重试“碰运气”。重试耗尽后统一转成
+ * `DOWNLOAD_RETRY_EXHAUSTED`，并保留原始错误文本。
+ */
 async function fetchWithRetry(options: {
   url: string
   fetchImpl: typeof fetch
@@ -194,6 +225,10 @@ async function fetchWithRetry(options: {
   throw makeError('DOWNLOAD_RETRY_EXHAUSTED', `Download retries exhausted: ${options.url}`)
 }
 
+/**
+ * 读取 checksum 文本：优先本地缓存，未命中时下载并落盘。
+ * 同 checksum URL 的并发请求只发一次。
+ */
 async function loadChecksumText(options: {
   download: DownloadArtifact
   cacheDir: string
@@ -237,6 +272,12 @@ async function loadChecksumText(options: {
   }
 }
 
+/**
+ * 下载单个工件到缓存，并在返回前完成完整性校验。
+ *
+ * 已有缓存也要重新校验；内容无效时由外层删除后重试，避免把损坏文件交给
+ * 解包器或安装器。
+ */
 async function downloadArtifact(options: {
   download: DownloadArtifact
   cacheDir: string
@@ -273,6 +314,8 @@ async function downloadArtifact(options: {
     retryCount: options.retryCount,
   })
   const bytes = Buffer.from(await response.arrayBuffer())
+  // 下载完成后先完整写入缓存，再由统一校验函数决定是否可用；
+  // 校验失败时外层会删除该文件，不会把半可信内容留给下一次安装。
   await writeFile(options.cacheFile, bytes)
 
   await verifyChecksumIfNeeded(
@@ -290,11 +333,18 @@ async function downloadArtifact(options: {
   }
 }
 
+/**
+ * 获取实际二进制响应。
+ *
+ * 部分官方下载页先返回 JSON `{ url }` 间接地址；只有 JSON Content-Type 才
+ * 按间接下载处理。跳转目标必须再次通过主机白名单校验。
+ */
 async function fetchDownloadPayload(options: {
   download: DownloadArtifact
   fetchImpl: typeof fetch
   retryCount: number
 }): Promise<Response> {
+  // 第一步只请求规划器给出的 URL；内容类型不是 JSON 时它就是最终文件响应。
   const initialResponse = await fetchWithRetry({
     url: options.download.url,
     fetchImpl: options.fetchImpl,
@@ -306,6 +356,7 @@ async function fetchDownloadPayload(options: {
     return initialResponse
   }
 
+  // JSON 间接地址属于不可信响应，结构不合法时直接失败，不能继续猜测字段。
   const payload = await initialResponse.json().catch(() => undefined)
   if (
     typeof payload !== 'object' ||
@@ -323,6 +374,7 @@ async function fetchDownloadPayload(options: {
   const resolvedUrl = payload.url
   ensureOfficialHostForTool(options.download.tool, new URL(resolvedUrl).host, resolvedUrl)
 
+  // 间接地址也必须重新走官方白名单与重试逻辑，不能复用第一次请求的信任。
   return fetchWithRetry({
     url: resolvedUrl,
     fetchImpl: options.fetchImpl,
@@ -330,6 +382,12 @@ async function fetchDownloadPayload(options: {
   })
 }
 
+/**
+ * 按需校验 sha256。
+ *
+ * 未提供 checksum、或算法不是 sha256 时跳过；配置了 checksum 但找不到
+ * 对应文件名的哈希行也视为失败，不能静默接受。
+ */
 async function verifyChecksumIfNeeded(
   download: DownloadArtifact,
   localPath: string,
@@ -341,6 +399,7 @@ async function verifyChecksumIfNeeded(
     return
   }
 
+  // checksum 清单可缓存但必须包含当前文件名；找不到对应行说明清单与下载计划不一致。
   const checksumText = await loadChecksumText({
     download,
     cacheDir,
@@ -358,6 +417,7 @@ async function verifyChecksumIfNeeded(
   }
 
   const fileContent = await readFile(localPath)
+  // 对完整文件计算 sha256；不匹配的错误会触发外层删除缓存并重下一次。
   const actualHash = createHash('sha256').update(fileContent).digest('hex')
 
   if (actualHash !== expectedHash) {
@@ -368,6 +428,7 @@ async function verifyChecksumIfNeeded(
   }
 }
 
+/** 从官方 checksum 文件中找到目标文件的哈希，兼容 `hash  file` 与 `hash *file`。 */
 function parseExpectedChecksum(checksumText: string, fileName: string): string | undefined {
   const line = checksumText
     .split(/\r?\n/)
@@ -382,12 +443,19 @@ function parseExpectedChecksum(checksumText: string, fileName: string): string |
   return hash?.toLowerCase()
 }
 
+/** 在创建并发 Promise 前统一验证主机，避免部分工件已开始下载才发现配置错误。 */
 export function validateOfficialDownloads(downloads: DownloadArtifact[]): void {
   for (const download of downloads) {
     ensureOfficialHost(download)
   }
 }
 
+/**
+ * 下载一组工件并返回本地缓存路径。
+ *
+ * 校验失败时会删除损坏缓存并重新下载一次；如果重新下载仍失败，
+ * 错误直接向上抛出，调用方负责把插件标记为失败并保留回滚依据。
+ */
 export async function downloadArtifacts(
   options: DownloadArtifactsOptions,
 ): Promise<DownloadResolvedArtifact[]> {

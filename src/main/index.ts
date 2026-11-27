@@ -1,5 +1,9 @@
 /**
- * 启动 Electron 主进程并注册应用生命周期逻辑。
+ * Electron 主进程入口。
+ *
+ * 启动顺序为：准备应用数据目录 -> 初始化日志 -> 注册 IPC -> 创建窗口。
+ * 只有注册 handler 后才能渲染，避免 UI 首屏请求落空。macOS 关闭窗口不退出
+ * 应用，Dock 激活时按需重建窗口；Windows/Linux 关闭全部窗口即退出。
  */
 
 import { app, BrowserWindow, nativeImage } from 'electron'
@@ -13,14 +17,18 @@ import { registerIpcHandlers } from './ipc/index'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 let mainWindow: BrowserWindow | null = null
 
+/** 返回当前主窗口；窗口尚未创建或已销毁时返回 null。 */
 export function getMainWindow() {
+  // IPC/日志导出等模块通过此函数获取当前窗口，避免自己保存可能过期的引用。
   return mainWindow
 }
 
 // 指向项目根目录下的 build/ 图标
 const ICON_DIR = join(__dirname, '../../build')
 
+/** 按平台读取合适的窗口图标；macOS 的 Dock 图标在 ready 后单独设置。 */
 function getIcon() {
+  // 打包后 __dirname 位于 out/main，../../build 指向应用随附的图标资源。
   if (process.platform === 'win32') {
     return nativeImage.createFromPath(join(ICON_DIR, 'icon.ico'))
   }
@@ -31,7 +39,14 @@ function getIcon() {
   return nativeImage.createFromPath(join(ICON_DIR, 'icon.png'))
 }
 
+/**
+ * 创建唯一主窗口并配置安全隔离。
+ *
+ * 开发服务器存在时加载 HMR 地址，否则读取打包后的本地 HTML；窗口对象
+ * 保存在模块级引用中，供 IPC 发送进度和日志导出使用。
+ */
 function createWindow() {
+  // 渲染层无 Node 权限且启用 contextIsolation，只能通过 preload 暴露的白名单 API。
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -45,6 +60,7 @@ function createWindow() {
   })
 
   if (process.env.ELECTRON_RENDERER_URL) {
+    // electron-vite dev server 提供 HMR；打包产物则从本地 HTML 加载。
     void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
     return
   }
@@ -64,6 +80,7 @@ app.whenReady().then(async () => {
   initAppLogger(paths.logsDir)
   logInfo('app', 'EnvSetup started', { systemInfo: collectSystemInfo() })
 
+  // 先注册 IPC 再创建窗口，保证首屏 bootstrap 请求有处理者。
   registerIpcHandlers()
   createWindow()
 
@@ -75,6 +92,7 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
+  // macOS 惯例是保留应用进程；用户可从 Dock 重新打开窗口。
   if (process.platform !== 'darwin') {
     app.quit()
   }

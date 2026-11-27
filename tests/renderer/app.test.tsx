@@ -484,7 +484,12 @@ beforeEach(() => {
   })
 
   const api: EnvSetupApi = {
-    getDatabaseStatus: vi.fn(async ({ tool, dataDir }) => ({ tool, dataDir, state: 'not_installed', autoStart: false })),
+    getDatabaseStatus: vi.fn(async ({ tool, dataDir }) => ({
+      tool,
+      dataDir,
+      state: 'not_installed',
+      autoStart: false,
+    })),
     controlDatabase: vi.fn(),
     loadBootstrap: vi.fn().mockResolvedValue({
       templates: [

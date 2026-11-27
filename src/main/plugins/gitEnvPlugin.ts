@@ -1,5 +1,11 @@
 /**
- * 实现 Git 在各平台上的安装、清理与回滚策略。
+ * Git 安装插件（官方 DMG/便携归档 + Homebrew/Scoop）。
+ *
+ * 直装流：
+ * - macOS 挂载官方 DMG，展开 pkg payload 并复制到用户目录，避免系统安装；
+ * - Windows 解压 Git for Windows tar.bz2，保持普通用户可卸载/可回滚。
+ * 包管理器流安装 Homebrew/Scoop（若缺失），再安装 git；安装前记录已有包基线，
+ * 避免回滚误删用户原有 Git。Scoop 首次 bootstrap 失败时会有限重试 7zip 依赖。
  */
 
 import { buildGitEnvChanges, resolveGitInstallPaths } from '../core/platform'
@@ -24,18 +30,22 @@ const GIT_MACOS_INSTALLER_BASE_URL = 'https://sourceforge.net/projects/git-osx-i
 const HOMEBREW_INSTALL_URL = 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
 const SCOOP_INSTALL_URL = 'https://get.scoop.sh'
 
+/** 当前语言文案。 */
 function translate(locale: AppLocale, text: { 'zh-CN': string; en: string }): string {
   return text[locale]
 }
 
+/** POSIX 单引号转义。 */
 function quoteShell(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** PowerShell 双引号转义。 */
 function quotePowerShell(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
 }
 
+/** 按工具查找下载缓存。 */
 function resolveDownloadedArtifactPath(
   resolvedDownloads: DownloadResolvedArtifact[] | undefined,
   tool: DownloadArtifact['tool'],
@@ -43,51 +53,71 @@ function resolveDownloadedArtifactPath(
   return resolvedDownloads?.find((item) => item.artifact.tool === tool)?.localPath
 }
 
+/** 记录阶段耗时。 */
 function appendPhaseLog(logs: string[], phase: string, startedAt: number, detail?: string): void {
   const suffix = detail ? ` ${detail}` : ''
   logs.push(`phase=${phase} durationMs=${Date.now() - startedAt}${suffix}`)
 }
 
+/** 未显式选择版本时使用构建时验证过的平台默认版本。 */
 function resolveDefaultGitVersion(platform: GitPluginParams['platform']): string {
   return platform === 'win32' ? DEFAULT_GIT_WINDOWS_VERSIONS[0] : DEFAULT_GIT_MACOS_VERSIONS[0]
 }
 
+/** 选择直装归档版本；包管理器流的公式/仓库决定实际版本，此值仅用于展示。 */
 function resolveSelectedGitVersion(input: GitPluginParams): string {
   return input.gitVersion ?? resolveDefaultGitVersion(input.platform)
 }
 
+/** Git 的 Homebrew 公式名固定，独立函数便于路径规划与清理共享。 */
 function resolveGitHomebrewFormula(_input: GitPluginParams): string {
   return 'git'
 }
 
+/** Scoop 中 Git 的包名固定，独立函数便于安装与卸载共享。 */
 function resolveGitScoopPackage(_input: GitPluginParams): string {
   return 'git'
 }
 
+/** 官方 macOS 安装器只提供该命名规则的历史版本 DMG。 */
 function buildGitMacosDmgFileName(version: string): string {
   return `git-${version}-intel-universal-mavericks.dmg`
 }
 
+/** 生成 git-osx-installer 官方 SourceForge 下载地址。 */
 function buildGitMacosDmgUrl(version: string): string {
   return `${GIT_MACOS_INSTALLER_BASE_URL}/${buildGitMacosDmgFileName(version)}/download`
 }
 
+/** Git for Windows 的 tarball 命名包含 `.windows.1` 发布后缀。 */
 function buildGitForWindowsArchiveFileName(version: string): string {
   return `Git-${version}-64-bit.tar.bz2`
 }
 
+/** 生成 Git for Windows 对应 tag 的官方 64 位 tarball 地址。 */
 function buildGitForWindowsArchiveUrl(version: string): string {
   return `https://github.com/git-for-windows/git/releases/download/v${version}.windows.1/${buildGitForWindowsArchiveFileName(version)}`
 }
 
+/**
+ * 构造 macOS Homebrew 定位片段。
+ *
+ * 先查 PATH，再回退两个标准前缀；不自动执行任何安装，调用方决定是否 bootstrap。
+ */
 function buildResolveHomebrewCommand(): string {
   return 'BREW_BIN="$(command -v brew || true)"; if [ -z "$BREW_BIN" ]; then for CANDIDATE in /opt/homebrew/bin/brew /usr/local/bin/brew; do if [ -x "$CANDIDATE" ]; then BREW_BIN="$CANDIDATE"; break; fi; done; fi'
 }
 
+/**
+ * 构造 Scoop 定位片段并推导 `$env:SCOOP`。
+ *
+ * 兼容 PATH 中只有 scoop.cmd、默认 shims 目录以及自定义 SCOOP 根。
+ */
 function buildResolveScoopCommand(): string {
   return "$scoop = $null; $candidate = Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd'; if (Test-Path $candidate) { $scoop = $candidate }; if (-not $scoop) { $scoop = Get-Command 'scoop.cmd' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if (-not $scoop) { $scoop = Get-Command 'scoop' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if ($scoop -and -not $env:SCOOP) { $env:SCOOP = Split-Path (Split-Path $scoop -Parent) -Parent }"
 }
 
+/** 生成 `Get-ScoopGitPrefix`，用于验证卸载后 git 前缀是否真的消失。 */
 function buildResolveScoopGitPrefixFunction(): string {
   return [
     'function Get-ScoopGitPrefix {',
@@ -119,6 +149,7 @@ function buildResolveScoopGitPrefixFunction(): string {
   ].join('\n')
 }
 
+/** 收集可能的 Scoop 根目录（设置值、shim 父级、默认用户目录），供卸载/校验使用。 */
 function buildScoopGitRootCleanupCommand(): string {
   return [
     '$scoopRoots = @()',
@@ -130,6 +161,12 @@ function buildScoopGitRootCleanupCommand(): string {
   ].join('; ')
 }
 
+/**
+ * 生成“强制清空整个 Scoop 根”的命令。
+ *
+ * 仅用于本次任务新建的 Scoop bootstrap 回滚；调用方必须通过 `removeScoopRoots`
+ * 明确开启，默认清理只删除 apps/git 和 Git shim。
+ */
 function buildForceRemoveScoopRootsCommand(): string {
   return [
     'foreach ($r in $scoopRoots) {',
@@ -142,6 +179,12 @@ function buildForceRemoveScoopRootsCommand(): string {
   ].join('; ')
 }
 
+/**
+ * 生成 Scoop Git 卸载/回滚命令。
+ *
+ * 默认保留 Scoop 根和其中的其他包；只有干净 bootstrap 的任务才允许删除整个
+ * 新建根。卸载后再次探测 Git 前缀，未消失则报错而不是静默成功。
+ */
 function buildScoopGitUninstallCommand(options: { removeScoopRoots?: boolean } = {}): string {
   const setScoopEnvFallback =
     "if (-not $env:SCOOP) { $env:SCOOP = Join-Path $env:USERPROFILE 'scoop' }"
@@ -167,6 +210,12 @@ function buildScoopGitUninstallCommand(options: { removeScoopRoots?: boolean } =
   ].join('; ')
 }
 
+/**
+ * 生成 Scoop Git 验证命令。
+ *
+ * 不依赖 PATH 中的 git（可能是系统 Git），而是从 Scoop 前缀递归找到实际
+ * git.exe/git.cmd 再执行 --version；失败时输出根目录诊断信息。
+ */
 function buildVerifyScoopGitCommand(): string {
   return [
     buildResolveScoopGitPrefixFunction(),
@@ -181,6 +230,12 @@ function buildVerifyScoopGitCommand(): string {
   ].join('; ')
 }
 
+/**
+ * 生成 Git 下载计划。
+ *
+ * 直装流下载 DMG/tarball；Homebrew/Scoop 流只下载官方 bootstrap 脚本，
+ * 之后由包管理器自行下载 Git 及其依赖。
+ */
 function buildDownloadPlan(input: GitPluginParams): DownloadArtifact[] {
   if (input.gitManager === 'git') {
     const selectedVersion = resolveSelectedGitVersion(input)
@@ -235,6 +290,7 @@ function buildDownloadPlan(input: GitPluginParams): DownloadArtifact[] {
   ]
 }
 
+/** 供网络预检复用；参数校验和主机白名单与真实安装一致。 */
 export function planGitDownloads(input: PluginExecutionInput): DownloadArtifact[] {
   const params = toGitParams(input)
   const downloads = buildDownloadPlan(params)
@@ -242,6 +298,7 @@ export function planGitDownloads(input: PluginExecutionInput): DownloadArtifact[
   return downloads
 }
 
+/** 校验管理器/路径/平台，并限制 Homebrew 仅 macOS、Scoop 仅 Windows。 */
 function toGitParams(input: PluginExecutionInput): GitPluginParams {
   const locale = input.locale ?? DEFAULT_LOCALE
 
@@ -315,6 +372,12 @@ function toGitParams(input: PluginExecutionInput): GitPluginParams {
   }
 }
 
+/**
+ * macOS 直装命令。
+ *
+ * 挂载 DMG 后查找 pkg，`pkgutil --expand-full` 展开 payload，再把 git 目录
+ * 复制到用户安装根；不使用系统安装器，避免写入 `/usr/local/git` 和 receipts。
+ */
 function buildDarwinDirectCommands(
   input: GitPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -348,6 +411,12 @@ function buildDarwinDirectCommands(
   return commands
 }
 
+/**
+ * macOS Homebrew 命令。
+ *
+ * 已有 brew 时直接安装公式；缺失时运行官方脚本（NONINTERACTIVE），再次定位。
+ * 已安装同一公式时不重复升级，避免任务无意改变用户版本。
+ */
 function buildDarwinHomebrewCommands(
   input: GitPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -363,6 +432,12 @@ function buildDarwinHomebrewCommands(
   ]
 }
 
+/**
+ * Windows 直装命令。
+ *
+ * 解压 tarball 到临时目录，把唯一顶层目录内容移动到目标 gitDir，
+ * 保证 `cmd/git.exe` 和 `bin/git.exe` 的固定布局成立。
+ */
 function buildWindowsDirectCommands(
   input: GitPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -396,6 +471,7 @@ function buildWindowsDirectCommands(
   return commands
 }
 
+/** 返回 Scoop 安装脚本路径；缓存命中时指向本地文件，否则构造临时下载命令。 */
 function buildScoopBootstrapCommands(resolvedDownloads?: DownloadResolvedArtifact[]): string[] {
   const installerPath = resolveDownloadedArtifactPath(resolvedDownloads, 'scoop')
 
@@ -409,6 +485,13 @@ function buildScoopBootstrapCommands(resolvedDownloads?: DownloadResolvedArtifac
   ]
 }
 
+/**
+ * Windows Scoop 安装命令。
+ *
+ * bootstrap 脚本执行前临时 shadow `Get-ExecutionPolicy`，避免默认策略阻止安装；
+ * 安装 git 失败且检测到 7zip 依赖失败时，允许对全新 Scoop 根做一次显式
+ * 7zip 引导重试。已有 Scoop 根时禁止重置，避免影响用户其他包。
+ */
 function buildWindowsScoopCommands(
   input: GitPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -489,6 +572,7 @@ function buildWindowsScoopCommands(
   ]
 }
 
+/** 按管理器/平台选择命令构建器。 */
 function buildInstallCommands(
   input: GitPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -509,6 +593,12 @@ function buildInstallCommands(
   })
 }
 
+/**
+ * 决定真实执行时使用哪些下载结果。
+ *
+ * Scoop bootstrap 脚本不应复用旧缓存：官方脚本会随安全策略变化，过期缓存
+ * 可能安装失败。其他工件仍可安全复用。
+ */
 function resolveExecutionDownloads(
   params: GitPluginParams,
   resolvedDownloads: DownloadResolvedArtifact[],
@@ -532,6 +622,7 @@ function resolveExecutionDownloads(
   return resolvedDownloads.filter((item) => item !== scoopBootstrap)
 }
 
+/** 生成插件级回滚命令；官方包管理器流卸载对应公式/包，直装流由快照文件恢复。 */
 function buildRollbackCommands(input: GitPluginParams): string[] {
   if (input.gitManager === 'homebrew') {
     const formula = resolveGitHomebrewFormula(input)
@@ -547,6 +638,7 @@ function buildRollbackCommands(input: GitPluginParams): string[] {
   return []
 }
 
+/** 探测当前 Scoop 根；不存在或命令不可用时返回 undefined。 */
 async function detectExistingScoopRoot(): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync('powershell', [
@@ -563,6 +655,12 @@ async function detectExistingScoopRoot(): Promise<string | undefined> {
   }
 }
 
+/**
+ * 验证命令。
+ *
+ * 直装流直接调用安装目录中的 git；Homebrew 通过 `brew --prefix` 找到公式
+ * 实际前缀；Scoop 使用专用命令验证 apps/git 前缀，避免被系统 Git 混淆。
+ */
 function buildVerifyCommands(input: GitPluginParams): string[] {
   const paths = resolveGitInstallPaths(input)
 
@@ -585,6 +683,7 @@ function buildVerifyCommands(input: GitPluginParams): string[] {
   return [buildVerifyScoopGitCommand()]
 }
 
+/** 逐条执行 Git 安装/验证命令，保留错误输出供任务日志使用。 */
 async function runCommands(
   commands: string[],
   platform: GitPluginParams['platform'],
@@ -641,6 +740,7 @@ async function runCommands(
 
 const gitEnvPlugin = {
   async install(input: PluginExecutionInput): Promise<PluginInstallResult> {
+    // 包管理器流先记录安装前基线；存在同版本包时直接复用，不生成卸载命令。
     const params = toGitParams(input)
     const paths = resolveGitInstallPaths(params)
     const downloads = buildDownloadPlan(params)
@@ -673,6 +773,7 @@ const gitEnvPlugin = {
 
     if (!params.dryRun && !packagePlan.reuseExisting) {
       if (params.gitManager === 'scoop' && params.platform === 'win32') {
+        // 只有确认原先没有 Scoop 根，才允许失败重试时重置整个根。
         preExistingScoopRoot = await detectExistingScoopRoot()
         logs.push(
           preExistingScoopRoot
@@ -752,6 +853,7 @@ const gitEnvPlugin = {
     validateOfficialDownloads(downloads)
 
     if (params.dryRun) {
+      // dry-run 验证只报告计划，不调用任何 Git 命令。
       return {
         status: 'verified_success',
         checks:
@@ -776,6 +878,7 @@ const gitEnvPlugin = {
       input.signal,
     )
     return {
+      // 验证输出中解析不到版本时仍可成功，但 version 会留空，供 UI 降级展示。
       status: 'verified_success',
       checks,
       version: checks.join('\n').match(/git version (\d+\.\d+\.\d+)/)?.[1],

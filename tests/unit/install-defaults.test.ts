@@ -1,3 +1,9 @@
+/**
+ * 验证模板安装默认值、管理方式切换和路径推导的一致性。
+ *
+ * 使用 fixtures 中的真实模板，确认 Node/Java/Python 等管理器目录不会多拼
+ * 一层工具名，且切换安装方式时保留用户自定义路径。
+ */
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { applyInstallDefaults } from '../../src/main/core/installDefaults'

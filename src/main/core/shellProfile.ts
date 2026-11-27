@@ -1,5 +1,12 @@
 /**
- * 安全编辑 shell 配置：按标记块整体删除，按控制结构深度删除单行，避免留下语法错误。
+ * 对用户 shell 配置文件做结构感知的编辑。
+ *
+ * 安装与回滚既会追加完整托管块，也会删除旧版本留下的单行 PATH/环境变量。
+ * 直接按字符串删除很容易把 `if`/`fi`、引号续行或 heredoc 拆坏，因此这里：
+ * - 用标记块识别 EnvSetup 自己写入的内容；
+ * - 扫描引号、注释、续行和 heredoc，把物理行组合成逻辑行；
+ * - 估算 `if/case/for/while` 等控制结构深度，在块内删除时用 `:` 保持语法完整；
+ * - 对没有结束标记或嵌套同名标记的块保持原样，宁可少删也不破坏用户配置。
  */
 
 export type ShellBlockMarkers = {
@@ -7,12 +14,14 @@ export type ShellBlockMarkers = {
   end: string
 }
 
+/** 描述一类标记块的起止识别规则与是否删除正文的策略。 */
 type ShellBlockRule = {
   matchStart: (line: string) => string | undefined
   matchEnd: (line: string, startKey: string) => boolean
   shouldRemove: (bodyLines: string[], startKey: string) => boolean
 }
 
+/** conda init 使用固定注释块；清理时只删除引用待删 conda 根的块。 */
 export const CONDA_INIT_MARKERS: ShellBlockMarkers = {
   start: '# >>> conda initialize >>>',
   end: '# <<< conda initialize <<<',
@@ -34,6 +43,7 @@ const BLOCK_OPENERS = new Set(['if', 'case', 'for', 'while', 'until', 'select', 
 const BLOCK_CLOSERS = new Set(['fi', 'esac', 'done', '}'])
 const BLOCK_MIDDLES = new Set(['then', 'else', 'elif', 'do'])
 
+/** 生成带可选命名空间的托管块标记；无 blockId 时兼容早期版本格式。 */
 export function buildManagedBlockMarkers(blockId?: string): ShellBlockMarkers {
   if (!blockId) {
     return LEGACY_MANAGED_BLOCK_MARKERS
@@ -45,34 +55,42 @@ export function buildManagedBlockMarkers(blockId?: string): ShellBlockMarkers {
   }
 }
 
+/** 托管块 ID 会写入注释标记，限制为安全字符以防伪造或截断标记。 */
 export function isValidManagedBlockId(blockId: string): boolean {
   return /^[A-Za-z0-9._@-]+$/.test(blockId)
 }
 
+/** 解析新版 EnvSetup 托管块标记，兼容无命名空间的旧格式。 */
 function parseManagedMarker(line: string): { id: string; edge: string } | undefined {
   const match = line.trim().match(MANAGED_BLOCK_PATTERN)
   return match ? { id: match[1] ?? '', edge: match[2] } : undefined
 }
 
+/** 解析插件自定义片段 `# envsetup: <id>:start|end`。 */
 function parsePluginMarker(line: string): { id: string; edge: string } | undefined {
   const match = line.trim().match(PLUGIN_BLOCK_PATTERN)
   return match ? { id: match[1], edge: match[2] } : undefined
 }
 
+/** 保留原有换行风格，将 profile 拆成物理行。 */
 function splitShellLines(content: string): string[] {
   return content.split(/\r?\n/)
 }
 
+/** 删除后压缩多余空行，同时保留最多一个分隔空行。 */
 function collapseBlankLines(content: string): string {
   return content.replace(/\n{3,}/g, '\n\n')
 }
 
+/** 判断一段逻辑行是否全为空白。 */
 function isBlank(lines: string[]): boolean {
   return lines.every((line) => line.trim().length === 0)
 }
 
+/** shell 中需要跨行追踪的引号类型。 */
 type ShellQuote = "'" | '"'
 
+/** 单行扫描结果：结构代码、未闭合引号和是否续行。 */
 type ShellLineScan = {
   // 去掉引号内容和注释后的代码，用于判断控制结构。
   code: string
@@ -80,6 +98,12 @@ type ShellLineScan = {
   continued: boolean
 }
 
+/**
+ * 扫描一行 shell，返回去掉引号/注释后的“结构代码”以及续行状态。
+ *
+ * 单引号内不处理转义；双引号内只处理反斜杠；行尾反斜杠、未闭合引号或
+ * `&&`/`||`/`|` 都意味着下一行属于同一逻辑行。
+ */
 function scanShellLine(line: string, initialQuote?: ShellQuote): ShellLineScan {
   let code = ''
   let quote = initialQuote
@@ -135,6 +159,12 @@ function scanShellLine(line: string, initialQuote?: ShellQuote): ShellLineScan {
   }
 }
 
+/**
+ * 粗略统计逻辑行中的控制结构开闭与分支关键字。
+ *
+ * 只检查每个命令段开头的关键字，避免把 `echo done` 里的参数误判为 `done`。
+ * 该算法不追求完整 shell 解析器，但足以处理 EnvSetup 自己写入和常见用户配置。
+ */
 function analyzeShellCode(code: string): {
   opens: number
   closes: number
@@ -186,6 +216,7 @@ function analyzeShellCode(code: string): {
   return { opens, closes, middles, caseArm }
 }
 
+/** 识别 `<<EOF`/`<<-'EOF'` 等 heredoc 起始；返回兜底结束符。 */
 function findHeredocDelimiter(rawLine: string, code: string): string | undefined {
   if (!/(?:^|[^<])<<-?(?!<)/.test(code)) {
     return undefined
@@ -194,13 +225,17 @@ function findHeredocDelimiter(rawLine: string, code: string): string | undefined
   return rawLine.match(/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/)?.[2]
 }
 
+/** 多个物理行合并后的逻辑行，heredoc 正文原样保留。 */
 type ShellLogicalLine = {
   lines: string[]
   code: string
   heredoc: boolean
 }
 
-// 把续行（反斜杠、未闭合引号、行尾 && / |）和 heredoc 合并成一个逻辑行。
+/**
+ * 把续行（反斜杠、未闭合引号、行尾 && / |）和 heredoc 合并成一个逻辑行。
+ * heredoc 的正文原样并入，调用方不会对其做关键字分析。
+ */
 function readLogicalLine(lines: string[], startIndex: number): ShellLogicalLine {
   const group = [lines[startIndex]]
   let scan = scanShellLine(lines[startIndex])
@@ -246,6 +281,7 @@ export function removeShellLines(content: string, shouldRemove: (line: string) =
 
     const text = logical.lines.join('\n')
     const analysis = analyzeShellCode(logical.code)
+    // 只有自平衡的简单命令才可直接删除；控制结构行本身必须保留。
     const removable =
       !logical.heredoc &&
       analysis.opens === analysis.closes &&
@@ -256,6 +292,7 @@ export function removeShellLines(content: string, shouldRemove: (line: string) =
       changed = true
       const isCommentOnly = logical.code.trim().length === 0
       if (depth > 0 && !isCommentOnly) {
+        // 若被删的行位于 if/for 内，留下一个空命令占位，防止 `then fi` 等结构变空。
         output.push(`${logical.lines[0].match(/^\s*/)?.[0] ?? ''}:`)
       }
     } else {
@@ -268,7 +305,10 @@ export function removeShellLines(content: string, shouldRemove: (line: string) =
   return changed ? collapseBlankLines(output.join('\n')) : content
 }
 
-// 返回结束标记所在行；同名块在结束前再次开始，说明前一个起始标记缺少结束标记。
+/**
+ * 返回结束标记所在行；同名块在结束前再次开始，说明前一个起始标记缺少结束标记，
+ * 此时返回 undefined，让调用方保留整个区域。
+ */
 function findBlockEnd(
   lines: string[],
   startIndex: number,
@@ -287,6 +327,7 @@ function findBlockEnd(
   return undefined
 }
 
+/** 按通用规则删除边界完整且正文满足条件的标记块。 */
 function removeBlocks(content: string, rule: ShellBlockRule): string {
   const lines = splitShellLines(content)
   const output: string[] = []
@@ -295,8 +336,7 @@ function removeBlocks(content: string, rule: ShellBlockRule): string {
 
   while (index < lines.length) {
     const startKey = rule.matchStart(lines[index])
-    const endIndex =
-      startKey === undefined ? undefined : findBlockEnd(lines, index, startKey, rule)
+    const endIndex = startKey === undefined ? undefined : findBlockEnd(lines, index, startKey, rule)
 
     // 没有结束标记的块不动，避免误删到文件末尾或下一个块。
     if (
@@ -316,6 +356,7 @@ function removeBlocks(content: string, rule: ShellBlockRule): string {
   return changed ? collapseBlankLines(output.join('\n')) : content
 }
 
+/** 把固定起止标记转换成统一的块删除规则。 */
 function buildMarkerRule(
   markers: ShellBlockMarkers,
   shouldRemove: (bodyLines: string[]) => boolean = () => true,
@@ -327,6 +368,12 @@ function buildMarkerRule(
   }
 }
 
+/**
+ * 删除满足条件且边界完整的标记块。
+ *
+ * 不完整、嵌套或标记不匹配的块保持原样；这是“宁可少删也不破坏用户配置”
+ * 的核心安全策略。
+ */
 export function removeMarkedBlocks(
   content: string,
   markers: ShellBlockMarkers,
@@ -352,8 +399,7 @@ export function upsertMarkedBlock(
 
   while (index < lines.length) {
     const startKey = rule.matchStart(lines[index])
-    const endIndex =
-      startKey === undefined ? undefined : findBlockEnd(lines, index, startKey, rule)
+    const endIndex = startKey === undefined ? undefined : findBlockEnd(lines, index, startKey, rule)
 
     if (endIndex === undefined) {
       output.push(lines[index])
@@ -405,7 +451,7 @@ export function removeManagedBlock(content: string, blockId?: string): string {
   return removeMarkedBlocks(content, markers)
 }
 
-// 匹配任意 id 的托管块，包括旧版无 id 的托管块。
+/** 匹配任意 id 的托管块，包括旧版无 id 的托管块。 */
 function buildAnyManagedBlockRule(shouldRemove: (bodyLines: string[]) => boolean): ShellBlockRule {
   return {
     matchStart: (line) => {
@@ -429,7 +475,10 @@ export function removeEmptyEnvsetupBlocks(content: string): string {
 /** 删除 EnvSetup 写入的全部托管块和插件片段，其余内容保持不变。 */
 export function removeEnvsetupBlocks(content: string): string {
   const withoutSnippets = removePluginSnippetBlocks(content, () => true)
-  return removeBlocks(withoutSnippets, buildAnyManagedBlockRule(() => true))
+  return removeBlocks(
+    withoutSnippets,
+    buildAnyManagedBlockRule(() => true),
+  )
 }
 
 /** 新建 ~/.bash_profile 时写在开头的加载语句，让原本生效的登录配置继续生效。 */

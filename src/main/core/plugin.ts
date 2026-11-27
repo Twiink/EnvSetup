@@ -1,5 +1,10 @@
 /**
- * 加载内置或导入插件、校验清单并准备插件执行状态。
+ * 外部插件的导入、manifest 校验、注册表读取与生命周期加载。
+ *
+ * 插件包是用户可导入的代码，不是纯数据配置。因此本模块在入口执行前做多层
+ * 约束：manifest 结构、应用版本范围、平台、入口文件存在且为 JavaScript。
+ * 导入后复制到应用数据目录的 `<id>/<version>`，避免原路径移动或删除导致任务
+ * 无法重试；加载时用 mtime 查询参数绕过 ESM 模块缓存。
  */
 
 import { execFile } from 'node:child_process'
@@ -19,6 +24,7 @@ const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/
 const EXECUTABLE_PLUGIN_ENTRY_EXTENSIONS = new Set(['.js', '.mjs', '.cjs'])
 const DEFAULT_APP_VERSION = packageJson.version
 
+/** 把 unknown 收窄为普通对象，并统一抛出带上下文的错误。 */
 function ensureObject(value: unknown, message: string): Record<string, unknown> {
   if (typeof value !== 'object' || value === null) {
     throw new Error(message)
@@ -26,14 +32,22 @@ function ensureObject(value: unknown, message: string): Record<string, unknown> 
   return value as Record<string, unknown>
 }
 
+/** 收窄 manifest 平台字段，只接受应用真正实现的平台。 */
 function isPlatform(value: unknown): value is AppPlatform {
   return value === 'darwin' || value === 'win32'
 }
 
+/** 判断版本字符串是否符合 manifest 使用的宽松 semver 语法。 */
 function isSemverLike(value: string): boolean {
   return SEMVER_PATTERN.test(value)
 }
 
+/**
+ * 简化的版本范围匹配。
+ *
+ * 支持 `*`、空字符串、精确版本和 `^x.y.z`；只适用于 manifest 的
+ * mainAppVersion，不试图实现完整的 npm semver，避免引入额外依赖。
+ */
 function matchesVersionRange(version: string, range: string): boolean {
   if (range === '*' || range === '') {
     return true
@@ -57,10 +71,12 @@ function matchesVersionRange(version: string, range: string): boolean {
   return version === range
 }
 
+/** 确认插件入口文件存在；内容安全和可执行性由后续扩展名/加载检查负责。 */
 async function assertEntryExists(pluginDir: string, entry: string): Promise<void> {
   await access(join(pluginDir, entry), constants.F_OK)
 }
 
+/** 外部插件必须是可由 Node ESM 加载的 JavaScript，禁止直接导入 TS 源文件。 */
 function assertExecutablePluginEntry(entry: string): void {
   if (!EXECUTABLE_PLUGIN_ENTRY_EXTENSIONS.has(extname(entry).toLowerCase())) {
     throw new Error(
@@ -69,6 +85,13 @@ function assertExecutablePluginEntry(entry: string): void {
   }
 }
 
+/**
+ * 定位压缩包内的插件根目录。
+ *
+ * 用户可能直接压缩插件目录，也可能先包一层文件夹；只接受“根目录有
+ * manifest.json”或“唯一子目录有 manifest.json”两种结构，避免在任意深度
+ * 搜索导致加载到压缩包里的示例/依赖目录。
+ */
 async function resolvePluginRoot(dir: string): Promise<string> {
   try {
     await access(join(dir, 'manifest.json'), constants.F_OK)
@@ -87,11 +110,13 @@ async function resolvePluginRoot(dir: string): Promise<string> {
   throw new Error(`Cannot locate manifest.json in imported plugin: ${dir}`)
 }
 
+/** 解压导入包；各平台使用系统自带工具，解压结果先进入临时目录再校验。 */
 async function extractZipArchive(zipPath: string, stagingDir: string): Promise<string> {
   const baseName = basename(zipPath, extname(zipPath))
   const tempDir = await mkdtemp(join(stagingDir || tmpdir(), `${baseName}-`))
 
   if (process.platform === 'win32') {
+    // 通过 param 块传递路径，避免 PowerShell 把含空格路径拆成多个参数。
     const command = [
       '& { param([string]$archivePathArg, [string]$destinationPathArg)',
       "$ErrorActionPreference = 'Stop'",
@@ -105,6 +130,7 @@ async function extractZipArchive(zipPath: string, stagingDir: string): Promise<s
   }
 
   if (process.platform === 'darwin') {
+    // ditto 能保留 zip 中的资源分叉和符号链接，优于 unzip。
     await execFileAsync('ditto', ['-x', '-k', zipPath, tempDir])
     return resolvePluginRoot(tempDir)
   }
@@ -113,6 +139,12 @@ async function extractZipArchive(zipPath: string, stagingDir: string): Promise<s
   return resolvePluginRoot(tempDir)
 }
 
+/**
+ * 将已校验插件复制到版本化注册目录。
+ *
+ * 未指定 registryDir 时用于“仅解析、不持久化”的场景（如导入预览）。
+ * 复制使用覆盖语义，允许同一版本重新导入修复包内容。
+ */
 async function copyImportedPlugin(
   importedPlugin: ImportedPlugin,
   registryDir?: string,
@@ -130,6 +162,7 @@ async function copyImportedPlugin(
   }
 }
 
+/** 把版本拆成可比较的数字段，忽略无法转成数字的后缀。 */
 function normalizeVersionParts(version: string): number[] {
   return version
     .split(/[-+.]/)
@@ -137,6 +170,7 @@ function normalizeVersionParts(version: string): number[] {
     .filter((segment) => Number.isFinite(segment))
 }
 
+/** 比较两个宽松 semver 字符串；数字段相同时用原字符串作为稳定兜底。 */
 function compareVersions(left: string, right: string): number {
   const leftParts = normalizeVersionParts(left)
   const rightParts = normalizeVersionParts(right)
@@ -154,6 +188,13 @@ function compareVersions(left: string, right: string): number {
   return left.localeCompare(right)
 }
 
+/**
+ * 校验插件 manifest，并返回只包含声明字段的规范化对象。
+ *
+ * 除结构校验外，还会拒绝不支持当前平台/应用版本的插件。参数和依赖在此处
+ * 只校验容器结构，具体参数默认值由模板构建阶段处理；入口内容是否安全不在
+ * manifest 层判断，因为外部插件按设计拥有 manifest 声明的权限。
+ */
 export function validatePluginManifest(
   input: unknown,
   appVersion = DEFAULT_APP_VERSION,
@@ -223,6 +264,7 @@ export function validatePluginManifest(
   }
 }
 
+/** 根据插件目录和校验后的 manifest 生成带绝对入口路径的导入记录。 */
 export function normalizeImportedPlugin(
   sourcePath: string,
   manifest: PluginManifest,
@@ -237,6 +279,12 @@ export function normalizeImportedPlugin(
   }
 }
 
+/**
+ * 从目录导入插件。
+ *
+ * 先确认路径是目录，再读取/校验 manifest、确认入口文件存在且为可执行扩展名；
+ * 最后按需复制到注册目录。整个流程不会执行插件代码。
+ */
 export async function importPluginFromDirectory(
   dir: string,
   options?: {
@@ -259,6 +307,7 @@ export async function importPluginFromDirectory(
   return copyImportedPlugin(normalized, options?.registryDir)
 }
 
+/** 解压并导入 zip 插件包；解压目录位于应用 staging 区，便于失败后整体清理。 */
 export async function importPluginFromZip(
   zipPath: string,
   stagingDir: string,
@@ -272,6 +321,12 @@ export async function importPluginFromZip(
   return importPluginFromDirectory(pluginDir, options)
 }
 
+/**
+ * 从注册目录读取单个版本。
+ *
+ * 注册表可能包含用户手工放入的损坏目录或旧版插件，读取失败返回 undefined，
+ * 让列表跳过坏项而不是使整个插件列表不可用。
+ */
 async function readImportedPlugin(
   pluginDir: string,
   appVersion?: string,
@@ -289,6 +344,12 @@ async function readImportedPlugin(
   }
 }
 
+/**
+ * 扫描 `<registry>/<pluginId>/<version>` 注册表。
+ *
+ * 只读取两层目录；按插件 ID 升序、同 ID 内按版本降序返回，方便 UI 默认
+ * 展示最新版本，同时保留旧版本供已创建任务继续使用。
+ */
 export async function listImportedPluginsFromRegistry(
   registryDir: string,
   options?: { appVersion?: string },
@@ -332,6 +393,7 @@ export async function listImportedPluginsFromRegistry(
   }
 }
 
+/** 最小生命周期校验：install/verify 必须存在；check/prepare 可选。 */
 function isPluginLifecycle(value: unknown): value is PluginLifecycle {
   if (typeof value !== 'object' || value === null) {
     return false
@@ -340,6 +402,13 @@ function isPluginLifecycle(value: unknown): value is PluginLifecycle {
   return 'install' in value && 'verify' in value
 }
 
+/**
+ * 动态加载插件入口并返回生命周期对象。
+ *
+ * 优先使用注册目录中的副本，确保任务与导入时的代码一致；查询参数 `mtime`
+ * 让同一路径内容更新后能够重新加载。模块可以默认导出生命周期，也可以直接
+ * 导出具名对象，两种形态都支持。
+ */
 export async function loadPluginLifecycle(
   importedPlugin: ImportedPlugin,
 ): Promise<PluginLifecycle> {

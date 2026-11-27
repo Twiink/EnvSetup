@@ -1,5 +1,15 @@
-/* 定义桌面窗口的全局排版、布局和组件样式。 */
+/**
+ * 渲染层全局样式入口。
+ *
+ * 大部分组件使用内联样式；这里只放必须全局生效的规则：
+ * - 内置字体在应用启动时加载，并用 font-display: swap 避免首屏空白；
+ * - 统一所有元素的基础字体，保证原生表单控件与自定义 UI 一致；
+ * - 数据库面板按钮需要覆盖浏览器默认外观，并给出 disabled/focus-visible 状态。
+ *
+ * 选择器 `.database-panel button` 只作用于服务管理面板，避免影响全局按钮。
+ */
 
+/* 字体文件随应用本地打包，不依赖系统安装或网络请求。 */
 @font-face {
   font-family: 'FZSJ-ZHUZAYTE';
   src: url('../assets/font/FZSJ-ZHUZAYTE.ttf') format('truetype');
@@ -8,12 +18,14 @@
   font-display: swap;
 }
 
+/* 伪元素也继承同一字体，避免复选框、按钮等控件出现字体回退。 */
 *,
 *::before,
 *::after {
   font-family: 'FZSJ-ZHUZAYTE', sans-serif;
 }
 
+/* 数据库服务按钮采用较大的触控目标，并保持与面板一致的暖色边框。 */
 .database-panel button {
   padding: 0.65rem 1rem;
   min-height: 48px;
@@ -25,6 +37,7 @@
   cursor: pointer;
 }
 
+/* 禁用态使用中性色并取消手型；具体哪些按钮禁用由组件状态决定。 */
 .database-panel button:disabled {
   border-color: #bcb2a8;
   background: #f5f0ea;
@@ -32,6 +45,7 @@
   cursor: default;
 }
 
+/* 键盘聚焦时保留高对比外框，不移除浏览器无障碍焦点提示。 */
 .database-panel button:focus-visible {
   outline: 3px solid #843c2e;
   outline-offset: 3px;

@@ -1,5 +1,14 @@
 /**
- * 展示预检结果、网络状态与环境发现信息。
+ * 展示预检结果、网络可达性、已发现环境和增强预检影响摘要。
+ *
+ * 预检是任务执行前的只读检查：主进程负责探测平台、路径、冲突和下载站点，
+ * 组件只做本地化展示。普通预检（`PrecheckResult`）与增强预检
+ * （`EnhancedPrecheckResult`）彼此独立，后者可能尚未生成，因此所有区块都按
+ * 可选数据处理。
+ *
+ * “一键清理”只把 `cleanupSupported` 的检测项交给父级；实际删除、dry-run 和
+ * 快照创建都在主进程完成。组件不会直接删除路径，也不会把“仅展示”的检测项
+ * 伪装成可清理项。
  */
 
 import type {
@@ -17,27 +26,43 @@ import {
   getUiText,
 } from '../copy'
 
+/** 预检面板的数据、禁用状态与操作回调。 */
 type PrecheckPanelProps = {
+  /** 界面语言，用于固定文案和错误码翻译。 */
   locale: AppLocale
+  /** 普通预检结果；未运行时为空。 */
   precheck?: PrecheckResult
+  /** 增强预检结果；为空时不渲染冲突和影响摘要。 */
   enhancedPrecheck?: EnhancedPrecheckResult
+  /** 预检按钮是否因其他前置条件被禁用。 */
   disabled?: boolean
+  /** 清理等异步操作进行中，防止重复提交。 */
   busy?: boolean
+  /** 请求重新运行预检。 */
   onRun: () => void
+  /** 请求清理可安全处理的环境；只应包含 cleanupSupported 的项。 */
   onCleanup: (detections: DetectedEnvironment[]) => void
 }
 
+/** 以 1024 进制把字节数压缩为 B/KB/MB，供增强预检的磁盘占用卡片使用。 */
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
+/** 将毫秒格式化为短的可读时长；超过 1 秒后保留一位小数。 */
 function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`
   return `${(ms / 1000).toFixed(1)}s`
 }
 
+/**
+ * 预检面板。
+ *
+ * 普通预检按“总体级别 → 条目 → 网络 → 环境发现”的顺序展示，增强预检随后
+ * 追加冲突与影响摘要。这样的顺序先回答“能不能继续”，再补充细节和风险。
+ */
 export function PrecheckPanel({
   locale,
   precheck,
@@ -47,8 +72,10 @@ export function PrecheckPanel({
   onRun,
   onCleanup,
 }: PrecheckPanelProps) {
+  // 只有主进程明确标记 cleanupSupported 的检测项才允许进入清理流程。
   const cleanupDetections =
     precheck?.detections.filter((detection) => detection.cleanupSupported) ?? []
+  // 网络检查是可选结果；旧版本或未执行网络探测时按空数组处理。
   const networkChecks = precheck?.networkChecks ?? []
 
   return (
@@ -61,6 +88,7 @@ export function PrecheckPanel({
         boxShadow: '0 4px 16px rgba(169, 132, 103, 0.04)',
       }}
     >
+      {/* 预检按钮不受 busy 控制而只看父级 disabled，避免清理过程中误重跑预检。 */}
       <header
         style={{
           display: 'flex',
@@ -101,6 +129,7 @@ export function PrecheckPanel({
       <div style={{ display: 'grid', gap: '1rem' }}>
         {precheck ? (
           <>
+            {/* 总体级别使用 pass/warn/block 三色；颜色只是辅助，文本标签才是语义来源。 */}
             <div
               data-testid="precheck-level-badge"
               style={{
@@ -129,6 +158,7 @@ export function PrecheckPanel({
             >
               {getPrecheckLevelLabel(locale, precheck.level)}
             </div>
+            {/* 没有条目通常代表全部通过；错误码优先翻译，未知错误回退主进程消息。 */}
             <ul
               style={{
                 margin: 0,
@@ -148,6 +178,7 @@ export function PrecheckPanel({
                 <li>{getUiText(locale, 'precheckAllPassed')}</li>
               )}
             </ul>
+            {/* 网络区块只在实际执行过检查时出现，按目标逐项展示耗时、状态码和错误。 */}
             {networkChecks.length > 0 ? (
               <div style={{ display: 'grid', gap: '1rem', marginTop: '0.5rem' }}>
                 <div style={{ display: 'grid', gap: '0.35rem' }}>
@@ -244,6 +275,7 @@ export function PrecheckPanel({
                 </div>
               </div>
             ) : null}
+            {/* 环境发现区块展示路径和来源；只有存在可清理项时才提供清理按钮。 */}
             {precheck.detections.length > 0 ? (
               <div style={{ display: 'grid', gap: '1rem', marginTop: '0.5rem' }}>
                 <div
@@ -336,6 +368,7 @@ export function PrecheckPanel({
             ) : null}
           </>
         ) : (
+          /* 未运行预检时保持明确空状态，避免把“未检查”误解为“检查通过”。 */
           <p
             style={{
               margin: 0,
@@ -351,8 +384,10 @@ export function PrecheckPanel({
         )}
       </div>
 
+      {/* 增强预检是可选的二次分析，包含冲突和安装影响，不改变普通预检的级别。 */}
       {enhancedPrecheck && (
         <div style={{ marginTop: '1.5rem', display: 'grid', gap: '1rem' }}>
+          {/* 冲突使用红色警示；列表顺序沿用主进程探测顺序，方便定位具体路径/变量。 */}
           {enhancedPrecheck.conflicts.length > 0 && (
             <div
               style={{
@@ -383,6 +418,7 @@ export function PrecheckPanel({
             </div>
           )}
 
+          {/* 影响摘要只做数量级预览，不替代执行前的最终确认。 */}
           <div
             style={{
               padding: '1rem 1.25rem',

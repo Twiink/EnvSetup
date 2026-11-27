@@ -1,5 +1,14 @@
 /**
- * 提供渲染层本地化文案和标签查询函数。
+ * 渲染层本地化文案表与查询函数。
+ *
+ * 本文件把界面文案、状态标签、模板字段/选项名、插件摘要、环境检测标签和网络
+ * 检测目标名集中在一处，组件只通过 `get*Label` 读取。这样可以：
+ * - 保证中英文成对维护，新增键时由 TypeScript 检查完整性；
+ * - 对主进程返回的稳定枚举做展示层翻译，不修改状态值本身；
+ * - 在未知键或旧版本数据出现时统一回退到传入的原始值/键名，避免界面空白。
+ *
+ * 文案表按界面区域分组；查询函数只做查表和本地化解析，不包含业务分支。
+ * 修改键名会同时影响类型检查和使用方，因此应把键名视为界面层契约。
  */
 
 import type {
@@ -13,7 +22,15 @@ import type {
 import type { AppLocale, LocalizedTextInput } from '../shared/locale'
 import { resolveLocalizedText } from '../shared/locale'
 
+/**
+ * 通用界面文案。
+ *
+ * 分组顺序与页面阅读顺序基本一致：应用外壳 → 新手知识页 → 模板/参数 →
+ * 预检 → 任务 → 快照/回滚/日志。`as const satisfies` 既保留键的字面量类型，
+ * 又确保每个值都符合双语文本结构。
+ */
 const uiText = {
+  // 应用外壳、语言切换和顶部视图入口。
   documentTitle: {
     'zh-CN': '开工吧',
     en: 'EnvSetup',
@@ -42,6 +59,7 @@ const uiText = {
     'zh-CN': '新手知识',
     en: 'Beginner Guide',
   },
+  // 新手知识页的标题、导航、复制反馈和内容标签。
   guideBadge: {
     'zh-CN': '基础知识页',
     en: 'Beginner Guide',
@@ -119,6 +137,7 @@ const uiText = {
     'zh-CN': '常见误区',
     en: 'Pitfall',
   },
+  // 模板选择与参数覆盖表单。
   templatesEyebrow: {
     'zh-CN': '模板',
     en: 'Templates',
@@ -159,6 +178,7 @@ const uiText = {
     'zh-CN': '选择文件夹',
     en: 'Choose Folder',
   },
+  // 预检、网络检查和环境发现。
   precheckTitle: {
     'zh-CN': '预检',
     en: 'Precheck',
@@ -235,6 +255,7 @@ const uiText = {
     'zh-CN': '仅展示路径',
     en: 'Display Only',
   },
+  // 任务生命周期、插件执行、日志与环境变更。
   taskTitle: {
     'zh-CN': '任务',
     en: 'Task',
@@ -323,6 +344,7 @@ const uiText = {
     'zh-CN': '计划写入',
     en: 'Planned targets',
   },
+  // 快照、回滚与日志导出。
   snapshotTitle: {
     'zh-CN': '快照',
     en: 'Snapshots',
@@ -437,11 +459,13 @@ const uiText = {
   },
 } as const satisfies Record<string, LocalizedTextInput>
 
+/** 语言切换按钮上的语言名称；这里不用当前语言翻译另一端语言名。 */
 const localeButtonLabelMap: Record<AppLocale, string> = {
   'zh-CN': '简体中文',
   en: 'English',
 }
 
+/** 任务级状态的中文/英文展示名；状态值本身由主进程持有。 */
 const taskStatusLabelMap: Record<TaskStatus, LocalizedTextInput> = {
   draft: { 'zh-CN': '草稿', en: 'Draft' },
   prechecking: { 'zh-CN': '预检中', en: 'Prechecking' },
@@ -453,6 +477,7 @@ const taskStatusLabelMap: Record<TaskStatus, LocalizedTextInput> = {
   cancelled: { 'zh-CN': '已取消', en: 'Cancelled' },
 }
 
+/** 单个插件执行状态；与任务状态分开，避免把“插件成功”误显示成“任务成功”。 */
 const pluginStatusLabelMap: Record<PluginExecutionStatus, LocalizedTextInput> = {
   not_started: { 'zh-CN': '未开始', en: 'Not Started' },
   running: { 'zh-CN': '执行中', en: 'Running' },
@@ -462,12 +487,19 @@ const pluginStatusLabelMap: Record<PluginExecutionStatus, LocalizedTextInput> = 
   needs_rerun: { 'zh-CN': '待重跑', en: 'Needs Rerun' },
 }
 
+/** 预检总体级别：pass/warn/block 的固定展示名。 */
 const precheckLevelLabelMap: Record<PrecheckLevel, LocalizedTextInput> = {
   pass: { 'zh-CN': '通过', en: 'Pass' },
   warn: { 'zh-CN': '警告', en: 'Warn' },
   block: { 'zh-CN': '阻塞', en: 'Block' },
 }
 
+/**
+ * 预检错误码的展示文案。
+ *
+ * 使用 `Partial` 是有意的：主进程可能新增错误码，或返回不带已知码的提示；
+ * 查询函数会回退到主进程提供的 `fallback`，避免未知错误在界面上变成空白。
+ */
 const precheckItemTextMap: Partial<Record<ErrorCode, LocalizedTextInput>> = {
   PLATFORM_UNSUPPORTED: {
     'zh-CN': '所选模板不支持当前操作系统。',
@@ -499,6 +531,7 @@ const precheckItemTextMap: Partial<Record<ErrorCode, LocalizedTextInput>> = {
   },
 }
 
+/** 模板字段 key（`工具.字段`）到可读标签的映射；未知字段回退显示 key。 */
 const templateFieldLabelMap: Record<string, LocalizedTextInput> = {
   'mysql.dataDir': { 'zh-CN': 'MySQL 数据目录', en: 'MySQL Data Directory' },
   'mysql.port': { 'zh-CN': 'MySQL 本机端口', en: 'MySQL Local Port' },
@@ -564,6 +597,7 @@ const templateFieldLabelMap: Record<string, LocalizedTextInput> = {
   },
 }
 
+/** 枚举字段值的展示名；同一字段的 dynamic 版本选项也复用这里的翻译。 */
 const templateOptionLabelMap: Record<string, LocalizedTextInput> = {
   node: {
     'zh-CN': '直接安装 Node.js',
@@ -623,6 +657,7 @@ const templateOptionLabelMap: Record<string, LocalizedTextInput> = {
   },
 }
 
+/** 插件摘要按 `pluginId.executionMode` 索引，区分演练和真实执行。 */
 const pluginSummaryMap: Record<string, LocalizedTextInput> = {
   'node-env.dry_run': {
     'zh-CN': '已生成 Node.js 环境安装的演练计划。',
@@ -666,6 +701,12 @@ const pluginSummaryMap: Record<string, LocalizedTextInput> = {
   },
 }
 
+/**
+ * 环境发现类型到分类名称的映射。
+ *
+ * 第一层按 `kind`（受管根目录、可执行文件、运行时目录等）分组，第二层按
+ * `tool` 细分。某些组合没有专门文案时，查询函数回退到 kind 本身。
+ */
 const detectedEnvironmentKindMap: Record<
   DetectedEnvironment['kind'],
   Partial<Record<DetectedEnvironment['tool'], LocalizedTextInput>>
@@ -776,6 +817,7 @@ const detectedEnvironmentKindMap: Record<
   },
 }
 
+/** 网络检测目标（官方源/管理器源）到展示名的映射。 */
 const networkCheckToolLabelMap: Record<NetworkCheckTarget['tool'], LocalizedTextInput> = {
   'sdkman-cli': { 'zh-CN': 'SDKMAN CLI 官方源', en: 'SDKMAN CLI Official Source' },
   'sdkman-native': { 'zh-CN': 'SDKMAN 原生组件官方源', en: 'SDKMAN Native Official Source' },
@@ -831,28 +873,45 @@ const networkCheckToolLabelMap: Record<NetworkCheckTarget['tool'], LocalizedText
   },
 }
 
+/** `uiText` 的所有合法键；调用方传入未知键会在编译期报错。 */
 export type UiTextKey = keyof typeof uiText
 
+/**
+ * 读取通用界面文案。
+ *
+ * 所有键都在类型层面保证存在；如果当前语言缺少字段，`resolveLocalizedText`
+ * 会回退到 key，帮助开发者快速定位漏翻译的文案。
+ */
 export function getUiText(locale: AppLocale, key: UiTextKey): string {
   return resolveLocalizedText(uiText[key], locale, key)
 }
 
+/** 读取语言切换按钮显示名；语言名保持自身语言，不随界面语言翻译。 */
 export function getLocaleButtonLabel(locale: AppLocale): string {
   return localeButtonLabelMap[locale]
 }
 
+/** 将任务状态枚举翻译为界面文本，未知值回退状态本身。 */
 export function getTaskStatusLabel(locale: AppLocale, status: TaskStatus): string {
   return resolveLocalizedText(taskStatusLabelMap[status], locale, status)
 }
 
+/** 将插件执行状态翻译为界面文本。 */
 export function getPluginStatusLabel(locale: AppLocale, status: PluginExecutionStatus): string {
   return resolveLocalizedText(pluginStatusLabelMap[status], locale, status)
 }
 
+/** 将预检总体级别翻译为界面文本。 */
 export function getPrecheckLevelLabel(locale: AppLocale, level: PrecheckLevel): string {
   return resolveLocalizedText(precheckLevelLabelMap[level], locale, level)
 }
 
+/**
+ * 翻译预检错误码。
+ *
+ * 没有命中文案时使用主进程消息作为 fallback，保证旧数据或新增错误码仍然
+ * 能显示具体原因，而不是只显示一个错误码。
+ */
 export function getPrecheckItemMessage(
   locale: AppLocale,
   code: ErrorCode,
@@ -861,14 +920,22 @@ export function getPrecheckItemMessage(
   return resolveLocalizedText(precheckItemTextMap[code], locale, fallback)
 }
 
+/** 读取模板字段标签；未知字段回退到原始 key。 */
 export function getTemplateFieldLabel(locale: AppLocale, key: string): string {
   return resolveLocalizedText(templateFieldLabelMap[key], locale, key)
 }
 
+/** 读取模板枚举/版本选项标签；未知选项回退到选项值。 */
 export function getTemplateOptionLabel(locale: AppLocale, key: string): string {
   return resolveLocalizedText(templateOptionLabelMap[key], locale, key)
 }
 
+/**
+ * 读取插件执行摘要。
+ *
+ * 键由插件 ID 与执行模式拼接而成；模式只允许 dry_run/real_run，避免把
+ * 其他字符串误当成演练结果。没有对应文案时使用插件返回的原始 summary。
+ */
 export function getPluginSummary(
   locale: AppLocale,
   pluginId: string,
@@ -878,6 +945,7 @@ export function getPluginSummary(
   return resolveLocalizedText(pluginSummaryMap[`${pluginId}.${executionMode}`], locale, fallback)
 }
 
+/** 根据检测类型和工具读取分类标签；没有专用组合时回退到 kind。 */
 export function getDetectedEnvironmentKindLabel(
   locale: AppLocale,
   detection: DetectedEnvironment,
@@ -889,6 +957,7 @@ export function getDetectedEnvironmentKindLabel(
   )
 }
 
+/** 给环境发现的来源字符串补上当前语言的前缀。 */
 export function getDetectedEnvironmentSourceLabel(
   locale: AppLocale,
   detection: DetectedEnvironment,
@@ -896,6 +965,7 @@ export function getDetectedEnvironmentSourceLabel(
   return locale === 'zh-CN' ? `来源：${detection.source}` : `Source: ${detection.source}`
 }
 
+/** 读取网络检测目标的展示名；未知目标回退到工具标识。 */
 export function getNetworkCheckToolLabel(
   locale: AppLocale,
   tool: NetworkCheckTarget['tool'],

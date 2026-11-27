@@ -1,5 +1,13 @@
 /**
- * 实现 Python 在各平台上的安装、清理与回滚策略。
+ * Python 安装插件（python.org 原生安装器 + Miniconda）。
+ *
+ * macOS 原生流使用官方 .pkg，但只选择 PythonFramework/PythonInstallPip 组件，
+ * 安装后配置证书信任并保留卸载所需 receipt/安装器；Windows 原生流使用完整
+ * 当前用户安装器，保留 `.envsetup-uninstall.exe`。Conda 流下载 Miniconda，
+ * 静默安装后安装/切换到指定 Python 版本。
+ *
+ * 原生安装具有“系统登记”语义：若目标已完整安装且版本匹配，插件直接复用，
+ * 不重新执行安装器，避免破坏用户现有 Python。
  */
 
 import { dirname, win32 } from 'node:path'
@@ -35,18 +43,22 @@ import {
 const PYTHON_FTP_BASE_URL = 'https://www.python.org/ftp/python'
 const MINICONDA_BASE_URL = 'https://repo.anaconda.com/miniconda'
 
+/** 当前语言文案。 */
 function translate(locale: AppLocale, text: { 'zh-CN': string; en: string }): string {
   return text[locale]
 }
 
+/** POSIX 单引号转义。 */
 function quoteShell(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** PowerShell 双引号转义。 */
 function quotePowerShell(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
 }
 
+/** 按工具和可选文件名定位下载缓存；Conda 同工具只包含一个安装器。 */
 function resolveDownloadedArtifactPath(
   resolvedDownloads: DownloadResolvedArtifact[] | undefined,
   tool: DownloadArtifact['tool'],
@@ -60,19 +72,23 @@ function resolveDownloadedArtifactPath(
   return matchingDownloads.find((item) => item.artifact.fileName === fileName)?.localPath
 }
 
+/** 记录阶段耗时。 */
 function appendPhaseLog(logs: string[], phase: string, startedAt: number, detail?: string): void {
   const suffix = detail ? ` ${detail}` : ''
   logs.push(`phase=${phase} durationMs=${Date.now() - startedAt}${suffix}`)
 }
 
+/** Python macOS 通用安装器架构名。 */
 function resolvePythonArch(): string {
   return process.arch === 'x64' ? 'x86_64' : 'arm64'
 }
 
+/** 官方 Windows 安装器文件名固定为 amd64.exe。 */
 function buildPythonWindowsInstallerUrl(input: PythonPluginParams): string {
   return `${PYTHON_FTP_BASE_URL}/${input.pythonVersion}/python-${input.pythonVersion}-amd64.exe`
 }
 
+/** Miniconda 的“latest”安装器按平台/架构选择，版本由安装器自身决定。 */
 function buildMinicondaUrl(input: PythonPluginParams): string {
   if (input.platform === 'darwin') {
     const arch = resolvePythonArch()
@@ -81,6 +97,13 @@ function buildMinicondaUrl(input: PythonPluginParams): string {
   return `${MINICONDA_BASE_URL}/Miniconda3-latest-Windows-x86_64.exe`
 }
 
+/**
+ * 生成 Python 下载计划。
+ *
+ * `python`/`pkg` 使用 python.org 安装器；`conda` 只需 Miniconda。
+ * 原生安装器没有稳定公开 checksum 列表，因此依赖 HTTPS 官方源和安装器自身签名，
+ * 下载主机仍受统一白名单保护。
+ */
 function buildDownloadPlan(input: PythonPluginParams): DownloadArtifact[] {
   if (input.pythonManager === 'python') {
     if (input.platform === 'darwin') {
@@ -137,6 +160,7 @@ function buildDownloadPlan(input: PythonPluginParams): DownloadArtifact[] {
   ]
 }
 
+/** 供网络预检复用的下载计划入口。 */
 export function planPythonDownloads(input: PluginExecutionInput): DownloadArtifact[] {
   const params = toPythonParams(input)
   const downloads = buildDownloadPlan(params)
@@ -144,10 +168,12 @@ export function planPythonDownloads(input: PluginExecutionInput): DownloadArtifa
   return downloads
 }
 
+/** 校验所有计划下载的主机和 checksum 来源，预检与安装使用同一安全规则。 */
 function assertOfficialDownloadPlan(downloads: DownloadArtifact[]): void {
   validateOfficialDownloads(downloads)
 }
 
+/** 校验管理器/版本/路径/平台；pkg 明确限制在 macOS。 */
 function toPythonParams(input: PluginExecutionInput): PythonPluginParams {
   const locale = input.locale ?? DEFAULT_LOCALE
 
@@ -220,10 +246,17 @@ function toPythonParams(input: PluginExecutionInput): PythonPluginParams {
   }
 }
 
+/** 官方 macOS 安装器 URL；Python 3.13 等版本仍发布 macos11.pkg 通用包。 */
 function buildPythonPkgUrl(input: PythonPluginParams): string {
   return `${PYTHON_FTP_BASE_URL}/${input.pythonVersion}/python-${input.pythonVersion}-macos11.pkg`
 }
 
+/**
+ * macOS 原生安装命令。
+ *
+ * 安装器必须使用事先生成的 choices plist 只装框架和 pip；安装后立即配置
+ * 证书信任并检查 pip。命令会在 runCommands 中被提升权限执行。
+ */
 function buildDarwinPkgCommands(
   input: PythonPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -243,6 +276,12 @@ function buildDarwinPkgCommands(
   ]
 }
 
+/**
+ * macOS Conda 安装命令。
+ *
+ * Miniconda 静默安装到 `-p` 目标；base 环境直接安装/更新 Python，
+ * 命名环境则创建独立 env，最终用 conda run 验证版本。
+ */
 function buildDarwinCondaCommands(
   input: PythonPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -285,6 +324,12 @@ function buildDarwinCondaCommands(
   return commands
 }
 
+/**
+ * Windows 原生安装命令。
+ *
+ * 安装完成后把安装器复制为 `.envsetup-uninstall.exe`，既作为所有权标记，
+ * 也确保回滚时不必重新联网寻找“恰好版本”的卸载器。
+ */
 function buildWindowsStandaloneCommands(
   input: PythonPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -305,6 +350,12 @@ function buildWindowsStandaloneCommands(
   ]
 }
 
+/**
+ * Windows Conda 安装命令。
+ *
+ * 安装器 `/D` 必须放在最后且路径需绝对；安装后按 Scripts/condabin 多个
+ * 候选定位 conda，兼容不同 Miniconda 版本。
+ */
 function buildWindowsCondaCommands(
   input: PythonPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -358,6 +409,7 @@ function buildWindowsCondaCommands(
   return commands
 }
 
+/** 按平台/管理器组合选择命令构建器。 */
 export function buildInstallCommands(
   input: PythonPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -374,6 +426,12 @@ export function buildInstallCommands(
     : buildWindowsStandaloneCommands(input, resolvedDownloads)
 }
 
+/**
+ * 验证命令。
+ *
+ * 除版本和 pip 外，还执行 pythonDevelopmentCheck：创建 venv、构建并离线安装
+ * 最小 wheel、导入 ssl/sqlite3/ctypes，覆盖“解释器能运行但开发环境不完整”的情况。
+ */
 function buildVerifyCommands(input: PythonPluginParams): string[] {
   const paths = resolvePythonInstallPaths(input)
   const root = input.pythonManager === 'conda' ? paths.condaEnvDir : paths.standalonePythonDir
@@ -393,6 +451,12 @@ function buildVerifyCommands(input: PythonPluginParams): string[] {
   ]
 }
 
+/**
+ * 逐条执行 Python 安装/验证命令。
+ *
+ * macOS 原生安装器命令和证书配置命令需要管理员权限；其他命令普通执行。
+ * 这与“安装目录属于系统框架”有关，不是所有 Python 操作都提权。
+ */
 async function runCommands(
   commands: string[],
   platform: PythonPluginParams['platform'],
@@ -463,6 +527,7 @@ async function runCommands(
 
 const pythonEnvPlugin = {
   async install(input: PluginExecutionInput): Promise<PluginInstallResult> {
+    // 原生安装会登记系统组件；先读取基线，重试时沿用首次“是否已存在”的判断。
     const params = toPythonParams(input)
     const installPaths = resolvePythonInstallPaths(params)
     const downloads = buildDownloadPlan(params)
@@ -495,6 +560,7 @@ const pythonEnvPlugin = {
       : {}
     let rollbackCommands = input.previousInstallResult?.rollbackCommands ?? []
     if (reused) {
+      // 完整且版本正确的现有安装直接复用，既不下载也不重装。
       commands = []
       logs.push('Reusing the existing complete Python installation.')
     }
@@ -521,6 +587,7 @@ const pythonEnvPlugin = {
       const execute = async (choicesPath?: string, receipts: string[] = []) => {
         commands = buildInstallCommands(params, resolvedDownloads, choicesPath)
         if (native && !existedBefore)
+          // 只有本任务新建的安装才生成卸载命令；复用用户现有 Python 时保持空数组。
           rollbackCommands =
             params.platform === 'win32'
               ? [
@@ -541,12 +608,14 @@ const pythonEnvPlugin = {
         const commandStartedAt = Date.now()
         logs.push(...(await runCommands(commands, params.platform, input.onProgress, input.signal)))
         if (native && !existedBefore)
+          // 写入 receipt 与安装器副本，后续清理/回滚依赖这些系统登记。
           await writeNativePythonOwnership(
             params,
             receipts,
             resolveDownloadedArtifactPath(resolvedDownloads, 'python'),
           )
         if (native && params.platform === 'win32' && !existedBefore)
+          // 安装器已在安装目录保存副本，后续回滚命令指向该副本。
           rollbackCommands = [
             windowsPythonUninstallCommand(
               `${installPaths.standalonePythonDir}\\.envsetup-uninstall.exe`,
@@ -556,6 +625,7 @@ const pythonEnvPlugin = {
         appendPhaseLog(logs, 'install_commands', commandStartedAt, `commands=${commands.length}`)
       }
       if (native && params.platform === 'darwin')
+        // 先解析 pkg 组件并生成最小 choices，再进入下载/执行步骤。
         await withMacPythonChoices(
           resolveDownloadedArtifactPath(resolvedDownloads, 'python')!,
           execute,
@@ -600,6 +670,7 @@ const pythonEnvPlugin = {
     assertOfficialDownloadPlan(downloads)
 
     if (params.dryRun) {
+      // dry-run 只列出计划；真实验证依赖安装后的系统状态。
       return {
         status: 'verified_success',
         checks:
@@ -625,6 +696,7 @@ const pythonEnvPlugin = {
     )
 
     return {
+      // 版本、pip 与开发环境检查全部成功后才到达此处。
       status: 'verified_success',
       checks: [
         ...(locale === 'zh-CN'

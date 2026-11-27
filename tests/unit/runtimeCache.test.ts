@@ -114,10 +114,7 @@ describe('createRuntimeCache', () => {
 
     it('re-loads after TTL expires', async () => {
       const cache = createRuntimeCache<string>()
-      const loader = vi
-        .fn()
-        .mockResolvedValueOnce('first')
-        .mockResolvedValueOnce('second')
+      const loader = vi.fn().mockResolvedValueOnce('first').mockResolvedValueOnce('second')
 
       await cache.getOrLoad('key', 1000, loader)
       expect(cache.get('key')).toBe('first')

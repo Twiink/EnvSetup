@@ -1,3 +1,8 @@
+/**
+ * 验证 MySQL/Redis/Memurai/Maven 验证输出中的版本解析。
+ *
+ * 覆盖 ANSI 颜色、不同产品前缀，以及“输出看似成功但没有版本号”的拒绝路径。
+ */
 import { describe, expect, it } from 'vitest'
 import { readInstalledVersion } from '../../src/main/core/installedVersion'
 

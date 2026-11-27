@@ -1,3 +1,9 @@
+/**
+ * 验证 Homebrew/Scoop 安装的包所有权基线。
+ *
+ * 已有包不能被任务回滚卸载；重试期间基线保持不变；任务外删除基线包要明确
+ * 失败，避免生成指向错误版本的卸载命令。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { executePlatformCommand } from '../../src/main/core/elevation'
 import { downloadArtifacts } from '../../src/main/core/download'

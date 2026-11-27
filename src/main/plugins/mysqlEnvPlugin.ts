@@ -1,5 +1,9 @@
 /**
- * 实现 MySQL 在各平台上的一键安装与校验策略。
+ * MySQL 安装插件（官方归档/包管理器 + 本地服务初始化）。
+ *
+ * 工具安装完成后，若模板提供 dataDir/port，则交给 databaseService 初始化
+ * 数据目录、生成随机 root 凭据、启动并验证 `SELECT 1`。数据库进程独立于
+ * Electron 运行；插件返回值中的 paths/context 供快照、回滚和服务面板使用。
  */
 
 import { buildMysqlEnvChanges, resolveMysqlInstallPaths } from '../core/platform'
@@ -33,18 +37,22 @@ const MYSQL_WINDOWS_ARCHIVE_BASE_URL = 'https://dev.mysql.com/get/Downloads'
 const HOMEBREW_INSTALL_URL = 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
 const SCOOP_INSTALL_URL = 'https://get.scoop.sh'
 
+/** 当前语言文案。 */
 function translate(locale: AppLocale, text: { 'zh-CN': string; en: string }): string {
   return text[locale]
 }
 
+/** POSIX 单引号转义。 */
 function quoteShell(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** PowerShell 双引号转义。 */
 function quotePowerShell(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
 }
 
+/** 按工具查找下载缓存。 */
 function resolveDownloadedArtifactPath(
   resolvedDownloads: DownloadResolvedArtifact[] | undefined,
   tool: DownloadArtifact['tool'],
@@ -52,35 +60,48 @@ function resolveDownloadedArtifactPath(
   return resolvedDownloads?.find((item) => item.artifact.tool === tool)?.localPath
 }
 
+/** 记录阶段耗时。 */
 function appendPhaseLog(logs: string[], phase: string, startedAt: number, detail?: string): void {
   const suffix = detail ? ` ${detail}` : ''
   logs.push(`phase=${phase} durationMs=${Date.now() - startedAt}${suffix}`)
 }
 
+/** 未指定补丁版本时使用内置 LTS 首项。 */
 function resolveSelectedMysqlVersion(input: MysqlPluginParams): string {
   return input.mysqlVersion ?? DEFAULT_MYSQL_LTS_VERSIONS[0]
 }
 
+/** Homebrew 公式只按主次版本系列区分 MySQL。 */
 function resolveMysqlSeries(version: string): string {
   return version.split('.').slice(0, 2).join('.')
 }
 
+/** macOS 使用 `mysql@8.4` 形式的版本化公式。 */
 function resolveMysqlHomebrewFormula(input: MysqlPluginParams): string {
   return `mysql@${resolveMysqlSeries(resolveSelectedMysqlVersion(input))}`
 }
 
+/** Windows Scoop 仓库使用完整补丁版本作为包名。 */
 function resolveMysqlScoopPackage(input: MysqlPluginParams): string {
   return `mysql@${resolveSelectedMysqlVersion(input)}`
 }
 
+/** 兼容 brew 不在 PATH 的标准前缀查找。 */
 function buildResolveHomebrewCommand(): string {
   return 'BREW_BIN="$(command -v brew || true)"; if [ -z "$BREW_BIN" ]; then for CANDIDATE in /opt/homebrew/bin/brew /usr/local/bin/brew; do if [ -x "$CANDIDATE" ]; then BREW_BIN="$CANDIDATE"; break; fi; done; fi'
 }
 
+/** 定位 Scoop 并推导 `$env:SCOOP`。 */
 function buildResolveScoopCommand(): string {
   return "$scoop = $null; $candidate = Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd'; if (Test-Path $candidate) { $scoop = $candidate }; if (-not $scoop) { $scoop = Get-Command 'scoop.cmd' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if (-not $scoop) { $scoop = Get-Command 'scoop' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if ($scoop -and -not $env:SCOOP) { $env:SCOOP = Split-Path (Split-Path $scoop -Parent) -Parent }"
 }
 
+/**
+ * 官方 MySQL 归档文件名。
+ *
+ * macOS 当前归档标记为 macos15 并区分 x86_64/arm64；Windows noinstall 为
+ * winx64 zip。文件名与 URL 必须严格对应官方 CDN 的真实路径。
+ */
 function buildDirectArchiveFileName(input: MysqlPluginParams): string {
   const selectedVersion = resolveSelectedMysqlVersion(input)
 
@@ -92,6 +113,7 @@ function buildDirectArchiveFileName(input: MysqlPluginParams): string {
   return `mysql-${selectedVersion}-macos15-${arch}.tar.gz`
 }
 
+/** 按主次版本目录拼接官方归档 URL。 */
 function buildDirectArchiveUrl(input: MysqlPluginParams): string {
   const mysqlSeries = resolveMysqlSeries(resolveSelectedMysqlVersion(input))
   const baseUrl =
@@ -102,10 +124,16 @@ function buildDirectArchiveUrl(input: MysqlPluginParams): string {
   return `${baseUrl}/${buildDirectArchiveFileName(input)}`
 }
 
+/** 从归档文件名去掉扩展名，得到官方压缩包展开后的目录名。 */
 function buildDirectExtractedDirName(input: MysqlPluginParams): string {
   return buildDirectArchiveFileName(input).replace(/\.tar\.gz$|\.zip$/u, '')
 }
 
+/**
+ * 生成 MySQL 下载计划。
+ *
+ * 直装流下载官方归档；包管理器流下载 Homebrew/Scoop bootstrap 脚本。
+ */
 function buildDownloadPlan(input: MysqlPluginParams): DownloadArtifact[] {
   if (input.mysqlManager === 'mysql') {
     return [
@@ -144,6 +172,7 @@ function buildDownloadPlan(input: MysqlPluginParams): DownloadArtifact[] {
   ]
 }
 
+/** 供网络预检复用的下载计划入口。 */
 export function planMysqlDownloads(input: PluginExecutionInput): DownloadArtifact[] {
   const params = toMysqlParams(input)
   const downloads = buildDownloadPlan(params)
@@ -151,6 +180,7 @@ export function planMysqlDownloads(input: PluginExecutionInput): DownloadArtifac
   return downloads
 }
 
+/** 校验 MySQL 管理器/路径/平台，并保留版本、回调、缓存目录。 */
 function toMysqlParams(input: PluginExecutionInput): MysqlPluginParams {
   const locale = input.locale ?? DEFAULT_LOCALE
 
@@ -202,6 +232,12 @@ function toMysqlParams(input: PluginExecutionInput): MysqlPluginParams {
   }
 }
 
+/**
+ * macOS 直装命令。
+ *
+ * 解压官方 tar.gz 并移动为稳定目录；只修改用户安装根中的 MySQL 文件，
+ * 不注册系统服务，服务初始化由 databaseInstall 负责。
+ */
 function buildDarwinDirectCommands(
   input: MysqlPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -222,6 +258,7 @@ function buildDarwinDirectCommands(
   ]
 }
 
+/** macOS Homebrew 安装命令；已安装同系列公式时不重复升级。 */
 function buildDarwinPackageCommands(
   input: MysqlPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -237,6 +274,7 @@ function buildDarwinPackageCommands(
   ]
 }
 
+/** Windows 直装命令；解压 noinstall zip 并移动到版本化目录。 */
 function buildWin32DirectCommands(
   input: MysqlPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -257,6 +295,7 @@ function buildWin32DirectCommands(
   ]
 }
 
+/** Windows Scoop 安装命令；Scoop 缺失时执行官方 bootstrap。 */
 function buildWin32PackageCommands(
   input: MysqlPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -272,6 +311,7 @@ function buildWin32PackageCommands(
   ]
 }
 
+/** 按管理器/平台选择安装命令。 */
 function buildInstallCommands(
   input: MysqlPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -287,6 +327,7 @@ function buildInstallCommands(
     : buildDarwinPackageCommands(input, resolvedDownloads)
 }
 
+/** macOS 验证命令：直装走固定 bin，Homebrew 走公式前缀。 */
 function buildDarwinVerifyCommands(input: MysqlPluginParams): string[] {
   const installPaths = resolveMysqlInstallPaths(input)
 
@@ -302,6 +343,7 @@ function buildDarwinVerifyCommands(input: MysqlPluginParams): string[] {
   ]
 }
 
+/** Windows 验证命令：直装走固定 bin，Scoop 走 shim 候选。 */
 function buildWin32VerifyCommands(input: MysqlPluginParams): string[] {
   const installPaths = resolveMysqlInstallPaths(input)
 
@@ -316,12 +358,18 @@ function buildWin32VerifyCommands(input: MysqlPluginParams): string[] {
   ]
 }
 
+/** 按平台选择 MySQL 客户端版本验证命令。 */
 function buildVerifyCommands(input: MysqlPluginParams): string[] {
   return input.platform === 'win32'
     ? buildWin32VerifyCommands(input)
     : buildDarwinVerifyCommands(input)
 }
 
+/**
+ * 生成 MySQL 插件级回滚命令。
+ *
+ * 直装流依赖快照协调目录；包管理器流卸载公式/包并清理 MySQL shim。
+ */
 function buildRollbackCommands(input: MysqlPluginParams): string[] {
   if (input.mysqlManager === 'mysql') {
     return []
@@ -339,6 +387,7 @@ function buildRollbackCommands(input: MysqlPluginParams): string[] {
   ]
 }
 
+/** 逐条执行 MySQL 安装/验证命令，失败时保留完整输出。 */
 async function runCommands(
   commands: string[],
   platform: MysqlPluginParams['platform'],
@@ -408,6 +457,7 @@ async function runCommands(
 
 const mysqlEnvPlugin = {
   async install(input: PluginExecutionInput): Promise<PluginInstallResult> {
+    // 先安装客户端/服务端文件，再由数据库服务层初始化数据目录并启动。
     const params = toMysqlParams(input)
     const installPaths = resolveMysqlInstallPaths(params)
     const downloads = buildDownloadPlan(params)
@@ -473,6 +523,7 @@ const mysqlEnvPlugin = {
         },
         'mysql',
       )
+      // 初始化后立即做真实连接验证；失败会阻止任务报告成功。
       if (service) logs.push(...(await verifyDatabaseService(service, input.signal)))
     }
 
@@ -518,6 +569,7 @@ const mysqlEnvPlugin = {
     validateOfficialDownloads(downloads)
 
     if (params.dryRun) {
+      // dry-run 未初始化数据库，验证只报告计划。
       return {
         status: 'verified_success',
         checks:
@@ -537,6 +589,7 @@ const mysqlEnvPlugin = {
 
     const servicePaths = databaseServicePaths(input, 'mysql')
     if (servicePaths) {
+      // 有数据目录时，验证必须针对运行中的受管数据库，而非仅检查 mysql --version。
       const service = await readDatabaseService(servicePaths.dataDir)
       if (!service) throw new Error('Database service was not initialized.')
       return {

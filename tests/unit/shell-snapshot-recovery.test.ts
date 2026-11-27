@@ -1,3 +1,9 @@
+/**
+ * 验证 shell profile 快照与恢复的完整性。
+ *
+ * 覆盖内容/权限恢复、快照时不存在但后来创建的 profile，以及保留用户后续
+ * 添加内容、只删除 EnvSetup 托管块的行为。
+ */
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'

@@ -1,5 +1,9 @@
 /**
- * 暴露给渲染层使用的安全 preload 桥接接口。
+ * 渲染层与主进程之间的最小桥接面。
+ *
+ * 不暴露 ipcRenderer 本身，只暴露经过类型约束的业务方法；渲染层无法执行
+ * 任意 IPC 通道。任务进度使用单一订阅槽：重复 onTaskProgress 会替换回调，
+ * 而不是叠加监听器，避免热重载或组件重复挂载造成事件风暴。
  */
 
 import { contextBridge, ipcRenderer } from 'electron'
@@ -51,6 +55,7 @@ const api: EnvSetupApi = {
   onTaskProgress: (callback) => {
     taskProgressListener = callback
     if (!taskProgressBridgeRegistered) {
+      // 底层 channel 只注册一次；后续订阅仅替换回调引用。
       ipcRenderer.on('task:progress', (_event, data: TaskProgressEvent) => {
         taskProgressListener?.(data)
       })
@@ -58,6 +63,7 @@ const api: EnvSetupApi = {
     }
   },
   removeTaskProgressListener: () => {
+    // removeAllListeners 清理本通道，防止页面卸载后仍向已销毁组件推送。
     taskProgressListener = undefined
     ipcRenderer.removeAllListeners('task:progress')
     taskProgressBridgeRegistered = false

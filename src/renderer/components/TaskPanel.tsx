@@ -1,5 +1,14 @@
 /**
- * 展示任务进度、日志和执行控制。
+ * 展示安装任务的任务级状态、插件状态、命令计划和实时日志。
+ *
+ * 数据来源分为两层：
+ * - `task` 是主进程持久化的任务快照，负责插件顺序、最终结果和可重试目标；
+ * - `progressEvents` 是执行期间推送的短事件流，负责命令序号、输出和运行中日志。
+ *
+ * 渲染层不自行推导任务是否完成：按钮是否可用、失败插件能否重试、环境变更能否
+ * 应用，都以任务快照中的状态为准。进度事件按 `pluginId` 聚合，运行中把持久化
+ * 日志与尚未写入任务文件的实时输出拼接，任务结束后只展示持久化日志，避免刷新
+ * 后重复追加。
  */
 
 import { useMemo, useState } from 'react'
@@ -8,11 +17,17 @@ import type { InstallTask, TaskProgressEvent } from '../../main/core/contracts'
 import type { AppLocale } from '../../shared/locale'
 import { getPluginStatusLabel, getPluginSummary, getTaskStatusLabel, getUiText } from '../copy'
 
+/** 任务面板的持久化任务、实时事件和控制回调。 */
 type TaskPanelProps = {
+  /** 界面语言，用于状态和按钮文案。 */
   locale: AppLocale
+  /** 当前选中任务；为空时展示空状态。 */
   task?: InstallTask
+  /** 主进程通过事件通道推送的增量日志，顺序保持到达顺序。 */
   progressEvents: TaskProgressEvent[]
+  /** 任务级操作正在等待 IPC 返回时禁用所有控制。 */
   busy?: boolean
+  /** 模板参数是否有效；创建任务前由父组件完成校验。 */
   canCreate: boolean
   onCreateTask: () => void
   onStartTask: () => void
@@ -21,6 +36,7 @@ type TaskPanelProps = {
   onApplyEnvChanges: (pluginId: string) => void
 }
 
+/** 将插件执行状态映射为低饱和度的语义色，失败/成功/运行中一眼可辨。 */
 function getPluginStatusStyles(status: InstallTask['plugins'][number]['status']) {
   if (status === 'failed') {
     return {
@@ -49,6 +65,12 @@ function getPluginStatusStyles(status: InstallTask['plugins'][number]['status'])
   }
 }
 
+/**
+ * 任务面板。
+ *
+ * 组件只负责展示和转发操作意图，不在此处启动、取消或重试插件；这些动作都由
+ * `App` 协调主进程完成。这样可以保证同一个任务状态只有主进程一个权威来源。
+ */
 export function TaskPanel({
   locale,
   task,
@@ -61,8 +83,10 @@ export function TaskPanel({
   onCancelTask,
   onApplyEnvChanges,
 }: TaskPanelProps) {
+  // 日志折叠状态按插件分别保存；默认展开（键不存在等价于 true）。
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({})
 
+  // 事件流按插件分组一次，后续每个插件的“最近命令”和日志拼接都复用该索引。
   const pluginProgressMap = useMemo(() => {
     const map = new Map<string, TaskProgressEvent[]>()
 
@@ -75,6 +99,7 @@ export function TaskPanel({
     return map
   }, [progressEvents])
 
+  // 当前值为 undefined 时也视为展开；点击后写入显式布尔值以记住本次会话的选择。
   function toggleLog(pluginId: string) {
     setExpandedLogs((current) => ({
       ...current,
@@ -92,6 +117,7 @@ export function TaskPanel({
         boxShadow: '0 4px 16px rgba(169, 132, 103, 0.04)',
       }}
     >
+      {/* 控制区：创建、启动和取消按钮是否可用，完全由任务状态与父级 busy 决定。 */}
       <header
         style={{
           display: 'flex',
@@ -173,6 +199,7 @@ export function TaskPanel({
       <div style={{ display: 'grid', gap: '1rem' }}>
         {task ? (
           <>
+            {/* 任务状态徽标来自持久化任务，不能用进度事件比例反推完成状态。 */}
             <div
               style={{
                 display: 'flex',
@@ -209,7 +236,10 @@ export function TaskPanel({
               }}
             >
               {task.plugins.map((plugin) => {
+                // 只读取当前插件的事件，避免多个插件输出时把日志混在一起。
                 const pluginEvents = pluginProgressMap.get(plugin.pluginId) ?? []
+
+                // 最近一条命令事件用于“第 n / 总数”进度；后续事件可能只有输出。
                 const latestProgress = [...pluginEvents]
                   .reverse()
                   .find(
@@ -218,6 +248,8 @@ export function TaskPanel({
                       event.type === 'command_done' ||
                       event.type === 'command_error',
                   )
+
+                // 把实时事件转为终端行：命令开始补 `$`，命令错误且无输出时补错误正文。
                 const liveLogs = pluginEvents.flatMap((event) => {
                   const lines = []
                   if (event.type === 'command_start') {
@@ -231,6 +263,9 @@ export function TaskPanel({
                   }
                   return lines.filter(Boolean)
                 })
+
+                // 运行中任务的实时输出可能尚未写回任务快照，所以需要与持久化日志拼接；
+                // 结束后只使用 plugin.logs，避免同一行在重新渲染时被重复追加。
                 const allLogs =
                   plugin.status === 'running' ? [...plugin.logs, ...liveLogs] : plugin.logs
                 const isLogExpanded = expandedLogs[plugin.pluginId] ?? true
@@ -306,6 +341,7 @@ export function TaskPanel({
                       </div>
                     </div>
 
+                    {/* 命令进度只在事件同时提供序号和总数时显示，部分事件不参与计数。 */}
                     {latestProgress?.commandIndex && latestProgress.commandTotal ? (
                       <div
                         style={{
@@ -324,6 +360,8 @@ export function TaskPanel({
                       </div>
                     ) : null}
 
+                    {/* 结果区把摘要、校验、下载、命令计划和环境变更拆成可扫读的小块；
+                        内容全部来自主进程返回，前端不补写未实际执行的命令。 */}
                     {plugin.lastResult ? (
                       <div
                         style={{
@@ -421,6 +459,7 @@ export function TaskPanel({
                       </div>
                     ) : null}
 
+                    {/* 日志可能很长，默认展开但允许按插件收起，避免多插件同时挤占页面。 */}
                     {allLogs.length > 0 ? (
                       <div style={{ marginTop: '1rem' }}>
                         <div

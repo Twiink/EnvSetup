@@ -1,4 +1,17 @@
-/** 启动用户级开发数据库，验证连接，并在快照/清理前安全停止自己管理的进程。 */
+/**
+ * 用户级 MySQL/Redis 服务的生命周期管理。
+ *
+ * 数据库安装与普通 CLI 工具不同：需要初始化数据目录、生成凭据、启动后台进程、
+ * 验证连接、登记登录自启，并在快照/清理前停止自己启动的进程。所有状态写入
+ * 数据目录中的 `.envsetup-service.json`，该文件既用于服务面板，也用于回滚时
+ * 判断“这个目录确实由 EnvSetup 创建”。
+ *
+ * 安全边界：
+ * - 只监听 127.0.0.1，端口限制在 1024-65535；
+ * - 只停止状态文件/pid 文件指向的进程，绝不按端口或进程名批量结束；
+ * - 非空但无所有权数据目录的目录拒绝初始化，避免覆盖用户数据库；
+ * - 凭据和配置以 0600 写入，Windows 通过 ACL 仅授予当前用户。
+ */
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { access, chmod, mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
@@ -9,7 +22,10 @@ import type { PluginExecutionInput } from './contracts'
 import { execFileAsync } from './exec'
 import { configureDatabaseAutostart, isDatabaseAutostartRegistered } from './databaseAutostart'
 
+/** 当前支持的受管数据库类型。 */
 export type DatabaseTool = 'mysql' | 'redis'
+
+/** 数据目录中 `.envsetup-service.json` 的持久化结构。 */
 export type DatabaseService = {
   tool: DatabaseTool
   dataDir: string
@@ -25,7 +41,9 @@ export type DatabaseService = {
 const STATE_FILE = '.envsetup-service.json'
 const spawnedProcesses = new Map<number, ReturnType<typeof spawn>>()
 
+/** 判断 PID 是否仍对应运行中的进程；优先使用本进程 spawn 的子进程句柄。 */
 function processIsRunning(pid?: number): boolean {
+  // 优先检查本进程 spawn 的子进程，避免 PID 被系统复用时误判。
   if (!pid) return false
   const child = spawnedProcesses.get(pid)
   if (child) return child.exitCode === null && child.signalCode === null
@@ -37,10 +55,17 @@ function processIsRunning(pid?: number): boolean {
   }
 }
 
+/**
+ * 从插件参数中解析数据库数据目录和端口。
+ *
+ * 未提供 dataDir 时返回 undefined，兼容旧插件“只装客户端”的行为；提供时
+ * 必须是平台绝对路径，端口限制在非特权区间并拒绝命令拼接字符。
+ */
 export function databaseServicePaths(
   input: PluginExecutionInput,
   tool: DatabaseTool,
 ): { dataDir: string; port: number } | undefined {
+  // dataDir 缺失表示插件被直接调用（兼容旧行为）；只有显式提供时才要求绝对路径。
   if (typeof input.dataDir !== 'string' || !input.dataDir.trim()) return undefined
   const port = Number(input.port ?? (tool === 'mysql' ? 3306 : 6379))
   const path = input.platform === 'win32' ? win32 : posix
@@ -51,7 +76,9 @@ export function databaseServicePaths(
   return { dataDir: path.resolve(input.dataDir), port }
 }
 
+/** 在 127.0.0.1 上试绑定端口并立即释放，用来确认该端口确实空闲。 */
 export async function assertDatabasePortAvailable(port: number): Promise<void> {
+  // 绑定到 loopback 再立即关闭，既验证端口空闲，也确认监听地址一致。
   await new Promise<void>((resolvePromise, reject) => {
     const server = createServer()
     server.once('error', () =>
@@ -63,6 +90,7 @@ export async function assertDatabasePortAvailable(port: number): Promise<void> {
   })
 }
 
+/** 通用的文件存在检查；权限等异常也按“不可用”处理，不参与后续启动判断。 */
 async function exists(path: string): Promise<boolean> {
   try {
     await access(path)
@@ -72,9 +100,17 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * 读取并严格校验数据库服务状态文件。
+ *
+ * 状态文件可被用户修改，因此路径、可执行文件名、配置文件名和端口都会重新
+ * 验证；文件不存在表示目录未由 EnvSetup 初始化，其他损坏情况直接抛错。
+ */
 export async function readDatabaseService(dataDir: string): Promise<DatabaseService | undefined> {
   try {
     const state = JSON.parse(await readFile(join(dataDir, STATE_FILE), 'utf8')) as DatabaseService
+    // 状态文件可能被用户修改；所有路径、端口、可执行文件名都重新校验，
+    // 防止渲染层借数据库面板执行任意程序或写任意配置。
     if (
       !['mysql', 'redis'].includes(state.tool) ||
       resolve(state.dataDir) !== resolve(dataDir) ||
@@ -106,11 +142,13 @@ export async function readDatabaseService(dataDir: string): Promise<DatabaseServ
   }
 }
 
+/** 开启/关闭登录自启，并在状态文件写入失败时回滚系统自启注册。 */
 export async function setDatabaseAutostart(
   service: DatabaseService,
   enabled: boolean,
 ): Promise<void> {
   const previous = Boolean(service.autoStart)
+  // 先注册自启，再更新状态文件；状态写入失败时回滚自启注册，保持两者一致。
   await configureDatabaseAutostart(service, enabled)
   try {
     await writeFile(
@@ -125,6 +163,7 @@ export async function setDatabaseAutostart(
   }
 }
 
+/** 数据库面板使用的只读状态快照。 */
 export type DatabaseStatus = {
   tool: DatabaseTool
   dataDir: string
@@ -135,17 +174,27 @@ export type DatabaseStatus = {
   detail?: string
 }
 
+/**
+ * 生成安全的本地连接命令。
+ *
+ * MySQL 通过受保护的 `client.cnf` 传递凭据，不把密码放进命令行；Redis
+ * 只连接回环地址并指定端口。
+ */
 export function databaseConnectionCommand(service: DatabaseService): string {
   const quote = (value: string) =>
     process.platform === 'win32'
       ? `'${value.replace(/'/g, "''")}'`
       : `'${value.replace(/'/g, `'\\''`)}'`
   const command = `${process.platform === 'win32' ? '& ' : ''}${quote(service.clientPath)}`
+  // MySQL 使用受保护的 client.cnf，不把密码放进命令行；Redis 无密码，仅指定端口。
   return service.tool === 'mysql'
     ? `${command} ${quote(`--defaults-file=${service.clientConfigPath}`)}`
     : `${command} -h 127.0.0.1 -p ${service.port}`
 }
 
+/**
+ * 读取服务状态：已安装但验证失败时，再区分“已停止”和“端口被占用但不可用”。
+ */
 export async function getDatabaseStatus(
   tool: DatabaseTool,
   dataDir: string,
@@ -166,6 +215,7 @@ export async function getDatabaseStatus(
     status.state = 'running'
   } catch (error) {
     try {
+      // 端口仍被占用但不响应验证，说明可能是外部进程或残留进程，不能显示为“已停止”。
       await assertDatabasePortAvailable(service.port)
     } catch {
       status.state = 'unavailable'
@@ -175,6 +225,7 @@ export async function getDatabaseStatus(
   return status
 }
 
+/** 从一组数据目录中撤销数据库登录自启注册。 */
 export async function removeDatabaseAutostartsInPaths(paths: string[]): Promise<void> {
   for (const path of new Set(paths)) {
     const service = await readDatabaseService(path)
@@ -182,14 +233,23 @@ export async function removeDatabaseAutostartsInPaths(paths: string[]): Promise<
   }
 }
 
+/** 把配置路径转成带双引号的字面量，并拒绝换行和空字符注入。 */
 function quotedConfigPath(path: string): string {
+  // MySQL/Redis 配置都是按行解析的，换行/空字符会注入额外配置项。
   if (/[\r\n\0]/.test(path)) throw new Error('Invalid database path.')
   return `"${path.replace(/\\/g, '/').replace(/"/g, '\\"')}"`
 }
 
+/**
+ * 收紧数据库目录权限。
+ *
+ * Unix 使用 0700；Windows 关闭 ACL 继承，并只给当前用户 SID 完全控制，
+ * 防止同机其他用户读取生成的凭据。
+ */
 async function protectDirectory(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 })
   if (process.platform === 'win32') {
+    // 关闭继承并只授予当前用户 SID 完全控制，避免其他本地用户读取凭据。
     const { stdout } = await execFileAsync('whoami', ['/user', '/fo', 'csv', '/nh'])
     const sid = stdout.match(/S-1-\d+(?:-\d+)+/)?.[0]
     if (!sid) throw new Error('Unable to determine the current Windows user SID.')
@@ -197,11 +257,18 @@ async function protectDirectory(path: string): Promise<void> {
   } else await chmod(path, 0o700)
 }
 
+/**
+ * 连接并验证服务确实属于指定数据目录。
+ *
+ * 除可用性外还比较 MySQL `@@datadir` / Redis `CONFIG GET dir`，防止同端口
+ * 被另一个实例占用时误判为安装成功。
+ */
 export async function verifyDatabaseService(
   service: DatabaseService,
   signal?: AbortSignal,
 ): Promise<string[]> {
   if (service.tool === 'mysql') {
+    // 不仅确认能连接，还比较 @@datadir，防止同端口被另一个 MySQL 占用时误判成功。
     const { stdout } = await execFileAsync(
       service.clientPath,
       [
@@ -227,6 +294,7 @@ export async function verifyDatabaseService(
     { signal, timeout: 5_000 },
   )
   if (stdout.trim() !== 'PONG') throw new Error('Redis did not return PONG.')
+  // Redis 的 dir 配置必须指向本服务数据目录，避免连接到同端口的其他实例。
   const config = await execFileAsync(
     service.clientPath,
     ['-h', '127.0.0.1', '-p', String(service.port), '--raw', 'CONFIG', 'GET', 'dir'],
@@ -240,10 +308,13 @@ export async function verifyDatabaseService(
   ]
 }
 
+/** 通过客户端查询运行中数据库的版本，而不是读取安装文件版本。 */
 export async function readDatabaseVersion(
   service: DatabaseService,
   signal?: AbortSignal,
 ): Promise<string> {
+  // 通过客户端连接读取运行中版本，而不是执行文件 --version；
+  // 这样能确认版本属于实际响应的数据库进程。
   const args =
     service.tool === 'mysql'
       ? [
@@ -262,6 +333,12 @@ export async function readDatabaseVersion(
   return version
 }
 
+/**
+ * 启动数据库服务并等待其可连接。
+ *
+ * 子进程 detached + unref，应用退出后服务仍可运行；启动失败只终止本次
+ * spawn 的 PID，并在 MySQL `init-file` 成功后删除临时凭据脚本。
+ */
 export async function startDatabaseService(
   service: DatabaseService,
   signal?: AbortSignal,
@@ -269,6 +346,7 @@ export async function startDatabaseService(
   await assertDatabasePortAvailable(service.port)
   signal?.throwIfAborted()
   const initFile = join(service.dataDir, 'credentials', 'initialize.sql')
+  // MySQL 首次启动用 init-file 设置随机 root 密码；成功后立即删除该文件。
   const args =
     service.tool === 'mysql'
       ? [
@@ -280,6 +358,7 @@ export async function startDatabaseService(
   let child: ReturnType<typeof spawn>
   try {
     child = spawn(service.serverPath, args, {
+      // detached + unref：数据库应独立于应用进程；应用退出后服务继续运行。
       detached: true,
       windowsHide: true,
       stdio: ['ignore', log.fd, log.fd],
@@ -302,6 +381,7 @@ export async function startDatabaseService(
     let ready = false
     let readinessError = ''
     for (let attempt = 0; attempt < 60; attempt++) {
+      // 最多等待约 30 秒；每一轮都检查子进程是否提前退出，并保留最后一次错误。
       signal?.throwIfAborted()
       if (child.exitCode !== null || child.signalCode !== null)
         throw new Error(
@@ -336,6 +416,13 @@ export async function startDatabaseService(
   }
 }
 
+/**
+ * 初始化或复用用户级数据库实例。
+ *
+ * 复用前必须确认同一工具、端口和服务端路径；无所有权文件的非空目录拒绝
+ * 初始化，以免覆盖用户已有数据。MySQL 生成随机 root 密码和受保护客户端配置，
+ * Redis 使用 AOF 与 loopback 绑定。
+ */
 export async function provisionDatabaseService(options: {
   tool: DatabaseTool
   dataDir: string
@@ -362,6 +449,7 @@ export async function provisionDatabaseService(options: {
     return previous
   }
   if ((await exists(options.dataDir)) && (await readdir(options.dataDir)).length > 0)
+    // 无状态文件的非空目录可能是用户已有数据；宁可报错也不能初始化覆盖。
     throw new Error(
       'Database data directory is not empty; select an empty directory to preserve existing data.',
     )
@@ -402,6 +490,7 @@ export async function provisionDatabaseService(options: {
       { signal: options.signal, timeout: 120_000 },
     )
   } else {
+    // Redis 使用 AOF，重启后可恢复已确认的写操作；绑定 loopback 且启用保护模式。
     await mkdir(dataPath, { recursive: true, mode: 0o700 })
     await writeFile(
       service.configPath,
@@ -413,6 +502,11 @@ export async function provisionDatabaseService(options: {
   return service
 }
 
+/**
+ * 通过数据库协议正常关闭服务，并等待端口释放和进程退出。
+ *
+ * `preserveRunningState` 用于快照/清理前后保持“用户原本是否让它运行”的语义。
+ */
 export async function stopDatabaseService(
   service: DatabaseService,
   options: { preserveRunningState?: boolean } = {},
@@ -425,6 +519,7 @@ export async function stopDatabaseService(
       ? saved.pid
       : service.pid
   try {
+    // 优先使用数据库自身写出的 pid 文件；状态文件中的 pid 可能已过期。
     const currentPid = Number(
       (await readFile(join(service.dataDir, `${service.tool}.pid`), 'utf8')).trim(),
     )
@@ -436,6 +531,8 @@ export async function stopDatabaseService(
   try {
     await verifyDatabaseService(service)
   } catch {
+    // 连接不上时，如果端口已被占用或进程仍在运行，说明停止尚未完成；
+    // 只有端口释放且进程不存在时才认为已经停止。
     await assertDatabasePortAvailable(service.port)
     if (processIsRunning(pid))
       throw new Error('Database process is still stopping; preserve its files and retry shortly.')
@@ -462,6 +559,7 @@ export async function stopDatabaseService(
     )
   }
   for (let attempt = 0; attempt < 120; attempt++) {
+    // 最多等待约 30 秒，确保 InnoDB 等存储引擎完成刷盘后再报告成功。
     try {
       await assertDatabasePortAvailable(service.port)
       if (!processIsRunning(pid)) {
@@ -479,6 +577,7 @@ export async function stopDatabaseService(
   throw new Error('Database shutdown timed out; files have been preserved.')
 }
 
+/** 停止一组数据目录对应的服务；中途失败会恢复已停服务，避免半停状态。 */
 export async function stopDatabasesInPaths(paths: string[]): Promise<DatabaseService[]> {
   const stopped: DatabaseService[] = []
   try {
@@ -488,17 +587,20 @@ export async function stopDatabasesInPaths(paths: string[]): Promise<DatabaseSer
         stopped.push(service)
     }
   } catch (error) {
+    // 批量停止中途失败时，恢复已经停掉的服务，避免快照/清理流程留下半停状态。
     await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
     throw error
   }
   return stopped
 }
 
+/** 恢复之前因快照/清理而停止的服务，尊重用户主动停止的 `running=false`。 */
 export async function resumeDatabasesInPaths(paths: string[]): Promise<void> {
   for (const path of new Set(paths)) {
     const service = await readDatabaseService(path)
     if (!service) continue
     if (service.autoStart) await configureDatabaseAutostart(service, true)
+    // running=false 表示扫描前用户主动停止过，不能因为快照恢复而重新拉起。
     if (service.running === false) continue
     try {
       await verifyDatabaseService(service)

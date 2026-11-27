@@ -1,3 +1,9 @@
+/**
+ * 真实数据库服务生命周期集成测试。
+ *
+ * 默认跳过，设置 ENVSETUP_TEST_DATABASE_SERVICES=1 后使用临时数据目录和
+ * 随机端口验证初始化、连接、重启数据保留与停止；所有服务在 teardown 清理。
+ */
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'

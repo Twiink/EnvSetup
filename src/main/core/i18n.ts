@@ -1,5 +1,9 @@
 /**
- * 加载主进程使用的本地化文案。
+ * 主进程错误码对应的本地化预检文案。
+ *
+ * IPC 和预检层只传递稳定的 `ErrorCode`，展示文本在这里集中维护，
+ * 保证渲染层切换语言时不必重新执行检测，也避免同一错误在不同入口
+ * 出现不同描述。未登记的代码由 `getPrecheckMessage` 回退为错误码本身。
  */
 
 import type { ErrorCode } from './contracts'
@@ -41,6 +45,12 @@ const precheckMessages: Partial<Record<ErrorCode, LocalizedTextInput>> = {
   },
 }
 
+/**
+ * 返回错误码的可读文案。
+ *
+ * `resolveLocalizedText` 会依次尝试当前语言、默认中文和首个可用翻译；
+ * 找不到对应条目时返回错误码，便于诊断未覆盖的新错误类型。
+ */
 export function getPrecheckMessage(code: ErrorCode, locale: AppLocale): string {
   return resolveLocalizedText(precheckMessages[code], locale, code)
 }

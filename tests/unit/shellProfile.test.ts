@@ -75,9 +75,11 @@ describe('removeShellLines', () => {
   })
 
   it('removes a whole single-line conditional when it matches', async () => {
-    const content = ['export A=1', '[ -s "/opt/nvm/nvm.sh" ] && . "/opt/nvm/nvm.sh"', 'export B=2'].join(
-      '\n',
-    )
+    const content = [
+      'export A=1',
+      '[ -s "/opt/nvm/nvm.sh" ] && . "/opt/nvm/nvm.sh"',
+      'export B=2',
+    ].join('\n')
 
     expect(removeShellLines(content, (line) => line.includes('nvm.sh'))).toBe(
       ['export A=1', 'export B=2'].join('\n'),
@@ -100,12 +102,7 @@ describe('removeShellLines', () => {
   })
 
   it('does not treat keywords inside quotes or arguments as structure', async () => {
-    const content = [
-      'if true; then',
-      '  echo "fi" /opt/tool',
-      '  echo done',
-      'fi',
-    ].join('\n')
+    const content = ['if true; then', '  echo "fi" /opt/tool', '  echo done', 'fi'].join('\n')
 
     const result = removeShellLines(content, (line) => line.includes('/opt/tool'))
 
@@ -192,7 +189,9 @@ describe('toShellDoubleQuoted', () => {
   })
 
   it('expands a leading tilde through $HOME', () => {
-    expect(toShellDoubleQuoted('~/.envsetup-data/toolchain')).toBe('"$HOME/.envsetup-data/toolchain"')
+    expect(toShellDoubleQuoted('~/.envsetup-data/toolchain')).toBe(
+      '"$HOME/.envsetup-data/toolchain"',
+    )
     expect(toShellDoubleQuoted('~')).toBe('"$HOME"')
   })
 })

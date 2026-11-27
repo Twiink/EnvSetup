@@ -5,10 +5,21 @@ import { join } from 'node:path'
 import type { DatabaseService } from './databaseService'
 import { execFileAsync } from './exec'
 
+/**
+ * 数据库登录启动配置的生成与注册。
+ *
+ * macOS 使用当前用户的 LaunchAgent plist，Windows 使用当前用户登录计划任务；
+ * 两者都只启动本任务登记的数据目录和配置文件，不注册系统级服务。启动 ID 由
+ * 数据目录哈希生成，保证同一数据目录幂等、不同目录互不覆盖。
+ */
+
+/** 将任意路径安全嵌入 XML 文本节点和属性值。 */
 const xml = (value: string) =>
   value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+/** 将路径安全嵌入 PowerShell 单引号字符串。 */
 const ps = (value: string) => `'${value.replace(/'/g, "''")}'`
 
+/** 根据数据目录生成稳定且不暴露完整路径的启动项名称。 */
 export function databaseStartupId(service: DatabaseService): string {
   return `com.envsetup.${service.tool}.${createHash('sha256')
     .update(process.platform === 'win32' ? service.dataDir.toLowerCase() : service.dataDir)
@@ -16,10 +27,17 @@ export function databaseStartupId(service: DatabaseService): string {
     .slice(0, 16)}`
 }
 
+/** 返回服务端启动参数：MySQL 需要显式配置文件，Redis/Memurai 直接接收配置路径。 */
 export function databaseStartupArguments(service: DatabaseService): string[] {
   return [service.tool === 'mysql' ? `--defaults-file=${service.configPath}` : service.configPath]
 }
 
+/**
+ * 生成 macOS LaunchAgent plist。
+ *
+ * `RunAtLoad=true` 让用户登录后启动，`KeepAlive=false` 表示进程异常退出时
+ * 不自动拉起，尊重用户在服务面板中的显式停止操作。
+ */
 export function databaseLaunchAgent(service: DatabaseService): string {
   const args = [service.serverPath, ...databaseStartupArguments(service)]
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -34,6 +52,12 @@ export function databaseLaunchAgent(service: DatabaseService): string {
 </dict></plist>\n`
 }
 
+/**
+ * 生成 Windows 计划任务的注册/注销命令。
+ *
+ * 使用当前用户交互式令牌（Limited），因此数据库以普通权限运行；这与安装
+ * 阶段是否需要管理员权限无关，避免长期驻留高权限进程。
+ */
 export function windowsDatabaseStartupCommand(service: DatabaseService, enabled: boolean): string {
   const name = ps(databaseStartupId(service))
   if (!enabled)
@@ -52,6 +76,12 @@ export function windowsDatabaseStartupCommand(service: DatabaseService, enabled:
   ].join('; ')
 }
 
+/**
+ * 注册或撤销当前用户的数据库登录启动项。
+ *
+ * macOS 写 LaunchAgent plist，Windows 注册当前用户计划任务；其他平台仅在
+ * 尝试开启时抛错，关闭操作可安全忽略。
+ */
 export async function configureDatabaseAutostart(
   service: DatabaseService,
   enabled: boolean,
@@ -61,6 +91,7 @@ export async function configureDatabaseAutostart(
     const file = join(directory, `${databaseStartupId(service)}.plist`)
     if (enabled) {
       await mkdir(directory, { recursive: true })
+      // 仅当前用户可读写，配置中可能包含数据目录和服务路径。
       await writeFile(file, databaseLaunchAgent(service), { mode: 0o600 })
     } else await rm(file, { force: true })
   } else if (process.platform === 'win32') {
@@ -72,6 +103,7 @@ export async function configureDatabaseAutostart(
   } else if (enabled) throw new Error('Database login startup supports macOS and Windows only.')
 }
 
+/** 比较磁盘上的自启配置与当前服务参数是否一致；文件缺失视为未注册。 */
 export async function isDatabaseAutostartRegistered(service: DatabaseService): Promise<boolean> {
   if (process.platform === 'darwin') {
     try {

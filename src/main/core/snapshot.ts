@@ -1,5 +1,14 @@
 /**
- * 围绕真实清理流程捕获并恢复文件系统与环境变量快照。
+ * 文件系统、环境变量与 shell 配置的内容寻址快照系统。
+ *
+ * 设计目标：
+ * - 同内容文件只存一份（SHA-256 两级对象目录）；
+ * - 快照记录文件权限、目录、符号链接和缺失的 profile，回滚后可重建精确状态；
+ * - 对象引用计数支持多快照共享，删除快照时只回收无引用内容；
+ * - 快照仅在用户目录下写入，提权只用于读取/恢复系统拥有的目标文件；
+ * - 回滚区分 full/partial，并通过目录协调删除快照之后新增的内容。
+ *
+ * 快照本身不包含数据库进程状态；回滚前由 rollback.ts 负责停止/恢复服务。
  */
 
 import { execFile } from 'node:child_process'
@@ -41,6 +50,7 @@ import {
 
 const execFileAsync = promisify(execFile)
 
+/** 快照磁盘索引；记录文件与 shell profile 的元数据，正文存放在对象库。 */
 type SnapshotManifest = {
   files: Record<
     string,
@@ -63,10 +73,12 @@ type SnapshotManifest = {
   >
 }
 
+/** 去重并丢弃非字符串值，保持首次出现顺序。 */
 function uniqueStrings(values: Array<string | undefined>): string[] {
   return [...new Set(values.filter((value): value is string => typeof value === 'string'))]
 }
 
+/** 返回目标平台的 PATH 分隔符，不能依赖当前宿主机。 */
 function getPathDelimiter(platform: AppPlatform): string {
   return platform === 'win32' ? ';' : ':'
 }
@@ -93,6 +105,7 @@ export async function storeObject(objectsDir: string, content: Buffer): Promise<
 
   try {
     await access(objectPath, constants.F_OK)
+    // 内容已存在即直接复用；引用计数由创建快照的批量步骤统一增加。
     return hash
   } catch {
     // 对象文件不存在时继续写入；存在则直接复用内容寻址结果。
@@ -139,6 +152,7 @@ export async function loadRefCounts(baseDir: string): Promise<ObjectRefs> {
   }
 }
 
+/** 持久化引用计数表，所有增删都由批处理路径串行调用。 */
 async function saveRefCounts(baseDir: string, refs: ObjectRefs): Promise<void> {
   await writeFile(join(baseDir, REFS_FILE), JSON.stringify(refs, null, 2))
 }
@@ -194,6 +208,12 @@ async function batchDecrementRefCounts(baseDir: string, hashes: string[]): Promi
   await saveRefCounts(baseDir, refs)
 }
 
+/**
+ * 读取快照索引。
+ *
+ * 文件缺失或 JSON 损坏时返回空索引；其他 I/O 错误继续抛出，避免把真实
+ * 磁盘故障误判为“没有快照”。
+ */
 async function loadSnapshotManifest(baseDir: string): Promise<SnapshotManifest> {
   try {
     const content = await readFile(join(baseDir, MANIFEST_FILE), 'utf8')
@@ -211,10 +231,12 @@ async function loadSnapshotManifest(baseDir: string): Promise<SnapshotManifest> 
   }
 }
 
+/** 原子语义由调用方的流程保证；这里负责写入最新索引内容。 */
 async function saveSnapshotManifest(baseDir: string, manifest: SnapshotManifest): Promise<void> {
   await writeFile(join(baseDir, MANIFEST_FILE), JSON.stringify(manifest, null, 2))
 }
 
+/** 比较元数据是否与索引一致，用于判断文件是否在快照后被原地修改。 */
 function matchesManifestEntry(
   entry: SnapshotManifest['files'][string] | SnapshotManifest['shellConfigs'][string] | undefined,
   target: { mode: number; mtimeMs: number; size: number },
@@ -227,6 +249,7 @@ function matchesManifestEntry(
   )
 }
 
+/** 检查内容寻址对象是否仍存在，避免恢复时才发现对象被回收。 */
 async function hasStoredObject(objectsDir: string, hash: string): Promise<boolean> {
   try {
     await access(join(objectsDir, hash.slice(0, 2), hash.slice(2)), constants.F_OK)
@@ -250,6 +273,7 @@ export async function createSnapshot(options: {
   label?: string
   trackedPaths: string[]
 }): Promise<Snapshot> {
+  // 快照目录包含环境变量和文件内容，必须限制为当前用户可访问。
   await mkdir(options.baseDir, { recursive: true, mode: 0o700 })
   if (process.platform !== 'win32') await chmod(options.baseDir, 0o700)
   const objectsDir = join(options.baseDir, 'objects')
@@ -264,8 +288,10 @@ export async function createSnapshot(options: {
   const currentPlatform = (process.platform === 'win32' ? 'win32' : 'darwin') as AppPlatform
   const pendingPaths: string[] = []
   const queuedPaths = new Set<string>()
+  // 限制并发读取，避免对慢磁盘/网络卷同时打开过多文件；队列使用 pop 实现 DFS。
   const maxWorkers = 8
 
+  /** 去重后加入工作队列，防止目录循环引用或同一路径被多个 trackedPath 覆盖。 */
   function enqueuePath(targetPath: string): void {
     const normalizedPath = resolve(targetPath)
     if (queuedPaths.has(normalizedPath)) {
@@ -275,6 +301,13 @@ export async function createSnapshot(options: {
     pendingPaths.push(targetPath)
   }
 
+  /**
+   * 采集单个路径。
+   *
+   * 符号链接只记录链接本身和目标类型，不递归进入，避免快照扩展到链接指向的
+   * 任意位置；普通目录递归入队，普通文件按 mtime/size/mode 复用旧对象，
+   * 无法读取时仅在权限错误下尝试提权读取。
+   */
   async function collectTrackedPath(targetPath: string): Promise<void> {
     let targetStat
 
@@ -316,6 +349,7 @@ export async function createSnapshot(options: {
         }
 
         try {
+          // Dirent 对某些文件系统类型识别不完整，再用 lstat 兜底。
           const nestedStat = await lstat(entryPath)
           if (nestedStat.isDirectory() || nestedStat.isFile()) {
             enqueuePath(entryPath)
@@ -334,6 +368,7 @@ export async function createSnapshot(options: {
     try {
       const cachedEntry = snapshotManifest.files[targetPath]
       if (matchesManifestEntry(cachedEntry, targetStat) && cachedEntry) {
+        // manifest 是跨快照去重索引；只有对象仍存在时才复用，否则重新读取。
         if (await hasStoredObject(objectsDir, cachedEntry.hash)) {
           files[targetPath] = {
             hash: cachedEntry.hash,
@@ -357,6 +392,7 @@ export async function createSnapshot(options: {
         if (!isPermissionError(error)) {
           throw error
         }
+        // 系统拥有的文件可能只能通过授权账号读取；内容进入对象存储后不再提权。
         content = await readFileWithElevation(targetPath, currentPlatform)
       }
       const hash = await storeObject(objectsDir, content)
@@ -392,6 +428,7 @@ export async function createSnapshot(options: {
 
   const windowsEnvironment =
     process.platform === 'win32' ? await loadWindowsUserEnvironment() : undefined
+  // 进程环境用于恢复当前会话；Windows 另外保存注册表原始值，%VAR% 不展开。
   const environment = {
     variables: { ...process.env } as Record<string, string>,
     path: (process.env.PATH ?? '').split(delimiter),
@@ -459,7 +496,9 @@ export async function createSnapshot(options: {
     }
   }
 
-  // 批量更新引用计数（一次 I/O）
+  // 批量更新引用计数（一次 I/O）。
+  // 注意：同一快照内 hash 去重后可能重复出现；引用计数按每个文件出现一次计，
+  // 删除快照时使用完全相同的 hash 列表，因此计数对称。
   await batchIncrementRefCounts(options.baseDir, [...fileHashes, ...shellHashes])
 
   const snapshot: Snapshot = {
@@ -531,6 +570,7 @@ export async function loadSnapshotMeta(baseDir: string): Promise<SnapshotMeta> {
   }
 }
 
+/** 将轻量快照索引持久化到数据目录。 */
 export async function saveSnapshotMeta(baseDir: string, meta: SnapshotMeta): Promise<void> {
   await writeFile(join(baseDir, META_FILE), JSON.stringify(meta, null, 2))
 }
@@ -550,7 +590,8 @@ export async function updateSnapshotMeta(baseDir: string, snapshot: Snapshot): P
     canDelete: false,
   })
 
-  // 清理超过限制的可删除快照（先删除物理文件，成功后再 splice，避免异常时 meta 提前变脏）
+  // 清理超过限制的可删除快照（先删除物理文件，成功后再 splice，避免异常时 meta 提前变脏）。
+  // 不删除当前任务仍依赖的基线；canDelete 由任务成功/失败收口后显式标记。
   const failedIds = new Set<string>()
   while (meta.snapshots.length > meta.maxSnapshots) {
     const deletableIdx = meta.snapshots.findIndex((s) => s.canDelete && !failedIds.has(s.id))
@@ -586,7 +627,8 @@ export async function deleteSnapshot(baseDir: string, snapshotId: string): Promi
   const snapshot = await loadSnapshot(baseDir, snapshotId)
   const objectsDir = join(baseDir, 'objects')
 
-  // 收集所有被引用的 hash（文件 + shellConfigs）
+  // 收集所有被引用的 hash（文件 + shellConfigs）。
+  // 与创建时的批量列表保持相同顺序/重复语义，确保引用计数能回到零。
   const hashes = [
     ...Object.values(snapshot.files).map((f) => f.hash),
     ...Object.values(snapshot.shellConfigs).map((c) => c.hash),
@@ -603,7 +645,8 @@ export async function deleteSnapshot(baseDir: string, snapshotId: string): Promi
       try {
         await rm(objectPath, { maxRetries: 3, retryDelay: 100 })
       } catch {
-        // 文件已不存在或删除失败，忽略
+        // 文件已不存在或删除失败（例如另一个进程正读取），保留给下次清理；
+        // 引用表已经归零，后续创建快照不会复用该对象。
       }
       // 尝试删除空子目录
       try {
@@ -621,6 +664,12 @@ export async function deleteSnapshot(baseDir: string, snapshotId: string): Promi
   })
 }
 
+/**
+ * 读取 Windows 用户环境变量注册表原始值。
+ *
+ * 使用 DoNotExpandEnvironmentNames，既保留 `%VAR%` 文本，也保留 String /
+ * ExpandString 类型，供回滚精确重建。
+ */
 async function loadWindowsUserEnvironment(): Promise<{
   variables: Record<string, string>
   kinds: Record<string, 'String' | 'ExpandString'>
@@ -629,6 +678,8 @@ async function loadWindowsUserEnvironment(): Promise<{
     return { variables: {}, kinds: {} }
   }
 
+  // 读取注册表原始值而不是 [Environment]::GetEnvironmentVariables()，
+  // 后者会展开 %VAR%，回滚时无法恢复 ExpandString 类型。
   const { stdout } = await execFileAsync('powershell', [
     '-NoProfile',
     '-ExecutionPolicy',
@@ -651,6 +702,7 @@ async function loadWindowsUserEnvironment(): Promise<{
   return parsed
 }
 
+/** 通过一次提权命令读取目标文件内容，用于普通权限无法访问的系统文件。 */
 async function readFileWithElevation(targetPath: string, platform: AppPlatform): Promise<Buffer> {
   const { stdout } = await executePlatformCommand(
     buildReadFileBase64Command(targetPath, platform),
@@ -661,6 +713,7 @@ async function readFileWithElevation(targetPath: string, platform: AppPlatform):
   return Buffer.from(stdout.trim(), 'base64')
 }
 
+/** 先写用户临时文件，再由提权命令复制到目标；避免把大内容塞进命令行。 */
 async function restoreFileWithElevation(
   targetPath: string,
   content: Buffer,
@@ -682,6 +735,11 @@ async function restoreFileWithElevation(
   }
 }
 
+/**
+ * 删除路径；需要时在一次权限错误后回退到提权删除。
+ *
+ * 非权限错误直接抛出，避免掩盖例如路径不存在之外的真实故障。
+ */
 async function removePathWithElevation(
   targetPath: string,
   platform: AppPlatform,
@@ -705,6 +763,7 @@ async function removePathWithElevation(
 // 快照应用与恢复
 // ============================================================
 
+/** 恢复快照的控制参数；partial 只恢复指定路径及其后代。 */
 export type ApplySnapshotOptions = {
   baseDir: string
   snapshotId: string
@@ -717,6 +776,7 @@ export type ApplySnapshotOptions = {
   allowElevation?: boolean
 }
 
+/** 文件/环境变量恢复的聚合结果；单个路径失败记录在 errors 中。 */
 export type ApplySnapshotResult = {
   filesRestored: number
   filesSkipped: number
@@ -738,6 +798,10 @@ export async function applySnapshot(options: ApplySnapshotOptions): Promise<Appl
   const pathSeparator = process.platform === 'win32' ? '\\' : '/'
   const currentPlatform = (process.platform === 'win32' ? 'win32' : 'darwin') as AppPlatform
 
+  /**
+   * 在已排序的绝对路径数组中二分查找 rootPath 的后代。
+   * 只做前缀匹配而不遍历整棵快照，适合 partial 模式指定的深层目录。
+   */
   function collectDescendants(sortedPaths: string[], rootPath: string): string[] {
     const normalizedRoot = resolve(rootPath)
     const prefix = `${normalizedRoot}${pathSeparator}`
@@ -772,6 +836,8 @@ export async function applySnapshot(options: ApplySnapshotOptions): Promise<Appl
     directoriesToRestore = snapshotDirectoryPaths
     symlinksToRestore = snapshotSymlinkPaths
   } else {
+    // partial：请求路径的精确项及其所有后代都恢复到集合中；
+    // 不在快照中的请求项计为 skipped，但不会报错。
     const sortedDirPaths = [...snapshotDirectoryPaths].map((p) => resolve(p)).sort()
     const sortedSymlinkPaths = [...snapshotSymlinkPaths].map((p) => resolve(p)).sort()
     const sortedFilePaths = [...snapshotFilePaths].map((p) => resolve(p)).sort()
@@ -829,6 +895,10 @@ export async function applySnapshot(options: ApplySnapshotOptions): Promise<Appl
   directoriesToRestore = directoriesToRestore.sort((a, b) => a.length - b.length)
   symlinksToRestore = symlinksToRestore.sort((a, b) => a.length - b.length)
 
+  /**
+   * 如果现有路径类型与快照期望冲突（文件变目录等），先删除它；
+   * 删除失败时保留原错误，由外层决定是否提权重试。
+   */
   async function removeConflictingPath(
     targetPath: string,
     shouldRemove: (stats: Awaited<ReturnType<typeof lstat>>) => boolean,
@@ -891,6 +961,7 @@ export async function applySnapshot(options: ApplySnapshotOptions): Promise<Appl
     }
 
     try {
+      // 先确保父目录存在并删除旧链接；否则 symlink() 会因路径已占用而失败。
       await mkdir(dirname(symlinkPath), { recursive: true })
       await removeConflictingPath(symlinkPath, () => true)
       await symlink(symlinkEntry.target, symlinkPath, symlinkEntry.type)
@@ -923,6 +994,7 @@ export async function applySnapshot(options: ApplySnapshotOptions): Promise<Appl
   const restoreWorkerCount = Math.min(maxRestoreWorkers, Math.max(1, pendingFiles.length))
 
   await Promise.all(
+    // 文件恢复采用有限并发；每个 worker 独立处理错误，最终汇总到 result.errors。
     Array.from({ length: restoreWorkerCount }, async () => {
       while (pendingFiles.length > 0) {
         const filePath = pendingFiles.pop()
@@ -987,8 +1059,11 @@ export async function applySnapshot(options: ApplySnapshotOptions): Promise<Appl
 }
 
 /**
- * 将环境变量恢复到快照记录的精确状态
- * 返回成功恢复的环境变量数量
+ * 将环境变量恢复到快照记录的精确状态。
+ *
+ * 先同步当前进程环境（当前会话立即生效），Windows 再恢复用户级注册表。
+ * 用户级变量必须逐个比较值和类型；`ExpandString` 与普通字符串值相同但类型不同
+ * 也要重写。返回的是发生变化的变量数量，而不是变量总数。
  */
 export async function restoreEnvironment(
   environment: Snapshot['environment'],
@@ -1002,6 +1077,7 @@ export async function restoreEnvironment(
   let restoredCount = 0
   const currentKeys = new Set(Object.keys(process.env))
   for (const key of currentKeys) {
+    // 快照中不存在的当前变量需要删除，否则安装时新增的变量会残留。
     if (!(key in nextEnvironment)) {
       delete process.env[key]
       restoredCount++
@@ -1039,6 +1115,7 @@ export async function restoreEnvironment(
   for (const [key, value] of Object.entries(environment.userVariables)) {
     const kind = environment.userVariableKinds?.[key]
     if (currentUserVariables[key] === value && (!kind || current.kinds[key] === kind)) {
+      // 值相同但注册表类型不同（ExpandString vs String）也必须修正。
       continue
     }
     await execFileAsync('powershell', [
@@ -1055,6 +1132,7 @@ export async function restoreEnvironment(
   }
 
   if (userEnvironmentChanged)
+    // 仅用于广播 WM_SETTINGCHANGE；脚本本身不写入任何变量。
     await execFileAsync('powershell', [
       '-NoProfile',
       '-ExecutionPolicy',
@@ -1066,11 +1144,19 @@ export async function restoreEnvironment(
   return restoredCount
 }
 
+/** 删除“快照中不存在”的新增内容后的统计与错误。 */
 export type ReconcileSnapshotStateResult = {
   directoriesRemoved: number
   errors: Array<{ path: string; error: string }>
 }
 
+/**
+ * 将若干根目录协调为快照时的精确状态。
+ *
+ * 与 applySnapshot 互补：apply 负责“补回快照里有的内容”，本函数负责
+ * “删除快照里没有的内容”。它只遍历调用方允许的根目录，遇到快照中记录的
+ * 目录/文件/链接或其祖先即保留，避免把快照之后的用户新增内容误删到根外。
+ */
 export async function reconcileSnapshotState(options: {
   baseDir: string
   snapshotId: string
@@ -1098,6 +1184,7 @@ export async function reconcileSnapshotState(options: {
     errors: [],
   }
 
+  /** 判断规范化路径是否在快照的文件、目录或符号链接集合中。 */
   function snapshotContainsPath(targetPath: string): boolean {
     return (
       snapshotDirectories.has(targetPath) ||
@@ -1106,7 +1193,10 @@ export async function reconcileSnapshotState(options: {
     )
   }
 
+  /** 用有序数组二分查找判断某目录是否还有快照后代。 */
   function snapshotHasDescendant(targetPath: string): boolean {
+    // 二分查找判断排序后的快照路径中是否存在该目录后代，
+    // 避免对每个目录递归扫描完整快照路径数组。
     const prefix = `${targetPath}${pathSeparator}`
     let lo = 0
     let hi = sortedSnapshotPaths.length
@@ -1118,6 +1208,11 @@ export async function reconcileSnapshotState(options: {
     return lo < sortedSnapshotPaths.length && sortedSnapshotPaths[lo].startsWith(prefix)
   }
 
+  /**
+   * 递归删除快照中不存在的新增路径。
+   *
+   * 失败只记录到结果而不中断其余路径；Windows 的临时权限错误会尝试提权。
+   */
   async function prunePath(targetPath: string): Promise<void> {
     let targetStats
     try {
@@ -1146,6 +1241,7 @@ export async function reconcileSnapshotState(options: {
     const normalizedPath = resolve(targetPath)
     const shouldKeep = snapshotContainsPath(normalizedPath) || snapshotHasDescendant(normalizedPath)
     if (!shouldKeep) {
+      // 路径及其后代都不在快照中，视为安装/清理后新增，可整体删除。
       try {
         await removePathWithElevation(targetPath, currentPlatform, options.allowElevation)
         if (targetStats.isDirectory()) {
@@ -1165,6 +1261,7 @@ export async function reconcileSnapshotState(options: {
     }
 
     try {
+      // 仍在快照中的目录继续向下检查，只删除新增子项，不删除目录本身。
       const entries = await readdir(targetPath, { withFileTypes: true })
       for (const entry of entries) {
         await prunePath(join(targetPath, entry.name))
@@ -1185,8 +1282,10 @@ export async function reconcileSnapshotState(options: {
 }
 
 /**
- * 从对象存储读取每个 shell 配置文件内容并写回原路径
- * 返回成功恢复的文件数量
+ * 从对象存储恢复 shell 配置文件。
+ *
+ * 快照中存在的 profile 直接覆盖；快照时不存在但后来出现的 profile 只删除
+ * EnvSetup 托管块和 bash 引导行，保留用户之后新增的内容。空文件会在清理后移除。
  */
 export async function restoreShellConfigs(
   baseDir: string,

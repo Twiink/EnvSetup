@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+/**
+ * 验证数据库服务面板的状态读取、控制动作和错误/禁用态。
+ */
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DatabasePanel } from '../../src/renderer/components/DatabasePanel'
@@ -45,14 +48,12 @@ describe('database service controls', () => {
     Object.defineProperty(window, 'envSetup', {
       configurable: true,
       value: {
-        getDatabaseStatus: vi
-          .fn()
-          .mockResolvedValue({
-            tool: 'mysql',
-            dataDir: '/data',
-            state: 'stopped',
-            autoStart: false,
-          }),
+        getDatabaseStatus: vi.fn().mockResolvedValue({
+          tool: 'mysql',
+          dataDir: '/data',
+          state: 'stopped',
+          autoStart: false,
+        }),
         controlDatabase: vi.fn().mockRejectedValue(new Error('port occupied')),
       },
     })

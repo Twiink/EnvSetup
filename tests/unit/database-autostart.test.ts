@@ -1,3 +1,9 @@
+/**
+ * 验证 MySQL/Redis 登录自启文件的生成、路径转义和注册状态判断。
+ *
+ * home 目录被指向临时沙箱，系统命令通过 mock 记录，不触碰真实 LaunchAgent
+ * 或启动目录。
+ */
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'

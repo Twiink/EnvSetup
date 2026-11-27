@@ -1,5 +1,14 @@
 /**
- * 渲染面向小白用户的知识中心页面。
+ * 渲染面向新手用户的知识中心页面。
+ *
+ * 页面内容来自 `beginnerGuideContent` 的结构化数据，组件负责：
+ * - 按当前操作系统优先展示通用和本平台内容，把另一平台内容折叠；
+ * - 在同一工具内切换章节，并为章节生成可导航锚点；
+ * - 提供命令行复制及短暂的成功/失败反馈。
+ *
+ * 所有示例文本都视为纯文本渲染，不使用 Markdown 或 HTML 注入；复制命令时
+ * 只写入示例中的 `value`，不会把标签或说明一起复制。平台判断只用于排版，
+ * 不改变数据本身，也不会执行平台命令。
  */
 
 import { useEffect, useRef, useState, type ReactNode } from 'react'
@@ -19,19 +28,29 @@ import {
 } from '../beginnerGuideContent'
 import { getUiText } from '../copy'
 
+/** 新手知识中心所需的语言上下文。 */
 type BeginnerGuidePanelProps = {
+  /** 当前界面语言，用于固定文案、工具标题和示例标签。 */
   locale: AppLocale
 }
 
+/** 平台显示名保持稳定，避免使用浏览器返回的原始平台字符串直接展示。 */
 const platformLabelMap: Record<'darwin' | 'win32', LocalizedTextInput> = {
   darwin: { 'zh-CN': 'macOS', en: 'macOS' },
   win32: { 'zh-CN': 'Windows', en: 'Windows' },
 }
 
+/** 只在浏览器环境且 Clipboard API 可用时返回 true；SSR/测试环境安全降级。 */
 function getClipboardSupport(): boolean {
   return typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
 }
 
+/**
+ * 推断当前阅读平台。
+ *
+ * Electron 渲染层通常有 `navigator`；没有时默认按 macOS 处理，保证纯 Node
+ * 渲染或测试环境不会抛错。该结果只影响内容展开顺序，不影响安装逻辑。
+ */
 function detectGuidePlatform(): 'darwin' | 'win32' {
   if (typeof navigator === 'undefined') {
     return 'darwin'
@@ -41,10 +60,17 @@ function detectGuidePlatform(): 'darwin' | 'win32' {
   return platformInfo.includes('win') ? 'win32' : 'darwin'
 }
 
+/** 把内部平台标识转换为当前语言的展示名。 */
 function getPlatformLabel(locale: AppLocale, platform: 'darwin' | 'win32'): string {
   return resolveLocalizedText(platformLabelMap[platform], locale)
 }
 
+/**
+ * 按当前平台把内容分成“优先展示”和“折叠展示”两组。
+ *
+ * 未标注平台或标注为 `generic` 的内容两边都适用；标注当前平台的进入主区；
+ * 另一平台的内容保留，但放入 `<details>`，避免新手在错误的命令上照抄。
+ */
 function partitionByPlatform<T extends { platform?: BeginnerGuidePlatform }>(
   items: T[] | undefined,
   currentPlatform: 'darwin' | 'win32',
@@ -66,6 +92,7 @@ function partitionByPlatform<T extends { platform?: BeginnerGuidePlatform }>(
   return { primary, secondary }
 }
 
+/** 从另一平台内容中提取要显示在折叠标题上的平台名。 */
 function getSecondaryPlatform<T extends { platform?: BeginnerGuidePlatform }>(
   items: T[],
 ): 'darwin' | 'win32' | undefined {
@@ -75,6 +102,7 @@ function getSecondaryPlatform<T extends { platform?: BeginnerGuidePlatform }>(
   return platform === 'darwin' || platform === 'win32' ? platform : undefined
 }
 
+/** 可折叠的“另一平台内容”容器；没有明确平台时不渲染，避免出现无意义标题。 */
 function PlatformDisclosure({
   locale,
   platform,
@@ -114,6 +142,7 @@ function PlatformDisclosure({
   )
 }
 
+/** 单条命令示例，带可选复制按钮；按钮状态由父级统一管理。 */
 function CodeSample({
   sample,
   locale,
@@ -181,6 +210,7 @@ function CodeSample({
   )
 }
 
+/** 渲染普通要点列表；中英文文本都在此处解析，避免调用方重复处理本地化。 */
 function renderBulletList(locale: AppLocale, items: BeginnerGuideBullet[]) {
   return (
     <ul
@@ -202,6 +232,7 @@ function renderBulletList(locale: AppLocale, items: BeginnerGuideBullet[]) {
   )
 }
 
+/** 渲染环境变量说明卡片，示例值只在存在时显示。 */
 function renderEnvVars(locale: AppLocale, envVars: BeginnerGuideEnvVar[]) {
   return (
     <div style={{ display: 'grid', gap: '0.75rem' }}>
@@ -246,6 +277,7 @@ function renderEnvVars(locale: AppLocale, envVars: BeginnerGuideEnvVar[]) {
   )
 }
 
+/** 渲染 FAQ 卡片；问题和答案都使用同一语言解析。 */
 function renderFaqs(locale: AppLocale, faqs: BeginnerGuideFaq[]) {
   return (
     <div style={{ display: 'grid', gap: '0.8rem' }}>
@@ -273,6 +305,13 @@ function renderFaqs(locale: AppLocale, faqs: BeginnerGuideFaq[]) {
   )
 }
 
+/**
+ * 知识卡片。
+ *
+ * 先把每类内容按平台分区，再按“通用内容 → 提示/误区 → 另一平台折叠区”的顺序
+ * 渲染。这样用户在当前平台下阅读时不会被另一平台的命令打断，需要时仍可展开
+ * 查看。
+ */
 function GuideCard({
   card,
   locale,
@@ -288,6 +327,7 @@ function GuideCard({
   getCopyLabel: (id: string) => string
   onCopy: (id: string, value: string) => void
 }) {
+  // 四类内容各自分区，保证通用条目先出现，另一平台条目统一收进折叠区。
   const { primary: primaryBullets, secondary: secondaryBullets } = partitionByPlatform(
     card.bullets,
     currentPlatform,
@@ -318,6 +358,7 @@ function GuideCard({
         alignContent: 'start',
       }}
     >
+      {/* eyebrow 是可选的小标签，用于提示“先看懂命令”等阅读入口。 */}
       <header style={{ display: 'grid', gap: '0.45rem' }}>
         {card.eyebrow ? (
           <span
@@ -345,6 +386,7 @@ function GuideCard({
 
       {primaryBullets.length > 0 ? renderBulletList(locale, primaryBullets) : null}
 
+      {/* 命令与路径示例按当前平台优先展示；另一平台在卡片末尾折叠。 */}
       {primarySamples.length > 0 ? (
         <div style={{ display: 'grid', gap: '0.75rem' }}>
           <strong style={{ color: '#2A2421' }}>{getUiText(locale, 'guideCodeSamplesLabel')}</strong>
@@ -361,6 +403,7 @@ function GuideCard({
         </div>
       ) : null}
 
+      {/* 环境变量与命令示例分开，便于初学者理解“变量不是命令”。 */}
       {primaryEnvVars.length > 0 ? (
         <div style={{ display: 'grid', gap: '0.75rem' }}>
           <strong style={{ color: '#2A2421' }}>{getUiText(locale, 'guideEnvVarsLabel')}</strong>
@@ -368,6 +411,7 @@ function GuideCard({
         </div>
       ) : null}
 
+      {/* FAQ 使用问答卡片，不折叠，保证常见问题可直接扫读。 */}
       {primaryFaqs.length > 0 ? (
         <div style={{ display: 'grid', gap: '0.75rem' }}>
           <strong style={{ color: '#2A2421' }}>{getUiText(locale, 'guideFaqLabel')}</strong>
@@ -375,6 +419,7 @@ function GuideCard({
         </div>
       ) : null}
 
+      {/* 提醒和误区是作者有意区分的两种语气：前者给方法，后者指出高风险写法。 */}
       {card.tip ? (
         <div
           style={{
@@ -408,12 +453,14 @@ function GuideCard({
       ) : null}
 
       {secondaryBullets.length > 0 ? (
+        /* 另一平台内容用原生 details，键盘可操作且默认收起。 */
         <PlatformDisclosure locale={locale} platform={getSecondaryPlatform(secondaryBullets)}>
           {renderBulletList(locale, secondaryBullets)}
         </PlatformDisclosure>
       ) : null}
 
       {secondarySamples.length > 0 ? (
+        /* 示例、变量和 FAQ 各自折叠，避免把长内容一次性展开。 */
         <PlatformDisclosure locale={locale} platform={getSecondaryPlatform(secondarySamples)}>
           <div style={{ display: 'grid', gap: '0.75rem' }}>
             {secondarySamples.map((sample) => (
@@ -445,17 +492,22 @@ function GuideCard({
   )
 }
 
+/** 知识中心主组件；切换工具只改变本地视图，不触发安装或网络操作。 */
 export function BeginnerGuidePanel({ locale }: BeginnerGuidePanelProps) {
+  // 工具切换是本地 UI 状态；当前章节锚点由页面导航生成，不需要写回应用级状态。
   const [selectedToolId, setSelectedToolId] = useState<BeginnerGuideToolId>('overview')
+  // 复制反馈只保留最后一次操作，避免多个示例同时显示“已复制”。
   const [copyFeedback, setCopyFeedback] = useState<{
     id: string
     status: 'copied' | 'failed'
   }>()
+  // 用一个计时器统一重置反馈；卸载时清理，防止异步 setState 落到已卸载组件。
   const resetTimerRef = useRef<number | undefined>(undefined)
   const canCopy = getClipboardSupport()
   const currentPlatform = detectGuidePlatform()
   const selectedTopic = getBeginnerGuideTopic(selectedToolId)
 
+  // 组件卸载时清除待执行的反馈计时器。
   useEffect(() => {
     return () => {
       if (resetTimerRef.current !== undefined) {
@@ -464,6 +516,12 @@ export function BeginnerGuidePanel({ locale }: BeginnerGuidePanelProps) {
     }
   }, [])
 
+  /**
+   * 复制示例命令。
+   *
+   * Clipboard API 是异步的；成功后显示“已复制”，失败也给出明确反馈，并在
+   * 1.8 秒后清除。重复复制会先取消上一个计时器，保证反馈不会提前消失。
+   */
   function handleCopy(id: string, value: string) {
     if (!canCopy) {
       return
@@ -487,6 +545,7 @@ export function BeginnerGuidePanel({ locale }: BeginnerGuidePanelProps) {
       })
   }
 
+  /** 根据“当前环境是否支持、最近一次复制是否命中该示例”选择按钮文案。 */
   function getCopyLabel(id: string): string {
     if (!canCopy) {
       return getUiText(locale, 'guideCopyUnavailable')
@@ -515,6 +574,7 @@ export function BeginnerGuidePanel({ locale }: BeginnerGuidePanelProps) {
         boxShadow: '0 6px 18px rgba(169, 132, 103, 0.06)',
       }}
     >
+      {/* 页头只负责介绍知识页定位，具体工具切换在下方导航中完成。 */}
       <header style={{ display: 'grid', gap: '0.75rem' }}>
         <p
           style={{
@@ -543,6 +603,7 @@ export function BeginnerGuidePanel({ locale }: BeginnerGuidePanelProps) {
           gridTemplateColumns: '1fr',
         }}
       >
+        {/* 当前平台提示让用户知道为什么另一平台内容默认折叠。 */}
         <div
           style={{
             display: 'grid',
@@ -577,6 +638,7 @@ export function BeginnerGuidePanel({ locale }: BeginnerGuidePanelProps) {
           </p>
         </div>
 
+        {/* 当前工具摘要跟随工具切换，帮助用户在长页面中保持上下文。 */}
         <div
           style={{
             display: 'grid',
@@ -596,6 +658,7 @@ export function BeginnerGuidePanel({ locale }: BeginnerGuidePanelProps) {
         </div>
       </div>
 
+      {/* 工具导航是单选式按钮组，aria-pressed 暴露当前选中工具。 */}
       <nav
         aria-label={getUiText(locale, 'guideToolsNavLabel')}
         style={{
@@ -634,6 +697,7 @@ export function BeginnerGuidePanel({ locale }: BeginnerGuidePanelProps) {
         })}
       </nav>
 
+      {/* 章节导航只包含当前工具的章节，锚点与下方 section 的 id 一一对应。 */}
       <nav
         aria-label={getUiText(locale, 'guideSectionsNavLabel')}
         style={{
@@ -664,6 +728,7 @@ export function BeginnerGuidePanel({ locale }: BeginnerGuidePanelProps) {
         ))}
       </nav>
 
+      {/* 章节按数据顺序渲染；每张卡片再处理平台分区和折叠。 */}
       <div style={{ display: 'grid', gap: '1.8rem' }}>
         {selectedTopic.sections.map((section) => (
           <section

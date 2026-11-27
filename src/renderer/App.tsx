@@ -1,5 +1,10 @@
 /**
- * 协调模板选择、本地化、预检与任务状态的主界面组件。
+ * 渲染层顶层工作区。
+ *
+ * 负责把启动时加载的模板/版本数据、模板表单、主进程预检、任务进度事件、
+ * 清理与回滚、快照和日志导出串成一条用户流程。所有真正执行安装的调用都
+ * 通过 `window.envSetup` preload API 转发给主进程；本组件只维护可丢弃的 UI 状态，
+ * 任务结果以主进程推送的 taskSnapshot 为准。
  */
 
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
@@ -29,8 +34,16 @@ import { TaskPanel } from './components/TaskPanel'
 import { TemplatePanel } from './components/TemplatePanel'
 import { DatabasePanel } from './components/DatabasePanel'
 
+/** 顶栏可切换的两个视图：安装工作区和新手知识中心。 */
 type AppView = 'workspace' | 'guide'
 
+/**
+ * 为模板生成初始参数。
+ *
+ * 模板默认版本可能已从远端版本列表消失：此时自动改用列表首项，避免用户
+ * 一打开页面就看到不可安装的版本。这里只修正“存在于模板字段中的版本键”，
+ * 不会给不相关模板注入工具参数。
+ */
 function buildInitialValues(
   template: ResolvedTemplate,
   nodeLtsVersions: string[],
@@ -112,6 +125,12 @@ function buildInitialValues(
   return values
 }
 
+/**
+ * 为表单版本选择器提供可选项。
+ *
+ * 正常情况下使用远端版本列表；列表为空（离线/接口失败）且已有当前值时，
+ * 至少保留当前值，避免 select 变空导致用户无法看到已选版本。
+ */
 function buildFieldOptions(
   values: Record<string, Primitive>,
   nodeLtsVersions: string[],
@@ -168,6 +187,7 @@ function buildFieldOptions(
   }
 }
 
+/** 按稳定模板 ID 查找模板。 */
 function getTemplateById(
   templates: ResolvedTemplate[],
   templateId: string,
@@ -175,15 +195,25 @@ function getTemplateById(
   return templates.find((template) => template.id === templateId)
 }
 
+/** preload 可能处于旧版本、没有该可选方法；卸载时保持静默兼容。 */
 function removeTaskProgressListenerSafely() {
   window.envSetup.removeTaskProgressListener?.()
 }
 
+/** 订阅主进程任务进度；只保留一个渲染层回调。 */
 function registerTaskProgressListener(callback: (event: TaskProgressEvent) => void) {
   window.envSetup.onTaskProgress?.(callback)
 }
 
+/**
+ * 应用根组件。
+ *
+ * 负责启动数据加载、模板/参数选择、预检、任务进度、快照与回滚等页面编排；
+ * 所有会改变系统状态的操作都通过 `window.envSetup` 交给主进程执行。组件在
+ * 参数或模板变化时主动让派生结果失效，避免继续展示上一套环境的数据。
+ */
 export default function App() {
+  // ref 保存“最新值”，供异步 IPC/事件回调读取，不触发额外渲染。
   const selectedTemplateIdRef = useRef('')
   const activeTaskIdRef = useRef<string | undefined>(undefined)
   const [locale, setLocale] = useState<AppLocale>(() => {
@@ -220,6 +250,7 @@ export default function App() {
   const [exportMessage, setExportMessage] = useState<string>()
 
   useEffect(() => {
+    // 导出提示是一次性 toast，3 秒后自动消失。
     if (!exportMessage) {
       return undefined
     }
@@ -233,12 +264,14 @@ export default function App() {
     }
   }, [exportMessage])
 
+  /** 向主进程日志服务发送一条渲染层事件；日志失败不影响当前操作。 */
   function emitLog(
     level: LogLevel,
     source: string,
     message: string,
     context?: Record<string, unknown>,
   ) {
+    // 日志上报属于旁路能力，失败不应该打断用户操作。
     window.envSetup.writeLog({ level, source, message, context }).catch(() => {})
   }
   const syncBootstrapData = useCallback(
@@ -247,6 +280,8 @@ export default function App() {
       preferredTemplateId?: string,
       options: { resetWorkspaceState?: boolean } = {},
     ) => {
+      // preferredTemplateId 用于导入插件后自动选中新模板；
+      // 否则尽量保持用户当前选择的模板，只有模板被移除才回退首项。
       const {
         templates: nextTemplates,
         nodeLtsVersions: nextNodeLtsVersions,
@@ -291,6 +326,7 @@ export default function App() {
       )
 
       if (options.resetWorkspaceState) {
+        // 导入插件/重新加载模板后，旧预检和任务结果都属于另一套模板，必须清空。
         setPrecheck(undefined)
         setTask(undefined)
         setTaskProgressEvents([])
@@ -306,11 +342,13 @@ export default function App() {
   )
 
   const refreshSnapshots = useCallback(async () => {
+    // 快照列表是主进程权威数据，不在渲染层合并增量。
     const nextSnapshots = await window.envSetup.listSnapshots()
     setSnapshots(nextSnapshots)
   }, [])
 
   const handleTaskProgressEvent = useEffectEvent((event: TaskProgressEvent) => {
+    // 只处理当前活动任务，防止旧任务事件污染新建任务视图。
     if (!activeTaskIdRef.current || event.taskId !== activeTaskIdRef.current) {
       return
     }
@@ -318,6 +356,7 @@ export default function App() {
     setTaskProgressEvents((currentEvents) => [...currentEvents, event])
 
     if (event.taskSnapshot) {
+      // snapshot 携带主进程的完整任务状态；任务级状态和插件结果都以它为准。
       activeTaskIdRef.current = event.taskSnapshot.id
       setTask(event.taskSnapshot)
 
@@ -325,33 +364,39 @@ export default function App() {
         event.taskSnapshot.rollbackSuggestions &&
         event.taskSnapshot.rollbackSuggestions.length > 0
       ) {
+        // 失败任务返回回滚建议时自动打开对话框，但仍需用户确认才执行回滚。
         setRollbackSuggestions(event.taskSnapshot.rollbackSuggestions)
         setRollbackDialogOpen(true)
       }
     }
 
     if (event.type === 'task_done') {
+      // 任务结束可能改变快照可删除状态，刷新列表。
       void refreshSnapshots()
     }
   })
 
   useEffect(() => {
+    // 语言变化同步到 <html lang>、窗口标题和持久化存储。
     document.documentElement.lang = locale
     document.title = getUiText(locale, 'documentTitle')
     window.localStorage.setItem('envsetup.locale', locale)
   }, [locale])
 
   useEffect(() => {
+    // 启动时只抓取一次首屏数据；active 防止组件卸载后 setState。
     selectedTemplateIdRef.current = selectedTemplateId
   }, [selectedTemplateId])
 
   useEffect(() => {
+    // 任务进度是全局单通道；组件重新挂载时替换回调并清掉旧监听器。
     activeTaskIdRef.current = task?.id
   }, [task?.id])
 
   useEffect(() => {
     let active = true
 
+    /** 首次挂载时加载模板与版本数据，并丢弃卸载后才返回的结果。 */
     async function loadTemplates() {
       try {
         // 启动时一次性加载模板和版本清单，避免页面初始化阶段多次请求主进程。
@@ -394,6 +439,7 @@ export default function App() {
   }, [refreshSnapshots])
 
   const selectedTemplate = getTemplateById(templates, selectedTemplateId)
+  // 表单校验在渲染层即时执行，但主进程仍会再次校验/解析；这里用于禁用按钮。
   const validationErrors = selectedTemplate
     ? validateResolvedTemplateValues(selectedTemplate, values, locale)
     : {}
@@ -404,6 +450,7 @@ export default function App() {
     precheck !== undefined &&
     precheck.level !== 'block'
 
+  /** 切换模板并清空所有依赖旧参数与旧环境的预检、任务和回滚状态。 */
   function handleSelectTemplate(templateId: string) {
     emitLog('info', 'renderer', 'template:select', { templateId })
     const template = getTemplateById(templates, templateId)
@@ -437,7 +484,9 @@ export default function App() {
     activeTaskIdRef.current = undefined
   }
 
+  /** 更新一个模板字段，并让旧预检、任务和回滚建议立即失效。 */
   function handleChange(key: string, value: Primitive) {
+    // 表单字段联动同时更新依赖路径；任何参数变化都使旧预检/任务失效。
     emitLog('info', 'renderer', 'form:change', { key, value })
     setValues((currentValues) => changeTemplateValue(selectedTemplate, currentValues, key, value))
     setPrecheck(undefined)
@@ -450,7 +499,9 @@ export default function App() {
     setRollbackDialogOpen(false)
   }
 
+  /** 调用主进程执行只读预检，结果用于解锁任务创建。 */
   async function handleRunPrecheck() {
+    // 预检是只读操作，不创建任务，也不开始快照。
     if (!selectedTemplate) {
       return
     }
@@ -475,6 +526,7 @@ export default function App() {
     }
   }
 
+  /** 校验通过后创建任务快照，此时尚未执行任何安装命令。 */
   async function handleCreateTask() {
     if (!selectedTemplate || !canCreateTask) {
       return
@@ -504,6 +556,7 @@ export default function App() {
     }
   }
 
+  /** 启动当前任务；实际进度通过 task:progress 事件回传。 */
   async function handleStartTask() {
     if (!task) {
       return
@@ -531,7 +584,9 @@ export default function App() {
     }
   }
 
+  /** 请求主进程取消当前任务，并接收收口后的最终任务状态。 */
   async function handleCancelTask() {
+    // 取消通过 AbortController 传递给正在执行的命令；主进程负责收口状态。
     if (!task) {
       return
     }
@@ -552,6 +607,7 @@ export default function App() {
     }
   }
 
+  /** 选择并导入插件，成功后重新加载模板并自动选中新模板。 */
   async function handleImportPlugin() {
     emitLog('info', 'renderer', 'plugin:import')
     setBusy(true)
@@ -564,6 +620,7 @@ export default function App() {
         return
       }
       const importedPlugin = await window.envSetup.importPluginFromPath(pluginPath)
+      // 导入完成后重新加载 bootstrap，并选中刚刚生成的新模板。
       syncBootstrapData(await window.envSetup.loadBootstrap(), importedPlugin.templateId, {
         resetWorkspaceState: true,
       })
@@ -577,6 +634,7 @@ export default function App() {
     }
   }
 
+  /** 只重试指定失败插件，保留任务内其他插件的既有结果。 */
   async function handleRetryPlugin(pluginId: string) {
     if (!task) {
       return
@@ -604,6 +662,7 @@ export default function App() {
     }
   }
 
+  /** 将某个插件的环境变更预览并写入独立的用户级托管块。 */
   async function handleApplyEnvChanges(pluginId: string) {
     if (!task) {
       return
@@ -620,6 +679,7 @@ export default function App() {
     setError(undefined)
 
     try {
+      // preview 只做统计；真正的写入按插件 ID 使用独立托管块。
       await window.envSetup.previewEnvChanges(changes)
       // 每个插件写入自己的托管块，后应用的插件不会覆盖之前插件写入的配置。
       const result = await window.envSetup.applyEnvChanges({ changes, blockId: pluginId })
@@ -644,6 +704,7 @@ export default function App() {
     }
   }
 
+  /** 批量清理用户选中的受支持环境，并在真实清理后刷新预检。 */
   async function handleCleanupDetections(detections: DetectedEnvironment[]) {
     if (!selectedTemplate || detections.length === 0) {
       return
@@ -655,6 +716,7 @@ export default function App() {
 
     try {
       const cleanupTargets = detections.filter((detection) => detection.cleanupSupported)
+      // 主进程会在 real-run 时自行创建清理前快照；渲染层不用也不应伪造快照。
       const cleanupResult = await window.envSetup.cleanupEnvironments(cleanupTargets)
       const cleanupErrors = cleanupResult.errors.map((entry) => entry.error)
 
@@ -675,6 +737,7 @@ export default function App() {
       }
 
       if (cleanupResult.snapshotId) {
+        // 记录清理备份，允许用户在同一页面一键恢复到清理前状态。
         setCleanupBackup({
           snapshotId: cleanupResult.snapshotId,
           message: cleanupResult.message,
@@ -702,6 +765,7 @@ export default function App() {
     }
   }
 
+  /** 使用清理前自动快照恢复，仅成功后移除备份入口。 */
   async function handleRollbackCleanup() {
     if (!selectedTemplate || !cleanupBackup) {
       return
@@ -726,6 +790,7 @@ export default function App() {
       setPrecheck(nextPrecheck)
 
       if (rollbackResult.success) {
+        // 成功后不再提供相同备份按钮；失败则保留以便修复后重试。
         setCleanupBackup(undefined)
         await refreshSnapshots()
       } else {
@@ -742,7 +807,9 @@ export default function App() {
     }
   }
 
+  /** 打开目录选择器并把结果作为普通字段变更写回表单。 */
   async function handlePickDirectory(key: string) {
+    // 目录选择只修改一个 path 字段，后续联动与普通表单输入一致。
     const selectedPath = await window.envSetup.pickDirectory(
       typeof values[key] === 'string' ? values[key] : undefined,
     )
@@ -754,6 +821,7 @@ export default function App() {
     handleChange(key, selectedPath)
   }
 
+  /** 为当前任务创建手动快照，并刷新主进程返回的快照列表。 */
   async function handleCreateSnapshot() {
     if (!task) {
       setError(
@@ -784,7 +852,9 @@ export default function App() {
     }
   }
 
+  /** 删除快照；对象回收和引用计数由主进程负责。 */
   async function handleDeleteSnapshot(snapshotId: string) {
+    // 删除由主进程做引用计数 GC；成功后刷新列表。
     emitLog('info', 'renderer', 'snapshot:delete', { snapshotId })
     setBusy(true)
     setError(undefined)
@@ -801,7 +871,9 @@ export default function App() {
     }
   }
 
+  /** 把手动选择的快照包装成高置信度建议，复用统一回滚确认流程。 */
   function handleOpenSnapshotRollback(snapshotId: string) {
+    // 手动选择快照时构造一个 high confidence 建议，复用统一回滚确认对话框。
     const snapshot = snapshots?.snapshots.find((entry) => entry.id === snapshotId)
     if (!snapshot) {
       return
@@ -823,6 +895,7 @@ export default function App() {
     setRollbackDialogOpen(true)
   }
 
+  /** 执行回滚并刷新快照、预检和任务中的回滚建议。 */
   async function handleExecuteRollback(snapshotId: string) {
     emitLog('info', 'renderer', 'rollback:execute', { snapshotId })
     setBusy(true)
@@ -838,6 +911,7 @@ export default function App() {
       await refreshSnapshots()
 
       if (selectedTemplate) {
+        // 回滚会改变工具链/环境变量，必须重新预检才能继续创建任务。
         const nextPrecheck = await window.envSetup.runPrecheck({
           templateId: selectedTemplate.id,
           values,
@@ -862,6 +936,7 @@ export default function App() {
     }
   }
 
+  /** 导出诊断日志；用户取消保存时不视为错误。 */
   async function handleExportLogs(format: 'text' | 'json') {
     emitLog('info', 'renderer', 'log:export', { format })
     setBusy(true)
@@ -885,6 +960,7 @@ export default function App() {
   }
 
   return (
+    // 样式以内联为主，保持组件独立；颜色/间距与桌面应用浅色主题一致。
     <main
       style={{
         minHeight: '100vh',
@@ -1274,3 +1350,4 @@ export default function App() {
     </main>
   )
 }
+// 开始前清空上一轮进度；主进程会先创建自动快照再执行插件。

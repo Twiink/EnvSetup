@@ -1,3 +1,9 @@
+/**
+ * 验证数据库控制入口的输入校验、目录归属检查和同目录并发互斥。
+ *
+ * 服务层全部 mock，测试只关注“什么请求可以进入控制层”及 start/stop/restart
+ * 的调用顺序。
+ */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { controlManagedDatabase, validateDatabaseTarget } from '../../src/main/core/databaseControl'
 import {

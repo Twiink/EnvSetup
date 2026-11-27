@@ -1,5 +1,10 @@
 /**
- * 实现 Java 在各平台上的安装、清理与回滚策略。
+ * Java 安装插件（Temurin 直装 + SDKMAN）。
+ *
+ * 直装流下载 Adoptium Temurin，macOS 保留 `.jdk/Contents/Home`，Windows 解压
+ * 后移动为版本化目录；SDKMAN 流离线搭建固定版本 CLI，再用本地目录注册 JDK，
+ * 无需依赖在线安装脚本。Windows SDKMAN 需要 Git Bash；若系统没有，会先静默
+ * 安装固定版本 Git for Windows，然后通过 bash 执行 SDKMAN shell 脚本。
  */
 
 import { prepareExtractedArchive } from '../core/archiveCache'
@@ -32,30 +37,37 @@ const GIT_FOR_WINDOWS_SILENT_ARGS = [
   '/SP-',
 ]
 
+/** 当前语言文案。 */
 function translate(locale: AppLocale, text: { 'zh-CN': string; en: string }): string {
   return text[locale]
 }
 
+/** POSIX 单引号转义。 */
 function quoteShell(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** PowerShell 双引号转义。 */
 function quotePowerShell(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
 }
 
+/** PowerShell 单引号转义。 */
 function quotePowerShellSingle(value: string): string {
   return `'${value.replace(/'/g, "''")}'`
 }
 
+/** 生成 PowerShell 数组字面量，用于传递多参数安装器参数。 */
 function buildPowerShellArrayLiteral(values: string[]): string {
   return `@(${values.map((value) => quotePowerShell(value)).join(', ')})`
 }
 
+/** 生成 PowerShell here-string，用于把多行 bash 脚本写入临时文件。 */
 function buildPowerShellHereString(value: string): string {
   return `@'\n${value.replace(/\r\n/g, '\n')}\n'@`
 }
 
+/** 按工具查找已下载缓存文件。 */
 function resolveDownloadedArtifactPath(
   resolvedDownloads: DownloadResolvedArtifact[] | undefined,
   tool: DownloadArtifact['tool'],
@@ -63,24 +75,29 @@ function resolveDownloadedArtifactPath(
   return resolvedDownloads?.find((item) => item.artifact.tool === tool)?.localPath
 }
 
+/** 记录安装阶段耗时。 */
 function appendPhaseLog(logs: string[], phase: string, startedAt: number, detail?: string): void {
   const suffix = detail ? ` ${detail}` : ''
   logs.push(`phase=${phase} durationMs=${Date.now() - startedAt}${suffix}`)
 }
 
+/** 将任意版本字符串规范化为安全目录片段。 */
 function sanitizePathSegment(value: string): string {
   const sanitized = value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
   return sanitized.length > 0 ? sanitized : 'default'
 }
 
+/** 把 Windows 路径转换为 Git Bash 可接受的路径。 */
 function toBashPath(value: string): string {
   return value.replace(/\\/g, '/')
 }
 
+/** SDKMAN 本地 JDK 别名由主 feature 版本生成，便于区分多个本地 JDK。 */
 function buildSdkmanLocalJavaAlias(javaVersion: string): string {
   return `${sanitizePathSegment(extractFeatureVersion(javaVersion))}-local`
 }
 
+/** SDKMAN 下载 CLI 时使用的平台标识。 */
 function resolveSdkmanPlatform(platform: 'darwin' | 'win32'): string {
   if (platform === 'darwin') {
     return process.arch === 'x64' ? 'darwinx64' : 'darwinarm64'
@@ -88,6 +105,7 @@ function resolveSdkmanPlatform(platform: 'darwin' | 'win32'): string {
   return 'windowsx64'
 }
 
+/** 关闭交互/自更新，并强制 checksum；配置通过 here-string 写入 SDKMAN。 */
 const SDKMAN_CONFIG_LINES = [
   'sdkman_auto_answer=true',
   'sdkman_colour_enable=false',
@@ -105,6 +123,7 @@ const SDKMAN_CONFIG_LINES = [
 ]
 const SDKMAN_CANDIDATE_NAMES = ['java']
 
+/** Temurin 解压缓存目录及命中信息，供直装与 SDKMAN 流共享。 */
 type PreparedJavaInstallSources = {
   temurinArchiveDir?: string
   entries: Array<{
@@ -114,6 +133,7 @@ type PreparedJavaInstallSources = {
   }>
 }
 
+/** 为当前安装方式准备 Temurin 解压缓存；SDKMAN 流也会用到同一归档。 */
 async function prepareInstallSources(
   input: JavaPluginParams,
   resolvedDownloads: DownloadResolvedArtifact[],
@@ -151,10 +171,17 @@ function extractFeatureVersion(version: string): string {
   return version.split('.')[0]
 }
 
+/** Adoptium 的架构名与 Node/系统名称不同：macOS ARM 使用 `aarch64`。 */
 function resolveTemurinArch(): string {
   return process.arch === 'x64' ? 'x64' : 'aarch64'
 }
 
+/**
+ * 生成 Temurin 下载地址。
+ *
+ * 使用 latest GA 接口 + 选择版本的主 feature：版本可以在同一 feature 内滚动，
+ * 但 API 返回的实际补丁版本仍需在 verify 阶段通过 `java -version` 确认。
+ */
 function buildTemurinBinaryUrl(input: JavaPluginParams): string {
   const featureVersion = extractFeatureVersion(input.javaVersion)
   const os = input.platform === 'win32' ? 'windows' : 'mac'
@@ -162,10 +189,17 @@ function buildTemurinBinaryUrl(input: JavaPluginParams): string {
   return `${ADOPTIUM_BINARY_BASE_URL}/${featureVersion}/ga/${os}/${arch}/jdk/hotspot/normal/eclipse`
 }
 
+/** 返回 Temurin 在目标平台归档的扩展名。 */
 function resolveTemurinArchiveExtension(platform: JavaPluginParams['platform']): string {
   return platform === 'win32' ? '.zip' : '.tar.gz'
 }
 
+/**
+ * 生成 Java 下载计划。
+ *
+ * SDKMAN 需要 Temurin 归档 + SDKMAN CLI；Windows 还包含 Git for Windows，
+ * 但真实安装会在检测到已有 bash.exe 时跳过安装器。
+ */
 function buildDownloadPlan(input: JavaPluginParams): DownloadArtifact[] {
   if (input.javaManager === 'jdk') {
     return [
@@ -217,6 +251,7 @@ function buildDownloadPlan(input: JavaPluginParams): DownloadArtifact[] {
   ]
 }
 
+/** 供网络预检复用的下载计划入口；会校验参数与官方主机。 */
 export function planJavaDownloads(input: PluginExecutionInput): DownloadArtifact[] {
   const params = toJavaParams(input)
   const downloads = buildDownloadPlan(params)
@@ -224,10 +259,12 @@ export function planJavaDownloads(input: PluginExecutionInput): DownloadArtifact
   return downloads
 }
 
+/** 统一执行官方下载白名单校验，避免预检和安装使用不一致的信任边界。 */
 function assertOfficialDownloadPlan(downloads: DownloadArtifact[]): void {
   validateOfficialDownloads(downloads)
 }
 
+/** 校验管理器、版本、安装根和平台，保证命令生成阶段拿到完整参数。 */
 function toJavaParams(input: PluginExecutionInput): JavaPluginParams {
   const locale = input.locale ?? DEFAULT_LOCALE
 
@@ -285,6 +322,12 @@ function toJavaParams(input: PluginExecutionInput): JavaPluginParams {
   }
 }
 
+/**
+ * macOS Temurin 直装命令。
+ *
+ * 解压时使用 `--strip-components=1` 去掉官方顶层目录；缓存解压目录则原样复制，
+ * JAVA_HOME 指向 bundle 内的 Contents/Home。
+ */
 function buildDarwinStandaloneCommands(
   input: JavaPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -323,6 +366,12 @@ function buildDarwinStandaloneCommands(
   return commands
 }
 
+/**
+ * macOS SDKMAN 安装命令。
+ *
+ * 不使用在线 `get.sdkman.io` 脚本，而是解压固定 CLI、写平台/版本/配置/候选
+ * 文件，再用 `sdk install java <alias> <localDir>` 注册本地 Temurin 目录。
+ */
 function buildDarwinSdkmanCommands(
   input: JavaPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -388,6 +437,12 @@ function buildDarwinSdkmanCommands(
   return commands
 }
 
+/**
+ * Windows Temurin 直装命令。
+ *
+ * 官方 zip 解压后可能有 `jdk-*` 顶层目录；找到唯一顶层目录并移动内容，
+ * 使 JAVA_HOME 稳定指向版本化安装根。
+ */
 function buildWindowsStandaloneCommands(
   input: JavaPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -435,6 +490,14 @@ function buildWindowsStandaloneCommands(
   return commands
 }
 
+/**
+ * Windows SDKMAN 安装命令。
+ *
+ * SDKMAN 的 init 脚本只能由 bash 执行，因此：
+ * 1. 定位 bash.exe，缺失时用固定版本 Git for Windows 静默安装到工具根；
+ * 2. 写临时 bash 脚本搭建 SDKMAN 并注册本地 JDK；
+ * 3. 清理临时脚本/压缩包，失败退出码逐段检查。
+ */
 function buildWindowsSdkmanCommands(
   input: JavaPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -553,6 +616,7 @@ function buildWindowsSdkmanCommands(
   return commands
 }
 
+/** 按平台/安装方式选择命令构建器；缓存源只传递 Temurin 解压目录。 */
 export function buildInstallCommands(
   input: JavaPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -569,6 +633,12 @@ export function buildInstallCommands(
     : buildWindowsStandaloneCommands(input, resolvedDownloads, preparedSources?.temurinArchiveDir)
 }
 
+/**
+ * 验证命令。
+ *
+ * SDKMAN 流必须 source init 脚本后再执行 java -version，并检查 which java；
+ * 直装流直接调用版本目录中的 java，避免误用 PATH 上的其他 JDK。
+ */
 function buildVerifyCommands(input: JavaPluginParams): string[] {
   const installPaths = resolveJavaInstallPaths(input)
 
@@ -606,6 +676,7 @@ function buildVerifyCommands(input: JavaPluginParams): string[] {
   return [`& ${quotePowerShell(installPaths.standaloneJdkBinDir + '\\java.exe')} -version`]
 }
 
+/** 逐条执行 Java 安装/验证命令，保留 stdout/stderr 和进度事件。 */
 async function runCommands(
   commands: string[],
   platform: JavaPluginParams['platform'],
@@ -671,6 +742,7 @@ async function runCommands(
 
 const javaEnvPlugin = {
   async install(input: PluginExecutionInput): Promise<PluginInstallResult> {
+    // dry-run 只生成下载/命令计划；真跑才执行下载、缓存解压和安装命令。
     const params = toJavaParams(input)
     const installPaths = resolveJavaInstallPaths(params)
     const downloads = buildDownloadPlan(params)
@@ -727,6 +799,7 @@ const javaEnvPlugin = {
       }
 
       commands = buildInstallCommands(params, resolvedDownloads, preparedSources)
+      // 在修改 SDKMAN/JDK 目录前保存检查点，保证中断后可以定位已执行步骤。
       await checkpointInstall(input)
       const commandStartedAt = Date.now()
       const cmdOutput = await runCommands(commands, params.platform, input.onProgress, input.signal)
@@ -767,6 +840,7 @@ const javaEnvPlugin = {
     assertOfficialDownloadPlan(downloads)
 
     if (params.dryRun) {
+      // dry-run 验证不访问真实 JDK，只报告计划来源与目标。
       return {
         status: 'verified_success',
         checks:
@@ -792,6 +866,7 @@ const javaEnvPlugin = {
     )
 
     return {
+      // 命令执行成功且 java -version 输出可用，才认为验证通过。
       status: 'verified_success',
       checks: [
         ...(locale === 'zh-CN'

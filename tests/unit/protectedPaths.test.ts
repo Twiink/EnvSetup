@@ -42,63 +42,72 @@ describe('isCleanupAllowedPath on POSIX', () => {
     }
   })
 
-  it.skipIf(process.platform === 'win32')('rejects package manager roots but allows their kegs', () => {
-    for (const target of [
-      '/usr/local',
-      '/usr/local/bin',
-      '/usr/local/Cellar',
-      '/opt/homebrew',
-      '/opt/homebrew/bin',
-      '/opt/homebrew/opt',
-      '/Library/Java/JavaVirtualMachines',
-    ]) {
-      expect(isCleanupAllowedPath(target), target).toBe(false)
-    }
+  it.skipIf(process.platform === 'win32')(
+    'rejects package manager roots but allows their kegs',
+    () => {
+      for (const target of [
+        '/usr/local',
+        '/usr/local/bin',
+        '/usr/local/Cellar',
+        '/opt/homebrew',
+        '/opt/homebrew/bin',
+        '/opt/homebrew/opt',
+        '/Library/Java/JavaVirtualMachines',
+      ]) {
+        expect(isCleanupAllowedPath(target), target).toBe(false)
+      }
 
-    for (const target of [
-      '/usr/local/mysql-8.4.0',
-      '/opt/homebrew/Cellar/git/2.47.1',
-      '/opt/jdk-21',
-      '/Library/Java/JavaVirtualMachines/temurin-21.jdk',
-    ]) {
-      expect(isCleanupAllowedPath(target), target).toBe(true)
-    }
-  })
+      for (const target of [
+        '/usr/local/mysql-8.4.0',
+        '/opt/homebrew/Cellar/git/2.47.1',
+        '/opt/jdk-21',
+        '/Library/Java/JavaVirtualMachines/temurin-21.jdk',
+      ]) {
+        expect(isCleanupAllowedPath(target), target).toBe(true)
+      }
+    },
+  )
 
-  it.skipIf(process.platform === 'win32')('rejects the home directory, its ancestors and common subdirectories', () => {
-    const home = homedir()
+  it.skipIf(process.platform === 'win32')(
+    'rejects the home directory, its ancestors and common subdirectories',
+    () => {
+      const home = homedir()
 
-    for (const target of [
-      home,
-      join(home, 'bin'),
-      join(home, '.local'),
-      join(home, '.local', 'bin'),
-      join(home, '.config'),
-      join(home, 'Library'),
-      join(home, 'Documents'),
-      join(home, '.ssh'),
-      join(home, '.ssh', 'id_ed25519'),
-      join(home, '.envsetup-data'),
-      join(home, '.envsetup-data', 'toolchain'),
-    ]) {
-      expect(isCleanupAllowedPath(target), target).toBe(false)
-    }
+      for (const target of [
+        home,
+        join(home, 'bin'),
+        join(home, '.local'),
+        join(home, '.local', 'bin'),
+        join(home, '.config'),
+        join(home, 'Library'),
+        join(home, 'Documents'),
+        join(home, '.ssh'),
+        join(home, '.ssh', 'id_ed25519'),
+        join(home, '.envsetup-data'),
+        join(home, '.envsetup-data', 'toolchain'),
+      ]) {
+        expect(isCleanupAllowedPath(target), target).toBe(false)
+      }
 
-    for (const target of [
-      join(home, '.nvm'),
-      join(home, '.sdkman', 'candidates', 'java'),
-      join(home, 'bin', 'mvn'),
-      join(home, '.envsetup-data', 'toolchain', 'node'),
-    ]) {
-      expect(isCleanupAllowedPath(target), target).toBe(true)
-    }
-  })
+      for (const target of [
+        join(home, '.nvm'),
+        join(home, '.sdkman', 'candidates', 'java'),
+        join(home, 'bin', 'mvn'),
+        join(home, '.envsetup-data', 'toolchain', 'node'),
+      ]) {
+        expect(isCleanupAllowedPath(target), target).toBe(true)
+      }
+    },
+  )
 
-  it.skipIf(process.platform === 'win32')('allows paths inside temp directories but not the temp roots', () => {
-    expect(isCleanupAllowedPath('/tmp')).toBe(false)
-    expect(isCleanupAllowedPath('/tmp/envsetup-node-123')).toBe(true)
-    expect(isCleanupAllowedPath('/var/tmp/envsetup-node-123')).toBe(true)
-  })
+  it.skipIf(process.platform === 'win32')(
+    'allows paths inside temp directories but not the temp roots',
+    () => {
+      expect(isCleanupAllowedPath('/tmp')).toBe(false)
+      expect(isCleanupAllowedPath('/tmp/envsetup-node-123')).toBe(true)
+      expect(isCleanupAllowedPath('/var/tmp/envsetup-node-123')).toBe(true)
+    },
+  )
 
   it('rejects relative and empty paths', () => {
     expect(isCleanupAllowedPath('')).toBe(false)

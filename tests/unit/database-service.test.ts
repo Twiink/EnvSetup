@@ -1,3 +1,8 @@
+/**
+ * 验证数据库初始化边界：端口范围、端口占用检测和非空目录保护。
+ *
+ * 不启动真实数据库，重点确认错误路径不会结束外部进程或覆盖用户文件。
+ */
 import { createServer } from 'node:net'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'

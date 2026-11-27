@@ -1,5 +1,10 @@
 /**
- * 实现 Redis 在各平台上的一键安装与校验策略。
+ * Redis 安装插件（macOS 源码构建 + Windows Memurai + 包管理器）。
+ *
+ * macOS 直装从 redis.io 下载源码并 `make`，产物在 `src/`；Windows 直装使用
+ * 与 Redis 兼容的 Memurai Developer MSI，安装后按 Memurai/Redis 二进制名
+ * 定位服务端和客户端。模板提供 dataDir/port 时，databaseService 负责 AOF、
+ * 本地监听、随机凭据（如适用）和 PING 验证。
  */
 
 import { buildRedisEnvChanges, resolveRedisInstallPaths } from '../core/platform'
@@ -38,18 +43,22 @@ const MEMURAI_LTS_RELEASES = {
 const HOMEBREW_INSTALL_URL = 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
 const SCOOP_INSTALL_URL = 'https://get.scoop.sh'
 
+/** 当前语言文案。 */
 function translate(locale: AppLocale, text: { 'zh-CN': string; en: string }): string {
   return text[locale]
 }
 
+/** POSIX 单引号转义。 */
 function quoteShell(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** PowerShell 双引号转义。 */
 function quotePowerShell(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
 }
 
+/** 在 PowerShell 中检查管理员权限并抛出可操作错误。 */
 function buildWindowsAdministratorCheck(message: string): string {
   return [
     '$isAdministrator = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
@@ -57,6 +66,7 @@ function buildWindowsAdministratorCheck(message: string): string {
   ].join('; ')
 }
 
+/** 按工具查找下载缓存。 */
 function resolveDownloadedArtifactPath(
   resolvedDownloads: DownloadResolvedArtifact[] | undefined,
   tool: DownloadArtifact['tool'],
@@ -64,11 +74,13 @@ function resolveDownloadedArtifactPath(
   return resolvedDownloads?.find((item) => item.artifact.tool === tool)?.localPath
 }
 
+/** 记录阶段耗时。 */
 function appendPhaseLog(logs: string[], phase: string, startedAt: number, detail?: string): void {
   const suffix = detail ? ` ${detail}` : ''
   logs.push(`phase=${phase} durationMs=${Date.now() - startedAt}${suffix}`)
 }
 
+/** 选择展示/直装用的 Redis 版本；Windows 默认只暴露有 Memurai 映射的版本。 */
 function resolveSelectedRedisVersion(input: RedisPluginParams): string {
   return (
     input.redisVersion ??
@@ -78,18 +90,27 @@ function resolveSelectedRedisVersion(input: RedisPluginParams): string {
   )
 }
 
+/** Redis 版本到 Memurai 发布版本/下载别名的映射。 */
 function resolveMemuraiRelease(redisVersion: string) {
   return MEMURAI_LTS_RELEASES[redisVersion as keyof typeof MEMURAI_LTS_RELEASES]
 }
 
+/** macOS Homebrew 使用 redis 公式。 */
 function resolveRedisHomebrewFormula(_input: RedisPluginParams): string {
   return 'redis'
 }
 
+/** Windows Scoop 使用 redis@<version> 包名。 */
 function resolveRedisScoopPackage(input: RedisPluginParams): string {
   return `redis@${resolveSelectedRedisVersion(input)}`
 }
 
+/**
+ * 生成官方下载地址。
+ *
+ * Windows 的 Memurai 下载页先返回 JSON 间接地址，由 download 层处理；
+ * 对没有映射的直装版本明确报错，避免生成不可执行计划。
+ */
 function buildRedisDirectArchiveUrl(input: RedisPluginParams): string {
   const selectedVersion = resolveSelectedRedisVersion(input)
 
@@ -105,14 +126,20 @@ function buildRedisDirectArchiveUrl(input: RedisPluginParams): string {
   return `https://download.redis.io/releases/redis-${selectedVersion}.tar.gz`
 }
 
+/** 定位 brew 并兼容标准安装前缀。 */
 function buildResolveHomebrewCommand(): string {
   return 'BREW_BIN="$(command -v brew || true)"; if [ -z "$BREW_BIN" ]; then for CANDIDATE in /opt/homebrew/bin/brew /usr/local/bin/brew; do if [ -x "$CANDIDATE" ]; then BREW_BIN="$CANDIDATE"; break; fi; done; fi'
 }
 
+/** 定位 Scoop 并推导 `$env:SCOOP`。 */
 function buildResolveScoopCommand(): string {
   return "$scoop = $null; $candidate = Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd'; if (Test-Path $candidate) { $scoop = $candidate }; if (-not $scoop) { $scoop = Get-Command 'scoop.cmd' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if (-not $scoop) { $scoop = Get-Command 'scoop' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1 }; if ($scoop -and -not $env:SCOOP) { $env:SCOOP = Split-Path (Split-Path $scoop -Parent) -Parent }"
 }
 
+/**
+ * 生成 `Get-ScoopRedisCommand`，依次从前缀 bin 与 shims 中寻找
+ * redis-server/redis-cli 可执行文件。
+ */
 function buildResolveScoopRedisCommandFunction(): string {
   return [
     'function Get-ScoopRedisCommand {',
@@ -142,6 +169,7 @@ function buildResolveScoopRedisCommandFunction(): string {
   ].join('\n')
 }
 
+/** Memurai MSI 文件名使用其自身发布版本，而不是 Redis 兼容版本。 */
 function buildDirectArchiveFileName(input: RedisPluginParams): string {
   const selectedVersion = resolveSelectedRedisVersion(input)
 
@@ -150,10 +178,17 @@ function buildDirectArchiveFileName(input: RedisPluginParams): string {
     : `redis-${selectedVersion}.tar.gz`
 }
 
+/** macOS 源码归档展开后的固定目录名。 */
 function buildDirectExtractedDirName(input: RedisPluginParams): string {
   return `redis-${resolveSelectedRedisVersion(input)}`
 }
 
+/**
+ * 生成 Memurai 的 MSI 卸载命令。
+ *
+ * 从 HKCU/HKLM 的 Uninstall 注册表找到 Memurai 产品码，调用 msiexec /x；
+ * 要求管理员权限。只有 MSI 卸载后仍存在安装目录时才做目录兜底清理。
+ */
 function buildMemuraiCleanupCommand(installDir?: string): string {
   const removeInstallDir = installDir
     ? `if (Test-Path ${quotePowerShell(installDir)}) { Remove-Item -LiteralPath ${quotePowerShell(installDir)} -Recurse -Force -ErrorAction SilentlyContinue }`
@@ -178,6 +213,11 @@ function buildMemuraiCleanupCommand(installDir?: string): string {
     .join('; ')
 }
 
+/**
+ * 生成 Redis 下载计划。
+ *
+ * 直装流：macOS 源码包或 Windows Memurai MSI；包管理器流下载 bootstrap 脚本。
+ */
 function buildDownloadPlan(input: RedisPluginParams): DownloadArtifact[] {
   if (input.redisManager === 'redis') {
     const selectedVersion = resolveSelectedRedisVersion(input)
@@ -218,6 +258,7 @@ function buildDownloadPlan(input: RedisPluginParams): DownloadArtifact[] {
   ]
 }
 
+/** 供网络预检复用的下载计划入口。 */
 export function planRedisDownloads(input: PluginExecutionInput): DownloadArtifact[] {
   const params = toRedisParams(input)
   const downloads = buildDownloadPlan(params)
@@ -225,6 +266,7 @@ export function planRedisDownloads(input: PluginExecutionInput): DownloadArtifac
   return downloads
 }
 
+/** 校验 Redis 管理器/路径/平台，并保留版本、回调、缓存目录。 */
 function toRedisParams(input: PluginExecutionInput): RedisPluginParams {
   const locale = input.locale ?? DEFAULT_LOCALE
 
@@ -276,6 +318,12 @@ function toRedisParams(input: PluginExecutionInput): RedisPluginParams {
   }
 }
 
+/**
+ * macOS 直装命令。
+ *
+ * 下载源码后解压、`make BUILD_TLS=no MALLOC=libc`；构建产物位于 src，
+ * 由 platform 层据此设置 REDIS_HOME/PATH。
+ */
 function buildDarwinDirectCommands(
   input: RedisPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -296,6 +344,7 @@ function buildDarwinDirectCommands(
   ]
 }
 
+/** macOS Homebrew 安装命令；已存在 redis 公式时不升级。 */
 function buildDarwinPackageCommands(
   input: RedisPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -311,6 +360,12 @@ function buildDarwinPackageCommands(
   ]
 }
 
+/**
+ * Windows 直装命令。
+ *
+ * 通过 msiexec 静默安装 Memurai，关闭服务/防火墙/自动 PATH 写入，
+ * 由 EnvSetup 自己管理进程与环境，避免产生系统级服务。
+ */
 function buildWin32DirectCommands(
   input: RedisPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -328,6 +383,7 @@ function buildWin32DirectCommands(
   ]
 }
 
+/** Windows Scoop 安装命令；Scoop 缺失时执行官方 bootstrap。 */
 function buildWin32PackageCommands(
   input: RedisPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -343,6 +399,7 @@ function buildWin32PackageCommands(
   ]
 }
 
+/** 按管理器/平台选择安装命令。 */
 function buildInstallCommands(
   input: RedisPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
@@ -358,6 +415,7 @@ function buildInstallCommands(
     : buildDarwinPackageCommands(input, resolvedDownloads)
 }
 
+/** macOS 验证：直装走源码构建目录，Homebrew 走公式前缀。 */
 function buildDarwinVerifyCommands(input: RedisPluginParams): string[] {
   const installPaths = resolveRedisInstallPaths(input)
 
@@ -373,6 +431,7 @@ function buildDarwinVerifyCommands(input: RedisPluginParams): string[] {
   ]
 }
 
+/** Windows 验证：直装走 Memurai/Redis 候选文件，Scoop 走前缀/shim 探测。 */
 function buildWin32VerifyCommands(input: RedisPluginParams): string[] {
   const installPaths = resolveRedisInstallPaths(input)
 
@@ -387,12 +446,18 @@ function buildWin32VerifyCommands(input: RedisPluginParams): string[] {
   ]
 }
 
+/** 按平台选择 Redis 版本验证命令。 */
 function buildVerifyCommands(input: RedisPluginParams): string[] {
   return input.platform === 'win32'
     ? buildWin32VerifyCommands(input)
     : buildDarwinVerifyCommands(input)
 }
 
+/**
+ * 生成 Redis 插件级回滚命令。
+ *
+ * Windows Memurai 必须走 MSI 卸载；macOS 直装依赖快照；包管理器流卸载公式/包。
+ */
 function buildRollbackCommands(input: RedisPluginParams): string[] {
   if (input.redisManager === 'redis') {
     return input.platform === 'win32'
@@ -412,6 +477,12 @@ function buildRollbackCommands(input: RedisPluginParams): string[] {
   ]
 }
 
+/**
+ * 逐条执行 Redis 安装/验证命令。
+ *
+ * Windows 的 MSI 安装/卸载可能触发权限错误，此时只对权限错误做一次整体提权重试；
+ * 其他错误立即失败，避免重复执行已部分成功的安装。
+ */
 async function runCommands(
   commands: string[],
   platform: RedisPluginParams['platform'],
@@ -503,6 +574,7 @@ async function runCommands(
 
 const redisEnvPlugin = {
   async install(input: PluginExecutionInput): Promise<PluginInstallResult> {
+    // 先安装二进制，再初始化 AOF 数据目录并启动/验证 Redis。
     const params = toRedisParams(input)
     const installPaths = resolveRedisInstallPaths(params)
     const downloads = buildDownloadPlan(params)
@@ -568,6 +640,7 @@ const redisEnvPlugin = {
         },
         'redis',
       )
+      // PING/doc-dir 验证失败会阻止任务成功，避免留下“文件已装但服务不可用”的状态。
       if (service) logs.push(...(await verifyDatabaseService(service, input.signal)))
     }
 
@@ -620,6 +693,7 @@ const redisEnvPlugin = {
     validateOfficialDownloads(downloads)
 
     if (params.dryRun) {
+      // dry-run 没有启动服务，只报告安装计划。
       return {
         status: 'verified_success',
         checks:
@@ -639,6 +713,7 @@ const redisEnvPlugin = {
 
     const servicePaths = databaseServicePaths(input, 'redis')
     if (servicePaths) {
+      // 有数据目录时验证实际运行中的 Redis/Memurai，而非仅执行 --version。
       const service = await readDatabaseService(servicePaths.dataDir)
       if (!service) throw new Error('Database service was not initialized.')
       return {
