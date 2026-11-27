@@ -12,3 +12,8 @@ GEMINI.md
 action
 .playwright-mcp
 .DS_Store
+# OpenViking local-only state; config.json stays trackable
+.openviking/config.local.json
+.openviking/media/
+.openviking/downloads/
+.openviking/pending-memory.md

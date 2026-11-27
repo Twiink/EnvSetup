@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "peer": {
+    "id": "github.com-twiink-envsetup"
+  },
+  "recall": {
+    "enabled": true,
+    "peer_scope": "actor"
+  },
+  "capture": {
+    "enabled": true
+  }
+}
