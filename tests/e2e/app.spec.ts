@@ -501,3 +501,117 @@ test.describe('dev dry-run rollback', () => {
     })
   }
 })
+
+test.describe('ui shell (platform independent)', () => {
+  test('persists the English locale across a reload', async () => {
+    const { app, page } = await launchZhApp()
+    try {
+      await page.getByRole('button', { name: 'English' }).click()
+      await expect(page.getByRole('heading', { name: 'EnvSetup' })).toBeVisible()
+      expect(await page.evaluate(() => document.documentElement.lang)).toBe('en')
+
+      await page.reload()
+
+      await expect(page.getByRole('heading', { name: 'EnvSetup' })).toBeVisible()
+      expect(await page.evaluate(() => window.localStorage.getItem('envsetup.locale'))).toBe('en')
+    } finally {
+      await app.close()
+    }
+  })
+
+  test('opens the beginner guide and returns to the workspace without re-running precheck', async () => {
+    const { app, page } = await launchZhApp()
+    try {
+      await selectNodeTemplate(page)
+      await page.getByRole('button', { name: '运行预检' }).click()
+      await expect(page.getByTestId('precheck-level-badge')).toContainText(/通过|警告|阻塞/, {
+        timeout: 30_000,
+      })
+      const badgeBefore = await page.getByTestId('precheck-level-badge').textContent()
+
+      await page.getByRole('button', { name: '新手知识' }).click()
+      await expect(
+        page.getByRole('heading', { name: '给小白用户的常用命令与基础概念' }),
+      ).toBeVisible()
+      await expect(page.getByTestId('precheck-level-badge')).toHaveCount(0)
+
+      await page.getByRole('button', { name: '环境配置' }).click()
+
+      await expect(page.getByTestId('precheck-level-badge')).toHaveText(badgeBefore ?? '')
+    } finally {
+      await app.close()
+    }
+  })
+
+  test('invalidates the precheck result when a template field changes', async () => {
+    const { app, page } = await launchZhApp()
+    try {
+      await selectNodeTemplate(page)
+      await page.getByRole('button', { name: '运行预检' }).click()
+      await expect(page.getByTestId('precheck-level-badge')).toContainText(/通过|警告|阻塞/, {
+        timeout: 30_000,
+      })
+      await expect(page.getByTestId('create-task-button')).toBeEnabled()
+
+      await page.locator('input[id="node.installRootDir"]').fill('/tmp/envsetup-e2e-changed')
+
+      await expect(page.getByTestId('precheck-level-badge')).toHaveCount(0)
+      await expect(page.getByTestId('create-task-button')).toBeDisabled()
+    } finally {
+      await app.close()
+    }
+  })
+
+  test('snapshot list and database status round-trip through IPC', async () => {
+    const { app, page } = await launchZhApp()
+    try {
+      const snapshotPanel = page.getByRole('heading', { name: '快照' })
+      await expect(snapshotPanel).toBeVisible()
+      // 空数据目录下尚无快照；按钮可点击但任务不存在时主进程应给出明确错误。
+      await page.getByRole('button', { name: '创建快照' }).click()
+      await expect(page.getByRole('alert')).toContainText('请先创建任务')
+
+      await selectRedisTemplate(page)
+      const panel = page.getByRole('region', { name: 'Redis 服务管理' })
+      await expect(panel.getByRole('status')).toContainText('尚未安装')
+      await expect(panel.getByRole('button', { name: '启动', exact: true })).toBeDisabled()
+      await expect(panel.getByRole('button', { name: '停止', exact: true })).toBeDisabled()
+    } finally {
+      await app.close()
+    }
+  })
+
+  test('bootstrap exposes every built-in template and non-empty version lists', async () => {
+    const { app, page } = await launchZhApp({ ENVSETUP_SKIP_NETWORK_CHECKS: '1' })
+    try {
+      const bootstrap = await page.evaluate(() => window.envSetup.loadBootstrap())
+      expect(bootstrap.templates.map((template) => template.id).sort()).toEqual([
+        'git-template',
+        'java-template',
+        'maven-template',
+        'mysql-template',
+        'node-template',
+        'python-template',
+        'redis-template',
+      ])
+      // 版本列表可能因离线回退到内置默认值，但绝不能为空。
+      for (const versions of [
+        bootstrap.nodeLtsVersions,
+        bootstrap.javaLtsVersions,
+        bootstrap.pythonVersions,
+        bootstrap.gitVersions,
+        bootstrap.mysqlVersions,
+        bootstrap.redisVersions,
+        bootstrap.mavenVersions,
+      ]) {
+        expect(versions.length).toBeGreaterThan(0)
+        expect(versions.every((version: string) => typeof version === 'string')).toBe(true)
+      }
+      for (const template of bootstrap.templates) {
+        expect(template.platforms).toContain(process.platform === 'win32' ? 'win32' : 'darwin')
+      }
+    } finally {
+      await app.close()
+    }
+  })
+})

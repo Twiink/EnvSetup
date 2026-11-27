@@ -2,7 +2,7 @@
  * ipc 模块的单元测试。
  */
 
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -37,16 +37,24 @@ const snapshotStub: Snapshot = {
 }
 
 const showOpenDialog = vi.fn()
+const showSaveDialog = vi.fn()
 const getFocusedWindow = vi.fn()
 const send = vi.fn()
 const getVersion = vi.fn(() => '0.2.4')
 const isPackaged = false
 const runtimePlatform = (process.platform === 'win32' ? 'win32' : 'darwin') as const
 
+vi.mock('../../src/main/core/appLogger', async (original) => ({
+  ...(await original<typeof import('../../src/main/core/appLogger')>()),
+  buildExportContent: vi.fn(async () => '[INFO] line one\n[ERROR] line two\n'),
+  logInfo: vi.fn(),
+  logWarn: vi.fn(),
+  writeLog: vi.fn(),
+}))
 vi.mock('electron', () => ({
   app: { isPackaged, getVersion },
   BrowserWindow: { getFocusedWindow },
-  dialog: { showOpenDialog },
+  dialog: { showOpenDialog, showSaveDialog },
   ipcMain: { handle },
 }))
 
@@ -98,6 +106,17 @@ vi.mock('../../src/main/core/environment', () => ({
 }))
 
 vi.mock('../../src/main/core/executionMode', () => ({ resolveDryRun: vi.fn(() => true) }))
+vi.mock('../../src/main/core/databaseService', () => ({
+  getDatabaseStatus: vi.fn(),
+  stopDatabasesInPaths: vi.fn(async () => []),
+  resumeDatabasesInPaths: vi.fn(async () => undefined),
+  removeDatabaseAutostartsInPaths: vi.fn(async () => undefined),
+}))
+vi.mock('../../src/main/core/databaseControl', async (importOriginal) => ({
+  // validateDatabaseTarget 是纯校验函数，保留真实实现以验证 IPC 入参边界。
+  ...(await importOriginal<typeof import('../../src/main/core/databaseControl')>()),
+  controlManagedDatabase: vi.fn(),
+}))
 vi.mock('../../src/main/core/enhancedPrecheck', () => ({
   runPrecheck: vi.fn(async (pluginResults) => ({
     plan: {
@@ -350,8 +369,32 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   showOpenDialog.mockReset()
+  showSaveDialog.mockReset()
   getFocusedWindow.mockReset()
   send.mockReset()
+  const appLoggerMod = await import('../../src/main/core/appLogger')
+  const databaseServiceMod = await import('../../src/main/core/databaseService')
+  const databaseControlMod = await import('../../src/main/core/databaseControl')
+  vi.mocked(appLoggerMod.writeLog).mockReset()
+  vi.mocked(appLoggerMod.logInfo).mockReset()
+  vi.mocked(appLoggerMod.buildExportContent).mockReset()
+  vi.mocked(appLoggerMod.buildExportContent).mockResolvedValue(
+    '[INFO] line one\n[ERROR] line two\n',
+  )
+  vi.mocked(databaseServiceMod.getDatabaseStatus).mockReset()
+  vi.mocked(databaseServiceMod.getDatabaseStatus).mockResolvedValue({
+    tool: 'redis',
+    dataDir: '/Users/demo/Redis',
+    state: 'stopped',
+    autoStart: false,
+  })
+  vi.mocked(databaseControlMod.controlManagedDatabase).mockReset()
+  vi.mocked(databaseControlMod.controlManagedDatabase).mockResolvedValue({
+    tool: 'redis',
+    dataDir: '/Users/demo/Redis',
+    state: 'running',
+    autoStart: false,
+  })
 
   const envMod = await import('../../src/main/core/envPersistence')
   const envCoreMod = await import('../../src/main/core/environment')
@@ -1036,6 +1079,141 @@ describe('registerIpcHandlers', () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true })
     }
+  })
+
+  it('delegates database status to the service layer after validating the target', async () => {
+    const databaseServiceMod = await import('../../src/main/core/databaseService')
+
+    const status = await handlers.get('database:status')?.(
+      {},
+      {
+        tool: 'redis',
+        dataDir: '/Users/demo/Redis',
+      },
+    )
+
+    expect(databaseServiceMod.getDatabaseStatus).toHaveBeenCalledWith('redis', '/Users/demo/Redis')
+    expect(status).toMatchObject({ tool: 'redis', state: 'stopped' })
+    await expect(
+      handlers.get('database:status')?.({}, { tool: 'mysql', dataDir: 'relative/path' }),
+    ).rejects.toThrow('Invalid')
+  })
+
+  it('delegates database control while idle and rejects it during a running task', async () => {
+    const databaseControlMod = await import('../../src/main/core/databaseControl')
+    const payload = { tool: 'redis', dataDir: '/Users/demo/Redis', action: 'stop' }
+
+    await handlers.get('database:control')?.({}, payload)
+    expect(databaseControlMod.controlManagedDatabase).toHaveBeenCalledWith(payload)
+
+    // 通过 task:start 制造一个未结束的后台任务，再验证数据库控制被拒绝。
+    const taskMod = await import('../../src/main/core/task')
+    let releaseExecution!: (task: InstallTask) => void
+    vi.mocked(taskMod.executeTask).mockImplementationOnce(
+      () =>
+        new Promise<InstallTask>((resolve) => {
+          releaseExecution = resolve
+        }),
+    )
+    await handlers.get('task:start')?.({}, 'task-1')
+    await vi.waitFor(() => expect(taskMod.executeTask).toHaveBeenCalled())
+    await expect(handlers.get('database:control')?.({}, payload)).rejects.toThrow(
+      'Wait for the installation task to finish',
+    )
+    releaseExecution({
+      ...(await taskMod.loadTask('task-1', '/tmp/tasks')),
+      status: 'succeeded',
+    })
+    await vi.waitFor(() =>
+      expect(handlers.get('database:control')?.({}, payload)).resolves.toBeDefined(),
+    )
+  })
+
+  it('routes renderer log entries to the logger by level', async () => {
+    const appLoggerMod = await import('../../src/main/core/appLogger')
+
+    await handlers.get('log:write')?.(
+      {},
+      { level: 'error', source: 'renderer', message: 'precheck failed' },
+    )
+    await handlers.get('log:write')?.(
+      {},
+      { level: 'info', source: 'renderer', message: 'task created', context: { id: 'task-1' } },
+    )
+
+    expect(appLoggerMod.writeLog).toHaveBeenNthCalledWith(1, {
+      level: 'error',
+      source: 'renderer',
+      message: 'precheck failed',
+    })
+    expect(appLoggerMod.writeLog).toHaveBeenNthCalledWith(2, {
+      level: 'info',
+      source: 'renderer',
+      message: 'task created',
+      context: { id: 'task-1' },
+    })
+  })
+
+  it('exports logs to the chosen path and summarizes entry counts', async () => {
+    const appLoggerMod = await import('../../src/main/core/appLogger')
+    const exportDir = await mkdtemp(join(tmpdir(), 'envsetup-ipc-export-'))
+    const exportPath = join(exportDir, 'envsetup-logs.log')
+    showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath: exportPath })
+
+    try {
+      const result = await handlers.get('log:export')?.({}, 'text')
+
+      expect(showSaveDialog).toHaveBeenCalledWith(
+        expect.objectContaining({ filters: [{ name: 'Log', extensions: ['log', 'txt'] }] }),
+      )
+      expect(appLoggerMod.buildExportContent).toHaveBeenCalledWith('text')
+      expect(await readFile(exportPath, 'utf8')).toBe('[INFO] line one\n[ERROR] line two\n')
+      expect(result).toEqual({
+        filePath: exportPath,
+        totalEntries: 2,
+        infoCount: 1,
+        errorCount: 1,
+      })
+    } finally {
+      await rm(exportDir, { recursive: true, force: true })
+    }
+  })
+
+  it('returns undefined without writing when the log export is canceled', async () => {
+    const appLoggerMod = await import('../../src/main/core/appLogger')
+    showSaveDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+
+    await expect(handlers.get('log:export')?.({}, 'json')).resolves.toBeUndefined()
+    expect(showSaveDialog).toHaveBeenCalledWith(
+      expect.objectContaining({ filters: [{ name: 'JSON', extensions: ['json'] }] }),
+    )
+    expect(appLoggerMod.buildExportContent).not.toHaveBeenCalled()
+  })
+
+  it('caches bootstrap data and reloads it after derived caches are cleared', async () => {
+    const templateMod = await import('../../src/main/core/template')
+    const first = await handlers.get('bootstrap:load')?.({})
+    const second = await handlers.get('bootstrap:load')?.({})
+    expect(second).toBe(first)
+    expect(templateMod.loadTemplatesFromDirectory).toHaveBeenCalledTimes(1)
+
+    // 真实清理会清空派生缓存，下一次 bootstrap 必须重新读取模板。
+    const executionModeMod = await import('../../src/main/core/executionMode')
+    vi.mocked(executionModeMod.resolveDryRun).mockReturnValueOnce(false)
+    await handlers.get('environment:cleanup')?.(
+      {},
+      {
+        id: 'node:global:/usr/bin/node',
+        tool: 'node',
+        kind: 'global',
+        path: '/usr/bin/node',
+        source: 'PATH',
+        cleanupSupported: true,
+      },
+    )
+    const third = await handlers.get('bootstrap:load')?.({})
+    expect(third).not.toBe(first)
+    expect(templateMod.loadTemplatesFromDirectory).toHaveBeenCalledTimes(2)
   })
 
   describe.each([

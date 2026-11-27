@@ -1256,4 +1256,153 @@ describe('App', () => {
       })
     })
   })
+
+  it('invalidates a passing precheck when the template or a field value changes', async () => {
+    render(<App />)
+
+    await runPassingPrecheck()
+    expect(screen.getByTestId('create-task-button')).toBeEnabled()
+
+    fireEvent.change(screen.getByLabelText('Node 版本'), { target: { value: '22.22.1' } })
+    await waitFor(() => {
+      expect(screen.queryByText('当前预检项均已通过。')).not.toBeInTheDocument()
+    })
+    expect(screen.getByTestId('create-task-button')).toBeDisabled()
+
+    await clickEnabledButton('运行预检')
+    await screen.findByText('当前预检项均已通过。')
+    fireEvent.click(await screen.findByRole('button', { name: 'Java 开发环境' }))
+
+    expect(screen.queryByText('当前预检项均已通过。')).not.toBeInTheDocument()
+    expect(runPrecheck).toHaveBeenCalledTimes(2)
+    // 未提供专用文案的字段回退显示 key 本身。
+    await screen.findByLabelText('java.javaVersion')
+    expect(screen.getByLabelText('java.javaVersion')).toHaveValue('21.0.6')
+  })
+
+  it('ignores task progress events that belong to another task', async () => {
+    render(<App />)
+
+    await runPassingPrecheck()
+    await clickEnabledButton('创建任务')
+    await screen.findByText('草稿')
+
+    await emitTaskProgress({
+      taskId: 'other-task',
+      pluginId: 'node-env',
+      type: 'command_start',
+      message: 'unrelated',
+      timestamp: new Date().toISOString(),
+    })
+
+    expect(screen.queryByText('unrelated')).not.toBeInTheDocument()
+    expect(screen.getByText('草稿')).toBeInTheDocument()
+  })
+
+  it('shows bootstrap failures instead of an empty workspace', async () => {
+    const loadBootstrap = vi.fn().mockRejectedValue(new Error('templates directory missing'))
+    Object.defineProperty(window, 'envSetup', {
+      configurable: true,
+      writable: true,
+      value: { ...window.envSetup, loadBootstrap },
+    })
+
+    render(<App />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('templates directory missing')
+    expect(screen.getByTestId('create-task-button')).toBeDisabled()
+  })
+
+  it('shows an empty-template bootstrap as an actionable error', async () => {
+    Object.defineProperty(window, 'envSetup', {
+      configurable: true,
+      writable: true,
+      value: {
+        ...window.envSetup,
+        loadBootstrap: vi.fn().mockResolvedValue({
+          templates: [],
+          nodeLtsVersions: [],
+          javaLtsVersions: [],
+          pythonVersions: [],
+          gitVersions: [],
+          mysqlVersions: [],
+          redisVersions: [],
+          mavenVersions: [],
+          loadedAt: new Date().toISOString(),
+        }),
+      },
+    })
+
+    render(<App />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('No templates found')
+  })
+
+  it('surfaces precheck failures and keeps task creation disabled', async () => {
+    runPrecheck.mockRejectedValueOnce(new Error('port 3306 is already in use'))
+    render(<App />)
+
+    await clickEnabledButton('运行预检')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('port 3306 is already in use')
+    expect(screen.getByTestId('create-task-button')).toBeDisabled()
+    await waitFor(() => expect(screen.getByRole('button', { name: '运行预检' })).toBeEnabled())
+  })
+
+  it('surfaces plugin import failures without clearing the selected template', async () => {
+    importPluginFromPath.mockRejectedValueOnce(new Error('incompatible plugin version'))
+    render(<App />)
+    await screen.findByText('Node.js 开发环境')
+
+    fireEvent.click(await screen.findByRole('button', { name: '导入插件' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('incompatible plugin version')
+    expect(screen.getByText('Node.js 开发环境')).toBeInTheDocument()
+    expect(screen.queryByText('插件导入成功')).not.toBeInTheDocument()
+  })
+
+  it('does nothing when the plugin import picker is canceled', async () => {
+    pickPluginImportPath.mockResolvedValueOnce(undefined)
+    render(<App />)
+    await screen.findByText('Node.js 开发环境')
+
+    fireEvent.click(await screen.findByRole('button', { name: '导入插件' }))
+
+    await waitFor(() => expect(pickPluginImportPath).toHaveBeenCalled())
+    expect(importPluginFromPath).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('closes the rollback dialog without executing a rollback', async () => {
+    render(<App />)
+    await runPassingPrecheck()
+    await clickEnabledButton('创建任务')
+    await screen.findByText('草稿')
+
+    fireEvent.click(await screen.findByRole('button', { name: '回滚到此快照' }))
+    expect(await screen.findByRole('heading', { name: '执行回滚' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+
+    await waitFor(() => {
+      expect(screen.queryByRole('heading', { name: '执行回滚' })).not.toBeInTheDocument()
+    })
+    expect(executeRollback).not.toHaveBeenCalled()
+  })
+
+  it('persists the locale, updates document lang, and re-renders in English', async () => {
+    render(<App />)
+    await screen.findByText('Node.js 开发环境')
+
+    fireEvent.click(await screen.findByRole('button', { name: 'English' }))
+
+    expect(await screen.findByRole('heading', { name: 'EnvSetup' })).toBeInTheDocument()
+    expect(document.documentElement.lang).toBe('en')
+    expect(window.localStorage.getItem('envsetup.locale')).toBe('en')
+
+    fireEvent.click(screen.getByRole('button', { name: '简体中文' }))
+
+    expect(await screen.findByRole('heading', { name: '开工吧' })).toBeInTheDocument()
+    expect(window.localStorage.getItem('envsetup.locale')).toBe('zh-CN')
+  })
 })
