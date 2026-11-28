@@ -184,9 +184,12 @@ export function windowsPythonInstallCommand(installer: string, target: string): 
     'Include_dev=1',
     'Include_pip=1',
     'Include_lib=1',
+    '/log',
+    `"${target}-install.log"`,
     `TargetDir="${target}"`,
   ]
-  return `$ErrorActionPreference='Stop'; $p=Start-Process -FilePath ${psQuote(installer)} -ArgumentList ${psQuote(args.join(' '))} -Wait -PassThru; if ($p.ExitCode -notin @(0,3010)) { throw "Python installer failed: $($p.ExitCode)" }`
+  // 保留安装器的原始错误行，远程失败日志可直接定位缺失的 MSI/文件。
+  return `$ErrorActionPreference='Stop'; $logPath=${psQuote(`${target}-install.log`)}; New-Item -ItemType Directory -Force -Path (Split-Path -Parent $logPath) | Out-Null; $p=Start-Process -FilePath ${psQuote(installer)} -ArgumentList ${psQuote(args.join(' '))} -Wait -PassThru; if ($p.ExitCode -notin @(0,3010)) { $details = if (Test-Path -LiteralPath $logPath) { (Get-Content -LiteralPath $logPath | Select-String -Pattern 'Error 0x|Failed to|error [0-9]+' | Select-Object -Last 8) -join [Environment]::NewLine }; throw "Python installer failed: $($p.ExitCode). $details" }`
 }
 
 /** 调用安装器目录中保留的卸载器；卸载器缺失时拒绝猜测删除方式。 */

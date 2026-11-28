@@ -103,7 +103,7 @@ describe('git env plugin', () => {
     expect(result.commands).toHaveLength(1)
     expect(result.commands.join('\n')).toContain('Invoke-WebRequest')
     expect(result.commands.join('\n')).toContain(
-      `Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd'`,
+      `$scoopRoot = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }`,
     )
     expect(result.commands.join('\n')).toContain(`Get-Command 'scoop.cmd'`)
     expect(result.commands.join('\n')).toContain(`function Get-ExecutionPolicy { 'ByPass' }`)

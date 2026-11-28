@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, win32 } from 'node:path'
@@ -28,25 +27,10 @@ export function databaseStartupId(service: DatabaseService): string {
     .slice(0, 16)}`
 }
 
-/** 返回服务端启动参数：MySQL 需要显式配置文件，Redis/Memurai 直接接收配置路径。 */
+/** Redis 从数据目录启动并使用相对配置路径，兼容原生、MSYS2 和 Cygwin 版本。 */
 export function databaseStartupArguments(service: DatabaseService): string[] {
   if (service.tool === 'mysql') return [`--defaults-file=${service.configPath}`]
-  let configPath = service.configPath
-  if (process.platform === 'win32') {
-    const binDir = win32.dirname(service.serverPath)
-    // Scoop 的 Redis 移植版通过 POSIX 运行库读取命令行路径；Memurai 使用原生路径。
-    const prefix = existsSync(win32.join(binDir, 'cygwin1.dll'))
-      ? '/cygdrive/'
-      : existsSync(win32.join(binDir, 'msys-2.0.dll'))
-        ? '/'
-        : undefined
-    if (prefix) {
-      configPath = configPath
-        .replace(/\\/g, '/')
-        .replace(/^([A-Za-z]):\//, (_match, drive: string) => `${prefix}${drive.toLowerCase()}/`)
-    }
-  }
-  return [configPath]
+  return [win32.basename(service.configPath)]
 }
 
 /**

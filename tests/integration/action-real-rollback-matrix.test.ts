@@ -97,7 +97,7 @@ let snapshotsDir: string
 let downloadCacheDir: string
 let homeDir: string
 let previousHome: string | undefined
-let previousUserProfile: string | undefined
+let previousScoop: string | undefined
 
 beforeEach(async () => {
   tmpDir = await rmAndMakeTemp('envsetup-real-rb-matrix-')
@@ -108,9 +108,9 @@ beforeEach(async () => {
   await mkdir(downloadCacheDir, { recursive: true })
   await mkdir(homeDir, { recursive: true })
   previousHome = process.env.HOME
-  previousUserProfile = process.env.USERPROFILE
+  previousScoop = process.env.SCOOP
   process.env.HOME = homeDir
-  process.env.USERPROFILE = homeDir
+  if (isWindows) process.env.SCOOP = join(homeDir, 'scoop')
 })
 
 afterEach(
@@ -121,10 +121,10 @@ afterEach(
       process.env.HOME = previousHome
     }
 
-    if (previousUserProfile === undefined) {
-      delete process.env.USERPROFILE
+    if (previousScoop === undefined) {
+      delete process.env.SCOOP
     } else {
-      process.env.USERPROFILE = previousUserProfile
+      process.env.SCOOP = previousScoop
     }
 
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
@@ -199,7 +199,7 @@ async function isScoopPackageInstalled(packageName: string): Promise<boolean> {
       '-ExecutionPolicy',
       'Bypass',
       '-Command',
-      `$pkg = '${packageName}'; $scoop = $null; $candidate = Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd'; if (Test-Path $candidate) { $scoop = $candidate }; if (-not $scoop) { $scoop = (Get-Command 'scoop.cmd' -ErrorAction SilentlyContinue).Source }; if (-not $scoop) { $scoop = (Get-Command 'scoop' -ErrorAction SilentlyContinue).Source }; if (-not $scoop) { exit 1 }; if (-not $env:SCOOP) { $env:SCOOP = Split-Path (Split-Path $scoop -Parent) -Parent }; $rawPrefix = & $scoop prefix $pkg 2>$null | Select-Object -First 1; if ($rawPrefix) { $prefix = $rawPrefix.ToString().Trim(); if ($prefix -and [System.IO.Path]::IsPathRooted($prefix) -and (Test-Path $prefix)) { exit 0 } }; $roots = @($env:SCOOP); $roots += Join-Path $env:USERPROFILE 'scoop'; $roots = $roots | Select-Object -Unique; foreach ($r in $roots) { $current = Join-Path $r ('apps\\' + $pkg + '\\current'); if (Test-Path $current) { exit 0 }; $dir = Join-Path $r ('apps\\' + $pkg); if (Test-Path $dir) { $vd = Get-ChildItem -Path $dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'current' } | Select-Object -First 1; if ($vd) { exit 0 } } }; exit 1`,
+      `$pkg = '${packageName}'; $scoop = $null; $scoopRoot = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }; $candidate = Join-Path $scoopRoot 'shims\\scoop.cmd'; if (Test-Path $candidate) { $scoop = $candidate }; if (-not $scoop) { $scoop = (Get-Command 'scoop.cmd' -ErrorAction SilentlyContinue).Source }; if (-not $scoop) { $scoop = (Get-Command 'scoop' -ErrorAction SilentlyContinue).Source }; if (-not $scoop) { exit 1 }; if (-not $env:SCOOP) { $env:SCOOP = Split-Path (Split-Path $scoop -Parent) -Parent }; $rawPrefix = & $scoop prefix $pkg 2>$null | Select-Object -First 1; if ($rawPrefix) { $prefix = $rawPrefix.ToString().Trim(); if ($prefix -and [System.IO.Path]::IsPathRooted($prefix) -and (Test-Path $prefix)) { exit 0 } }; $roots = @($env:SCOOP); $roots += Join-Path $env:USERPROFILE 'scoop'; $roots = $roots | Select-Object -Unique; foreach ($r in $roots) { $current = Join-Path $r ('apps\\' + $pkg + '\\current'); if (Test-Path $current) { exit 0 }; $dir = Join-Path $r ('apps\\' + $pkg); if (Test-Path $dir) { $vd = Get-ChildItem -Path $dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'current' } | Select-Object -First 1; if ($vd) { exit 0 } } }; exit 1`,
     ])
     return true
   } catch {

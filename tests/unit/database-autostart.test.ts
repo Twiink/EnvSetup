@@ -4,7 +4,6 @@
  * home 目录被指向临时沙箱，系统命令通过 mock 记录，不触碰真实 LaunchAgent
  * 或启动目录。
  */
-import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,10 +20,6 @@ import type { DatabaseService } from '../../src/main/core/databaseService'
 import { execFileAsync } from '../../src/main/core/exec'
 
 const sandbox = vi.hoisted(() => ({ home: '' }))
-vi.mock('node:fs', async (original) => ({
-  ...(await original<typeof import('node:fs')>()),
-  existsSync: vi.fn(() => false),
-}))
 vi.mock('node:os', async (original) => ({
   ...(await original<typeof import('node:os')>()),
   homedir: () => sandbox.home,
@@ -33,7 +28,6 @@ vi.mock('../../src/main/core/exec', () => ({ execFileAsync: vi.fn() }))
 let root: string
 let service: DatabaseService
 beforeEach(async () => {
-  vi.mocked(existsSync).mockReturnValue(false)
   root = await mkdtemp(join(tmpdir(), 'envsetup-startup-'))
   sandbox.home = root
   service = {
@@ -52,20 +46,22 @@ afterEach(async () => {
 })
 
 describe('database login startup adapters', () => {
-  it.each([
-    ['cygwin1.dll', '/cygdrive/d/Redis data/redis.conf'],
-    ['msys-2.0.dll', '/d/Redis data/redis.conf'],
-  ])('converts Windows Redis config paths for %s', (dll, expected) => {
-    vi.stubGlobal('process', { ...process, platform: 'win32' })
-    vi.mocked(existsSync).mockImplementation((path) => String(path).endsWith(dll))
-    const windowsService = {
-      ...service,
-      configPath: 'D:/Redis data/redis.conf',
-      serverPath: 'C:/scoop/apps/redis/current/redis-server.exe',
-    }
-    expect(databaseStartupArguments(windowsService)).toEqual([expected])
-    expect(windowsDatabaseStartupCommand(windowsService, true)).toContain(expected)
-  })
+  it.each(['D:/Redis data/redis.conf', 'D:\\Redis data\\redis.conf'])(
+    'starts Redis with a relative config from its data directory: %s',
+    (configPath) => {
+      vi.stubGlobal('process', { ...process, platform: 'win32' })
+      const windowsService = {
+        ...service,
+        dataDir: 'D:/Redis data',
+        configPath,
+        serverPath: 'C:/scoop/apps/redis/current/redis-server.exe',
+      }
+      expect(databaseStartupArguments(windowsService)).toEqual(['redis.conf'])
+      const command = windowsDatabaseStartupCommand(windowsService, true)
+      expect(command).toContain("-WorkingDirectory 'D:/Redis data'")
+      expect(command).toContain('redis.conf')
+    },
+  )
   it('registers and removes only its own LaunchAgent with correctly escaped paths', async () => {
     vi.stubGlobal('process', { ...process, platform: 'darwin' })
     await configureDatabaseAutostart(service, true)

@@ -391,6 +391,7 @@ export async function startDatabaseService(
       // detached + unref：数据库应独立于应用进程；应用退出后服务继续运行。
       detached: true,
       windowsHide: true,
+      cwd: service.dataDir,
       stdio: ['ignore', log.fd, log.fd],
     })
     await new Promise<void>((resolvePromise, reject) => {
@@ -521,10 +522,11 @@ export async function provisionDatabaseService(options: {
     )
   } else {
     // Redis 使用 AOF，重启后可恢复已确认的写操作；绑定 loopback 且启用保护模式。
+    // dir 会改变 Redis 的工作目录，PID 和日志使用父级路径，保持在服务数据根目录。
     await mkdir(dataPath, { recursive: true, mode: 0o700 })
     await writeFile(
       service.configPath,
-      `bind 127.0.0.1\nprotected-mode yes\nport ${options.port}\ndaemonize no\npidfile ${quotedConfigPath(join(options.dataDir, 'redis.pid'))}\ndir ${quotedConfigPath(dataPath)}\nappendonly yes\nlogfile ${quotedConfigPath(join(options.dataDir, 'redis.log'))}\n`,
+      `bind 127.0.0.1\nprotected-mode yes\nport ${options.port}\ndaemonize no\ndir "data"\npidfile "../redis.pid"\nappendonly yes\nlogfile "../redis.log"\n`,
       { mode: 0o600 },
     )
   }

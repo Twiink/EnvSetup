@@ -44,7 +44,7 @@ describe('elevation', () => {
     })
     expect(execFileMock.mock.calls[0]?.slice(0, 2)).toEqual([
       'sudo',
-      ['-n', 'sh', '-c', '/usr/sbin/installer -pkg python.pkg -target /'],
+      ['-n', '-H', 'sh', '-c', '/usr/sbin/installer -pkg python.pkg -target /'],
     ])
   })
 

@@ -1273,7 +1273,7 @@ describe('App', () => {
 
     await clickEnabledButton('运行预检')
     await screen.findByText('当前预检项均已通过。')
-    fireEvent.click(await screen.findByRole('button', { name: 'Java 开发环境' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Java 开发环境/ }))
 
     expect(screen.queryByText('当前预检项均已通过。')).not.toBeInTheDocument()
     expect(runPrecheck).toHaveBeenCalledTimes(2)

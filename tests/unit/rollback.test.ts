@@ -2,7 +2,7 @@
  * rollback 模块的单元测试。
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import type { SnapshotMeta, FailureAnalysis, Snapshot } from '../../src/main/core/contracts'
 import { suggestRollbackSnapshots, executeRollback } from '../../src/main/core/rollback'
 
@@ -42,7 +42,7 @@ const mockApplySnapshot = vi.mocked(applySnapshot)
 const mockLoadSnapshot = vi.mocked(loadSnapshot)
 const mockReconcileSnapshotState = vi.mocked(reconcileSnapshotState)
 const mockRestoreShellConfigs = vi.mocked(restoreShellConfigs)
-const runtimePlatform = (process.platform === 'win32' ? 'win32' : 'darwin') as const
+const runtimePlatform = process.platform === 'win32' ? 'win32' : 'darwin'
 
 vi.mock('../../src/main/core/environment', () => ({
   isCleanupAllowedPath: vi.fn().mockReturnValue(true),
@@ -296,8 +296,11 @@ describe('suggestRollbackSnapshots', () => {
 // ---------------------------------------------------------------------------
 
 describe('executeRollback', () => {
+  afterEach(() => vi.unstubAllEnvs())
   beforeEach(() => {
     vi.clearAllMocks()
+    // 桌面授权分支不应由运行测试的 CI 环境决定；runner 分支另有专门用例。
+    vi.stubEnv('GITHUB_ACTIONS', '')
     execFileMock.mockImplementation((_file, _args, optionsOrCallback, maybeCallback) => {
       const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
       callback(null, { stdout: '', stderr: '' })

@@ -4,7 +4,7 @@
 
 import { execFile } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, mkdir, rm } from 'node:fs/promises'
+import { access, lstat, mkdir, rm } from 'node:fs/promises'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -475,7 +475,8 @@ beforeEach(async () => {
   process.env = {
     ...originalEnv,
     HOME: homeDir,
-    ...(isWindows ? { USERPROFILE: homeDir } : {}),
+    // 原生 Windows 安装器依赖真实用户配置目录；Scoop 通过专用根目录隔离。
+    ...(isWindows ? { SCOOP: join(homeDir, 'scoop') } : {}),
   }
 })
 
@@ -613,11 +614,20 @@ async function assertRealRollbackSucceeded(
 
   expect(rollbackResult.success).toBe(true)
   expect(rollbackResult.executionMode).toBe('real_run')
-  if (testCase.expectInstallRootAfterInstall !== false) {
-    expect(rollbackResult.directoriesRemoved).toBeGreaterThanOrEqual(1)
-  }
   const baseline = await loadSnapshot(snapshotsDir, snapshotId)
   expect(await pathExists(installRootDir)).toBe(Boolean(baseline.directories?.[installRootDir]))
+  // 卸载命令可能先删掉工具目录；以最终文件状态验收回滚，不依赖协调阶段的计数。
+  for (const toolPath of collectPluginInstallPaths(
+    testCase.pluginId,
+    testCase.buildParams(installRootDir),
+    platform,
+  )) {
+    const existedBefore = Boolean(
+      baseline.files[toolPath] || baseline.directories?.[toolPath] || baseline.symlinks?.[toolPath],
+    )
+    if (existedBefore) await expect(lstat(toolPath)).resolves.toBeDefined()
+    else await expect(lstat(toolPath)).rejects.toMatchObject({ code: 'ENOENT' })
+  }
   if (originalResult?.context?.packageExistedBefore) {
     const installed = await inspectInstalledPackage(
       testCase.tool as 'git' | 'mysql' | 'redis' | 'maven',
@@ -653,7 +663,7 @@ async function isScoopPackageInstalled(packageName: string): Promise<boolean> {
     '-ExecutionPolicy',
     'Bypass',
     '-Command',
-    `$pkg = '${packageName}'; $scoop = $null; $candidate = Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd'; if (Test-Path $candidate) { $scoop = $candidate }; if (-not $scoop) { $scoop = (Get-Command 'scoop.cmd' -ErrorAction SilentlyContinue).Source }; if (-not $scoop) { $scoop = (Get-Command 'scoop' -ErrorAction SilentlyContinue).Source }; if (-not $scoop) { exit 1 }; if (-not $env:SCOOP) { $env:SCOOP = Split-Path (Split-Path $scoop -Parent) -Parent }; $rawPrefix = & $scoop prefix $pkg 2>$null | Select-Object -First 1; if ($rawPrefix) { $prefix = $rawPrefix.ToString().Trim(); if ($prefix -and [System.IO.Path]::IsPathRooted($prefix) -and (Test-Path $prefix)) { exit 0 } }; $roots = @($env:SCOOP); $roots += Join-Path $env:USERPROFILE 'scoop'; $roots = $roots | Select-Object -Unique; foreach ($r in $roots) { $current = Join-Path $r ('apps\\' + $pkg + '\\current'); if (Test-Path $current) { exit 0 }; $dir = Join-Path $r ('apps\\' + $pkg); if (Test-Path $dir) { $vd = Get-ChildItem -Path $dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'current' } | Select-Object -First 1; if ($vd) { exit 0 } } }; exit 1`,
+    `$pkg = '${packageName}'; $scoop = $null; $scoopRoot = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }; $candidate = Join-Path $scoopRoot 'shims\\scoop.cmd'; if (Test-Path $candidate) { $scoop = $candidate }; if (-not $scoop) { $scoop = (Get-Command 'scoop.cmd' -ErrorAction SilentlyContinue).Source }; if (-not $scoop) { $scoop = (Get-Command 'scoop' -ErrorAction SilentlyContinue).Source }; if (-not $scoop) { exit 1 }; if (-not $env:SCOOP) { $env:SCOOP = Split-Path (Split-Path $scoop -Parent) -Parent }; $rawPrefix = & $scoop prefix $pkg 2>$null | Select-Object -First 1; if ($rawPrefix) { $prefix = $rawPrefix.ToString().Trim(); if ($prefix -and [System.IO.Path]::IsPathRooted($prefix) -and (Test-Path $prefix)) { exit 0 } }; $roots = @($env:SCOOP); $roots += Join-Path $env:USERPROFILE 'scoop'; $roots = $roots | Select-Object -Unique; foreach ($r in $roots) { $current = Join-Path $r ('apps\\' + $pkg + '\\current'); if (Test-Path $current) { exit 0 }; $dir = Join-Path $r ('apps\\' + $pkg); if (Test-Path $dir) { $vd = Get-ChildItem -Path $dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'current' } | Select-Object -First 1; if ($vd) { exit 0 } } }; exit 1`,
   ])
 }
 
@@ -773,7 +783,7 @@ async function hydrateDetectionEnvironment(
   }
 
   if (testCase.name === 'Git Scoop') {
-    const scoopRoot = join(process.env.USERPROFILE ?? homeDir, 'scoop')
+    const scoopRoot = process.env.SCOOP ?? join(homeDir, 'scoop')
     process.env.SCOOP = scoopRoot
     prependProcessPath(join(scoopRoot, 'shims'))
   }
@@ -784,7 +794,7 @@ async function hydrateDetectionEnvironment(
       (testCase.tool === 'redis' && params.redisManager === 'package') ||
       (testCase.tool === 'maven' && params.mavenManager === 'package'))
   ) {
-    const scoopRoot = join(process.env.USERPROFILE ?? homeDir, 'scoop')
+    const scoopRoot = process.env.SCOOP ?? join(homeDir, 'scoop')
     process.env.SCOOP = scoopRoot
     prependProcessPath(join(scoopRoot, 'shims'))
   }
@@ -1053,13 +1063,13 @@ describe.skipIf(!isRealRun)('action real cycle matrix', () => {
         if (testCase.expectInstallRootAfterInstall === false) {
           await testCase.verifyRolledBackState?.()
         } else {
-          // 直装只拥有版本化目录；工具根和 npm 缓存可在清理后保留。
-          for (const toolPath of collectPluginInstallPaths(
-            testCase.pluginId,
-            seededInstall.params,
-            platform,
-          )) {
-            expect(await pathExists(toolPath)).toBe(false)
+          // SDKMAN 保留管理器、只删除 Java candidates；清理计划给出实际删除范围。
+          const plannedPaths = cleanupResult.results.flatMap(
+            (result) => result.plannedRemovePaths ?? [],
+          )
+          expect(plannedPaths.length).toBeGreaterThan(0)
+          for (const cleanupPath of plannedPaths) {
+            expect(await pathExists(cleanupPath)).toBe(false)
           }
         }
 

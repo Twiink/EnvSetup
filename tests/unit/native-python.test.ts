@@ -66,6 +66,8 @@ describe('complete native Python install', () => {
     expect(command).toContain('InstallAllUsers=0')
     expect(command).toContain('Include_dev=1 Include_pip=1 Include_lib=1')
     expect(command).toContain('TargetDir="C:\\Users\\Demo User\\Programs\\Python313"')
+    expect(command).toContain('/log "C:\\Users\\Demo User\\Programs\\Python313-install.log"')
+    expect(command).toContain("Select-String -Pattern 'Error 0x|Failed to|error [0-9]+'")
     expect(command).toContain('PrependPath=0')
     expect(command).toContain('-notin @(0,3010)')
   })
