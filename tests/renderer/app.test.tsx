@@ -1263,7 +1263,9 @@ describe('App', () => {
     await runPassingPrecheck()
     expect(screen.getByTestId('create-task-button')).toBeEnabled()
 
-    fireEvent.change(screen.getByLabelText('Node 版本'), { target: { value: '22.22.1' } })
+    fireEvent.change(screen.getByRole('combobox', { name: /^Node 版本/ }), {
+      target: { value: '22.22.1' },
+    })
     await waitFor(() => {
       expect(screen.queryByText('当前预检项均已通过。')).not.toBeInTheDocument()
     })
@@ -1276,8 +1278,9 @@ describe('App', () => {
     expect(screen.queryByText('当前预检项均已通过。')).not.toBeInTheDocument()
     expect(runPrecheck).toHaveBeenCalledTimes(2)
     // 未提供专用文案的字段回退显示 key 本身。
-    await screen.findByLabelText('java.javaVersion')
-    expect(screen.getByLabelText('java.javaVersion')).toHaveValue('21.0.6')
+    expect(await screen.findByRole('combobox', { name: /^java\.javaVersion/ })).toHaveValue(
+      '21.0.6',
+    )
   })
 
   it('ignores task progress events that belong to another task', async () => {

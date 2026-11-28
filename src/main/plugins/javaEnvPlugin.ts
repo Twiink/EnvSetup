@@ -474,7 +474,7 @@ function buildWindowsStandaloneCommands(
     )
   } else {
     commands.push(
-      `Expand-Archive -LiteralPath ${quotePowerShell(archivePath)} -DestinationPath ${quotePowerShell(installPaths.installRootDir)} -Force`,
+      `tar -xf ${quotePowerShell(archivePath)} -C ${quotePowerShell(installPaths.installRootDir)}; if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }`,
       // Temurin 解压后通常会多一层 jdk-* 目录，这里把内容移动到目标根目录。
       `$extracted = Get-ChildItem -Path ${quotePowerShell(installPaths.installRootDir)} -Directory | Where-Object { $_.Name -like 'jdk-*' } | Select-Object -First 1; if ($extracted) { Move-Item -Path "$($extracted.FullName)\\*" -Destination ${quotePowerShell(installPaths.standaloneJdkDir)} -Force; Remove-Item -LiteralPath $extracted.FullName -Recurse -Force }`,
       ...(resolvedDownloads
@@ -576,7 +576,7 @@ function buildWindowsSdkmanCommands(
           `$extractRoot = [System.IO.Path]::GetFullPath(${quotePowerShell(extractRoot)})`,
           `if (Test-Path $extractRoot) { Remove-Item -LiteralPath $extractRoot -Recurse -Force }`,
           `New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null`,
-          `Expand-Archive -LiteralPath ${quotePowerShell(temurinArchivePath)} -DestinationPath $extractRoot -Force`,
+          `tar -xf ${quotePowerShell(temurinArchivePath)} -C $extractRoot; if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }`,
           `$entries = @(Get-ChildItem -LiteralPath $extractRoot -Force)`,
           `$sourceRoot = if ($entries.Count -eq 1 -and $entries[0].PSIsContainer) { $entries[0].FullName } else { $extractRoot }`,
           `Get-ChildItem -LiteralPath $sourceRoot -Force | ForEach-Object { Move-Item -LiteralPath $_.FullName -Destination $localJavaDir -Force }`,

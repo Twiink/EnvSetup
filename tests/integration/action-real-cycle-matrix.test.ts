@@ -29,7 +29,7 @@ import { applyEnvChanges } from '../../src/main/core/envPersistence'
 import { collectPluginInstallPaths } from '../../src/main/core/installTracking'
 import { inspectInstalledPackage } from '../../src/main/core/packageInstall'
 import { executeRollback } from '../../src/main/core/rollback'
-import { createSnapshot, updateSnapshotMeta } from '../../src/main/core/snapshot'
+import { createSnapshot, loadSnapshot, updateSnapshotMeta } from '../../src/main/core/snapshot'
 import { createTask, executeTask } from '../../src/main/core/task'
 import { inferTemplateFieldPrefix, loadTemplatesFromDirectory } from '../../src/main/core/template'
 import gitEnvPlugin from '../../src/main/plugins/gitEnvPlugin'
@@ -219,7 +219,7 @@ const allRealCycleCases: RealCycleCase[] = [
         installRootDir,
         pythonManager: 'conda',
         pythonVersion: pythonTestVersion,
-        condaEnvName: 'base',
+        condaEnvName: 'envsetup-ci',
       }),
     verifyPattern: new RegExp(`Python\\s+${escapeRegExp(pythonTestVersion)}`, 'i'),
   },
@@ -250,10 +250,8 @@ const allRealCycleCases: RealCycleCase[] = [
         mavenManager: 'package',
         mavenVersion: mavenTestVersion,
       }),
-    verifyPattern: new RegExp(
-      `Apache Maven\\s+${escapeRegExp(resolveVersionSeries(mavenTestVersion))}\\.`,
-      'i',
-    ),
+    // 非版本化包由 Homebrew/Scoop 选择当前版本，不能要求等于直装的历史补丁系列。
+    verifyPattern: /Apache Maven\s+\d+\.\d+\.\d+/i,
     expectInstallRootAfterInstall: false,
     verifyInstalledState: async () => {
       if (isMac) {
@@ -618,7 +616,8 @@ async function assertRealRollbackSucceeded(
   if (testCase.expectInstallRootAfterInstall !== false) {
     expect(rollbackResult.directoriesRemoved).toBeGreaterThanOrEqual(1)
   }
-  expect(await pathExists(installRootDir)).toBe(false)
+  const baseline = await loadSnapshot(snapshotsDir, snapshotId)
+  expect(await pathExists(installRootDir)).toBe(Boolean(baseline.directories?.[installRootDir]))
   if (originalResult?.context?.packageExistedBefore) {
     const installed = await inspectInstalledPackage(
       testCase.tool as 'git' | 'mysql' | 'redis' | 'maven',
@@ -1054,7 +1053,14 @@ describe.skipIf(!isRealRun)('action real cycle matrix', () => {
         if (testCase.expectInstallRootAfterInstall === false) {
           await testCase.verifyRolledBackState?.()
         } else {
-          expect(await pathExists(installRootDir)).toBe(false)
+          // 直装只拥有版本化目录；工具根和 npm 缓存可在清理后保留。
+          for (const toolPath of collectPluginInstallPaths(
+            testCase.pluginId,
+            seededInstall.params,
+            platform,
+          )) {
+            expect(await pathExists(toolPath)).toBe(false)
+          }
         }
 
         logRealCyclePhase(testCase, 'cleanup', 'reinstalling after cleanup')

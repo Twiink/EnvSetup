@@ -110,7 +110,11 @@ describe('checkpoint and rollback integration', () => {
     expect(stored.plugins[0].lastResult?.rollbackCommands).toEqual(['rm -rf /opt/acme'])
     expect(await readFile(join(installRoot, 'acme', 'partial.bin'), 'utf8')).toBe('half-written')
 
-    const analysis = analyzeFailure(result.plugins[0].lastResult!)
+    const analysis = analyzeFailure({
+      ...result.plugins[0].lastResult!,
+      status: 'failed',
+      error: result.plugins[0].error,
+    })
     expect(analysis.category).toBe('unknown')
     expect(analysis.retryable).toBe(true)
 

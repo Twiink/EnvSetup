@@ -65,8 +65,8 @@ jobs:
             version_id: 17-0-14-7
           - os: macos-latest
             tool: python
-            tool_version: 3.13.4
-            version_id: 3-13-4
+            tool_version: 3.13.5
+            version_id: 3-13-5
           - os: macos-latest
             tool: python
             tool_version: 3.12.10
@@ -121,8 +121,8 @@ jobs:
             version_id: 17-0-14-7
           - os: windows-latest
             tool: python
-            tool_version: 3.13.4
-            version_id: 3-13-4
+            tool_version: 3.13.5
+            version_id: 3-13-5
           - os: windows-latest
             tool: python
             tool_version: 3.12.10
@@ -183,6 +183,27 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Prepare native Python baseline on macOS
+        if: matrix.tool == 'python' && runner.os == 'macOS'
+        shell: bash
+        env:
+          PYTHON_TEST_VERSION: ${{ matrix.tool_version }}
+        run: |
+          set -euo pipefail
+          series="${PYTHON_TEST_VERSION%.*}"
+          [[ "$series" =~ ^[0-9]+\.[0-9]+$ ]]
+          sudo -n rm -rf -- "/Library/Frameworks/Python.framework/Versions/$series"
+          while IFS= read -r receipt; do
+            sudo -n pkgutil --forget "$receipt"
+          done < <(pkgutil --pkgs | grep -E "^org\.python\.Python\.(PythonFramework|PythonInstallPip)-${series//./[.]}$" || true)
+
+      - name: Prepare native Python baseline on Windows
+        if: matrix.tool == 'python' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHON_TEST_VERSION: ${{ matrix.tool_version }}
+        run: ./.github/scripts/prepare-native-python.ps1 -Version $env:PYTHON_TEST_VERSION
 
       - name: Run real install + rollback matrix
         env:

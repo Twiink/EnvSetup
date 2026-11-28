@@ -166,6 +166,7 @@ describe('environment detection', () => {
   })
 
   it('refuses to clean system directories but allows dedicated install directories', () => {
+    setPlatform('darwin')
     expect(isCleanupAllowedPath('/usr/bin/git')).toBe(false)
     expect(isCleanupAllowedPath('/usr')).toBe(false)
     expect(isCleanupAllowedPath('/Library/Java/JavaVirtualMachines/temurin')).toBe(true)

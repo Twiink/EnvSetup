@@ -6,7 +6,7 @@
  */
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { restoreNativePythonRegistrations } from '../../src/main/core/nativePythonRecovery'
 import { executePlatformCommand } from '../../src/main/core/elevation'
@@ -29,8 +29,9 @@ afterEach(async () => {
 })
 
 function snapshotFor(directory: string, platform: 'win32' | 'darwin') {
-  const marker = join(directory, '.envsetup-native-python.json')
-  const installer = join(
+  const pathApi = platform === 'win32' ? win32 : posix
+  const marker = pathApi.join(directory, '.envsetup-native-python.json')
+  const installer = pathApi.join(
     directory,
     platform === 'win32' ? '.envsetup-uninstall.exe' : '.envsetup-installer.pkg',
   )

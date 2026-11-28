@@ -39,8 +39,8 @@ const service: DatabaseService = {
 const originalPlatform = process.platform
 const macStandalone = '/Users/demo/tools'
 const macBinDir = '/Users/demo/tools/redis/src'
-// 统一按 `/` 比较路径，兼容 win32.join 产生、再经宿主 join 拼接的混合分隔符。
-const normalize = (path: string): string => path.replaceAll('\\', '/')
+// 统一按 `/` 比较路径，让两种目标平台的模拟文件系统不依赖测试宿主。
+const normalize = (path: string): string => path.replace(/\\+/g, '/')
 let existingFiles = new Set<string>()
 
 /** 让指定二进制“存在”，其余路径按 ENOENT 拒绝。 */
@@ -161,15 +161,15 @@ describe('installDatabaseService', () => {
 
   it('queries scoop prefix through powershell and keeps the package directory itself on Windows', async () => {
     Object.defineProperty(process, 'platform', { value: 'win32' })
-    const prefix = 'C:\\scoop\\apps\\redis\\current'
+    const prefix = 'C:/scoop/apps/redis/current'
     vi.mocked(execFileAsync).mockResolvedValue({ stdout: `${prefix}\r\n`, stderr: '' })
     existingBinaries(prefix, ['redis-server.exe', 'redis-cli.exe'])
     await installDatabaseService(
       {
         platform: 'win32',
         redisManager: 'package',
-        installRootDir: 'C:\\ignored',
-        dataDir: 'C:\\Users\\demo\\Redis',
+        installRootDir: 'C:/ignored',
+        dataDir: 'C:/Users/demo/Redis',
         port: 6379,
       },
       'redis',
@@ -187,14 +187,14 @@ describe('installDatabaseService', () => {
 
   it('prefers memurai binaries and falls back to redis on Windows', async () => {
     Object.defineProperty(process, 'platform', { value: 'win32' })
-    const binDir = win32.join('C:\\dev', 'redis')
+    const binDir = win32.join('C:/dev', 'redis')
     existingBinaries(binDir, ['redis-server.exe', 'redis-cli.exe'])
 
     const input = {
       platform: 'win32',
       redisManager: 'redis',
-      installRootDir: 'C:\\dev',
-      dataDir: 'C:\\Users\\demo\\Redis',
+      installRootDir: 'C:/dev',
+      dataDir: 'C:/Users/demo/Redis',
       port: 6379,
     } as const
     await installDatabaseService(input, 'redis')

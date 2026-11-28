@@ -6,7 +6,15 @@ import { readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mkdtemp } from 'node:fs/promises'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+// 文件与进程环境真实恢复；Windows 用户注册表通过桩件隔离，PATH 可安全替换。
+vi.mock('node:child_process', () => ({
+  execFile: vi.fn((_file, _args, ...rest) => {
+    const callback = rest.at(-1)
+    callback(null, { stdout: '{"variables":{},"kinds":{}}', stderr: '' })
+  }),
+}))
 
 const originalEnv = { ...process.env }
 

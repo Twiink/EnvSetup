@@ -108,7 +108,7 @@ describe('java env plugin', () => {
 
     expect(result.status).toBe('installed_unverified')
     expect(result.downloads[0].url).toContain('windows')
-    expect(result.commands.join('\n')).toContain('Expand-Archive')
+    expect(result.commands.join('\n')).toContain('tar -xf')
     expect(result.downloads[0].checksumUrl).toBeUndefined()
   })
 
@@ -142,7 +142,7 @@ describe('java env plugin', () => {
       'Set-Content -LiteralPath $sdkmanRegisterScriptPath -Value $sdkmanRegisterScript -Encoding Ascii -NoNewline',
     )
     expect(commands).toContain("SDKMAN_LOCAL_JAVA_ALIAS='21-local'")
-    expect(commands).toContain('Expand-Archive -LiteralPath')
+    expect(commands).toContain('tar -xf')
     expect(commands).toContain(
       'sdk install java "$SDKMAN_LOCAL_JAVA_ALIAS" "$SDKMAN_LOCAL_JAVA_DIR"',
     )

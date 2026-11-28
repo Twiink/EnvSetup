@@ -482,7 +482,7 @@ function buildWindowsStandaloneCommands(
     )
   } else {
     commands.push(
-      `Expand-Archive -LiteralPath ${quotePowerShell(archivePath)} -DestinationPath ${quotePowerShell(installPaths.installRootDir)} -Force`,
+      `tar -xf ${quotePowerShell(archivePath)} -C ${quotePowerShell(installPaths.installRootDir)}; if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }`,
       `if (Test-Path ${quotePowerShell(installPaths.standaloneNodeDir)}) { Remove-Item -LiteralPath ${quotePowerShell(installPaths.standaloneNodeDir)} -Recurse -Force }`,
       `Move-Item -LiteralPath ${quotePowerShell(extractedNodeDir)} -Destination ${quotePowerShell(installPaths.standaloneNodeDir)} -Force`,
     )
@@ -533,7 +533,7 @@ function buildWindowsNvmCommands(
     )
   } else {
     commands.push(
-      `Expand-Archive -LiteralPath ${quotePowerShell(archivePath)} -DestinationPath ${quotePowerShell(installPaths.nvmDir)} -Force`,
+      `tar -xf ${quotePowerShell(archivePath)} -C ${quotePowerShell(installPaths.nvmDir)}; if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }`,
     )
   }
 

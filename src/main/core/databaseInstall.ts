@@ -1,5 +1,5 @@
 import { access } from 'node:fs/promises'
-import { join, posix, win32 } from 'node:path'
+import { posix, win32 } from 'node:path'
 import type { MysqlPluginParams, PluginExecutionInput, RedisPluginParams } from './contracts'
 import {
   databaseServicePaths,
@@ -21,9 +21,9 @@ import { resolveMysqlInstallPaths, resolveRedisInstallPaths } from './platform'
  */
 
 /** 在官方归档可能的多个二进制名称中查找第一个存在项。 */
-async function findBinary(root: string, names: string[]): Promise<string> {
+async function findBinary(root: string, names: string[], path: typeof posix): Promise<string> {
   for (const name of names) {
-    const candidate = join(root, name)
+    const candidate = path.join(root, name)
     try {
       await access(candidate)
       return candidate
@@ -104,6 +104,7 @@ export async function installDatabaseService(
       : windows
         ? ['memurai.exe', 'redis-server.exe']
         : ['redis-server'],
+    path,
   )
   const clientPath = await findBinary(
     binDir,
@@ -112,6 +113,7 @@ export async function installDatabaseService(
       : windows
         ? ['memurai-cli.exe', 'redis-cli.exe']
         : ['redis-cli'],
+    path,
   )
   const service = await provisionDatabaseService({
     tool,

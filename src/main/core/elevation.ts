@@ -111,6 +111,10 @@ export async function executePlatformCommand(
   }
 
   if (options.elevated) {
+    if (process.env.GITHUB_ACTIONS === 'true') {
+      // GitHub 托管 macOS runner 提供免密 sudo，没有可响应 osascript 的桌面会话。
+      return execFileAsync('sudo', ['-n', 'sh', '-c', command], execOptions)
+    }
     return execFileAsync(
       'osascript',
       ['-e', `do shell script ${quoteAppleScript(command)} with administrator privileges`],

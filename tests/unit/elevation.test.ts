@@ -2,7 +2,7 @@
  * elevation 模块的单元测试。
  */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { execFileMock } = vi.hoisted(() => ({
   execFileMock: vi.fn((_file, _args, optionsOrCallback, maybeCallback) => {
@@ -28,10 +28,24 @@ import {
 describe('elevation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.stubEnv('GITHUB_ACTIONS', '')
     execFileMock.mockImplementation((_file, _args, optionsOrCallback, maybeCallback) => {
       const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
       callback(null, { stdout: 'ok', stderr: '' })
     })
+  })
+
+  afterEach(() => vi.unstubAllEnvs())
+
+  it('uses noninteractive sudo for elevated commands on GitHub runners', async () => {
+    vi.stubEnv('GITHUB_ACTIONS', 'true')
+    await executePlatformCommand('/usr/sbin/installer -pkg python.pkg -target /', 'darwin', {
+      elevated: true,
+    })
+    expect(execFileMock.mock.calls[0]?.slice(0, 2)).toEqual([
+      'sudo',
+      ['-n', 'sh', '-c', '/usr/sbin/installer -pkg python.pkg -target /'],
+    ])
   })
 
   it('detects permission-style errors', () => {

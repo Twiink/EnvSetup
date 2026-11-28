@@ -309,7 +309,7 @@ function buildDarwinCondaCommands(
 
   if (condaEnvName !== 'base') {
     commands.push(
-      `eval "$(${quoteShell(`${installPaths.condaDir}/bin/conda`)} shell.bash hook 2> /dev/null)" && conda create -y --override-channels -c conda-forge -n ${quoteShell(condaEnvName)} python=${input.pythonVersion}`,
+      `eval "$(${quoteShell(`${installPaths.condaDir}/bin/conda`)} shell.bash hook 2> /dev/null)" && conda create -y --override-channels -c conda-forge -n ${quoteShell(condaEnvName)} python=${input.pythonVersion} pip`,
     )
   } else {
     commands.push(
@@ -394,7 +394,7 @@ function buildWindowsCondaCommands(
 
   if (condaEnvName !== 'base') {
     commands.push(
-      `${condaCommandResolver}; & $condaCommand create -y --override-channels -c conda-forge -n ${quotePowerShell(condaEnvName)} python=${input.pythonVersion}`,
+      `${condaCommandResolver}; & $condaCommand create -y --override-channels -c conda-forge -n ${quotePowerShell(condaEnvName)} python=${input.pythonVersion} pip`,
     )
   } else {
     commands.push(

@@ -44,7 +44,7 @@ describe('mysql env plugin', () => {
       expect.arrayContaining([
         expect.objectContaining({
           tool: 'mysql',
-          url: expect.stringContaining('cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.7'),
+          url: expect.stringContaining('cdn.mysql.com/archives/mysql-8.4/mysql-8.4.7'),
         }),
       ]),
     )
@@ -85,7 +85,7 @@ describe('mysql env plugin', () => {
     )
   })
 
-  it('builds a Windows direct dry-run install plan with Expand-Archive', async () => {
+  it('builds a Windows direct dry-run install plan with tar -xf', async () => {
     const result = await mysqlEnvPlugin.install({
       mysqlManager: 'mysql',
       mysqlVersion: '8.4.7',
@@ -96,7 +96,7 @@ describe('mysql env plugin', () => {
 
     expect(result.version).toBe('8.4.7')
     expect(result.downloads[0].url).toContain('mysql-8.4.7-winx64.zip')
-    expect(result.commands.join('\n')).toContain('Expand-Archive')
+    expect(result.commands.join('\n')).toContain('tar -xf')
     expect(result.commands.join('\n')).toContain('mysql.exe')
     expect(result.envChanges).toEqual(
       expect.arrayContaining([

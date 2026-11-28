@@ -78,6 +78,9 @@ describe('package installation ownership', () => {
         ['uninstall mysql'],
       ),
     ).rejects.toThrow('preserved')
+    expect(vi.mocked(executePlatformCommand).mock.calls[0]?.[0]).toContain(
+      "@('scoop-manifest.json', 'manifest.json')",
+    )
   })
   it.each([
     ['git', git, { gitManager: 'homebrew', gitVersion: '2.50.1' }],

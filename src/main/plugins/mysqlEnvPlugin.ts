@@ -32,8 +32,7 @@ import {
   verifyDatabaseService,
 } from '../core/databaseService'
 
-const MYSQL_MACOS_ARCHIVE_BASE_URL = 'https://cdn.mysql.com/Downloads'
-const MYSQL_WINDOWS_ARCHIVE_BASE_URL = 'https://dev.mysql.com/get/Downloads'
+const MYSQL_ARCHIVE_BASE_URL = 'https://cdn.mysql.com/archives'
 const HOMEBREW_INSTALL_URL = 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
 const SCOOP_INSTALL_URL = 'https://get.scoop.sh'
 
@@ -116,10 +115,8 @@ function buildDirectArchiveFileName(input: MysqlPluginParams): string {
 /** 按主次版本目录拼接官方归档 URL。 */
 function buildDirectArchiveUrl(input: MysqlPluginParams): string {
   const mysqlSeries = resolveMysqlSeries(resolveSelectedMysqlVersion(input))
-  const baseUrl =
-    input.platform === 'darwin'
-      ? `${MYSQL_MACOS_ARCHIVE_BASE_URL}/MySQL-${mysqlSeries}`
-      : `${MYSQL_WINDOWS_ARCHIVE_BASE_URL}/MySQL-${mysqlSeries}`
+  // 固定补丁版本从官方归档取包，避免新补丁发布后 Downloads 目录移除旧文件。
+  const baseUrl = `${MYSQL_ARCHIVE_BASE_URL}/mysql-${mysqlSeries}`
 
   return `${baseUrl}/${buildDirectArchiveFileName(input)}`
 }
@@ -289,7 +286,7 @@ function buildWin32DirectCommands(
     `New-Item -ItemType Directory -Force -Path ${quotePowerShell(installPaths.installRootDir)} | Out-Null`,
     `if (Test-Path ${quotePowerShell(installPaths.standaloneMysqlDir)}) { Remove-Item -LiteralPath ${quotePowerShell(installPaths.standaloneMysqlDir)} -Recurse -Force -ErrorAction SilentlyContinue }`,
     `if (Test-Path ${quotePowerShell(extractedDir)}) { Remove-Item -LiteralPath ${quotePowerShell(extractedDir)} -Recurse -Force -ErrorAction SilentlyContinue }`,
-    `Expand-Archive -LiteralPath ${quotePowerShell(archivePath)} -DestinationPath ${quotePowerShell(installPaths.installRootDir)} -Force`,
+    `tar -xf ${quotePowerShell(archivePath)} -C ${quotePowerShell(installPaths.installRootDir)}; if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }`,
     `Move-Item -LiteralPath ${quotePowerShell(extractedDir)} -Destination ${quotePowerShell(installPaths.standaloneMysqlDir)} -Force`,
     `$env:MYSQL_HOME = ${quotePowerShell(installPaths.standaloneMysqlDir)}; $env:Path = ${quotePowerShell(installPaths.standaloneMysqlBinDir)} + ';' + $env:Path; & ${quotePowerShell(`${installPaths.standaloneMysqlBinDir}\\mysql.exe`)} --version`,
   ]

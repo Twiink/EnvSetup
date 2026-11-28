@@ -113,21 +113,24 @@ beforeEach(async () => {
   process.env.USERPROFILE = homeDir
 })
 
-afterEach(async () => {
-  if (previousHome === undefined) {
-    delete process.env.HOME
-  } else {
-    process.env.HOME = previousHome
-  }
+afterEach(
+  async () => {
+    if (previousHome === undefined) {
+      delete process.env.HOME
+    } else {
+      process.env.HOME = previousHome
+    }
 
-  if (previousUserProfile === undefined) {
-    delete process.env.USERPROFILE
-  } else {
-    process.env.USERPROFILE = previousUserProfile
-  }
+    if (previousUserProfile === undefined) {
+      delete process.env.USERPROFILE
+    } else {
+      process.env.USERPROFILE = previousUserProfile
+    }
 
-  await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
-})
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
+  },
+  isWindows ? 300_000 : 30_000,
+)
 
 async function rmAndMakeTemp(prefix: string): Promise<string> {
   const dir = join(tmpdir(), `${prefix}${Date.now()}-${Math.random().toString(16).slice(2)}`)
@@ -328,7 +331,7 @@ const allRealRollbackCases: RealRollbackCase[] = [
       installRootDir,
       pythonManager: 'conda',
       pythonVersion: pythonTestVersion,
-      condaEnvName: 'base',
+      condaEnvName: 'envsetup-ci',
       downloadCacheDir: cacheDir,
     }),
     verifyInstalledState: async (installRootDir) => {
@@ -343,7 +346,8 @@ const allRealRollbackCases: RealRollbackCase[] = [
     pluginId: 'git-env',
     plugin: gitEnvPlugin,
     templateId: 'git-template',
-    timeout: 300_000,
+    // macOS 会编译 Git 源码，与完整安装矩阵采用相同的时间预算。
+    timeout: isMac ? 900_000 : 300_000,
     buildParams: (installRootDir, cacheDir) => ({
       installRootDir,
       gitManager: 'git',

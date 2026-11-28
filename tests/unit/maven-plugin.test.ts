@@ -87,7 +87,7 @@ describe('maven env plugin', () => {
     ])
   })
 
-  it('builds a Windows dry-run direct install plan with Expand-Archive', async () => {
+  it('builds a Windows dry-run direct install plan with tar -xf', async () => {
     const result = await mavenEnvPlugin.install({
       mavenManager: 'maven',
       mavenVersion: '3.9.11',
@@ -96,7 +96,7 @@ describe('maven env plugin', () => {
       platform: 'win32',
     })
 
-    expect(result.commands.join('\n')).toContain('Expand-Archive')
+    expect(result.commands.join('\n')).toContain('tar -xf')
     expect(result.commands.join('\n')).toContain('mvn.cmd')
   })
 

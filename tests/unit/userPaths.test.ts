@@ -57,7 +57,8 @@ function makeTemplate(): ResolvedTemplate {
 
 describe('resolveUserPath', () => {
   it('expands a leading tilde to the home directory', () => {
-    expect(resolveUserPath('~', '/home/demo')).toBe(resolve('/home/demo'))
+    const homeDir = resolve('/home/demo')
+    expect(resolveUserPath('~', homeDir)).toBe(homeDir)
     expect(resolveUserPath('~/.envsetup-data/toolchain', '/home/demo')).toBe(
       resolve('/home/demo', '.envsetup-data/toolchain'),
     )

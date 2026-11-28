@@ -41,11 +41,6 @@ export type PreparedExtractedArchive = {
 const inFlightExtractions = new Map<string, Promise<PreparedExtractedArchive>>()
 // 解压流程也按缓存键做并发去重，避免多个任务同时写同一目录。
 
-function quotePowerShell(value: string): string {
-  // PowerShell 双引号字符串中的 `"` 需要重复转义；路径来自本机下载缓存。
-  return `"${value.replace(/"/g, '""')}"`
-}
-
 /** 用归档绝对路径和格式生成稳定缓存目录名，避免把文件名拼进路径。 */
 function buildExtractionKey(archivePath: string, format: ArchiveFormat): string {
   return createHash('sha256').update(`${archivePath}:${format}`).digest('hex')
@@ -148,14 +143,8 @@ async function extractArchive(
   }
 
   if (process.platform === 'win32') {
-    // Windows 无 ditto，使用 PowerShell 原生解压 zip。
-    await execFileAsync('powershell', [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      `Expand-Archive -LiteralPath ${quotePowerShell(archivePath)} -DestinationPath ${quotePowerShell(destinationDir)} -Force`,
-    ])
+    // Windows 自带的 bsdtar 支持 ZIP，直接传路径避免 PowerShell 模块和参数解析差异。
+    await execFileAsync('tar', ['-xf', archivePath, '-C', destinationDir])
     return
   }
 

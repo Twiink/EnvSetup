@@ -26,7 +26,7 @@ const DEFAULT_APP_VERSION = packageJson.version
 
 /** 把 unknown 收窄为普通对象，并统一抛出带上下文的错误。 */
 function ensureObject(value: unknown, message: string): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error(message)
   }
   return value as Record<string, unknown>
@@ -116,16 +116,7 @@ async function extractZipArchive(zipPath: string, stagingDir: string): Promise<s
   const tempDir = await mkdtemp(join(stagingDir || tmpdir(), `${baseName}-`))
 
   if (process.platform === 'win32') {
-    // 通过 param 块传递路径，避免 PowerShell 把含空格路径拆成多个参数。
-    const command = [
-      '& { param([string]$archivePathArg, [string]$destinationPathArg)',
-      "$ErrorActionPreference = 'Stop'",
-      '$archivePath = (Get-Item -LiteralPath $archivePathArg).FullName',
-      '$destinationPath = (Get-Item -LiteralPath $destinationPathArg).FullName',
-      'Expand-Archive -LiteralPath $archivePath -DestinationPath $destinationPath -Force',
-      '}',
-    ].join('; ')
-    await execFileAsync('powershell', ['-NoProfile', '-Command', command, zipPath, tempDir])
+    await execFileAsync('tar', ['-xf', zipPath, '-C', tempDir])
     return resolvePluginRoot(tempDir)
   }
 

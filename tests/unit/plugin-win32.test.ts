@@ -35,11 +35,11 @@ afterEach(async () => {
 })
 
 describe('plugin import on win32', () => {
-  it('extracts zip imports via canonicalized PowerShell args', async () => {
+  it('extracts zip imports with literal tar arguments', async () => {
     Object.defineProperty(process, 'platform', { value: 'win32' })
 
     execFileMock.mockImplementation((_file, args, callback) => {
-      const extractionDir = args[4]
+      const extractionDir = args[3]
       mkdirSync(extractionDir, { recursive: true })
       writeFileSync(
         join(extractionDir, 'manifest.json'),
@@ -68,24 +68,13 @@ describe('plugin import on win32', () => {
     expect(imported.manifest.id).toBe('node-env')
     expect(execFileMock).toHaveBeenCalledTimes(1)
     expect(execFileMock).toHaveBeenCalledWith(
-      'powershell',
-      expect.arrayContaining([
-        '-NoProfile',
-        '-Command',
-        expect.stringContaining('param([string]$archivePathArg, [string]$destinationPathArg)'),
-        zipPath,
-      ]),
+      'tar',
+      ['-xf', zipPath, '-C', expect.stringContaining(join(stagingDir, 'node-env-'))],
       expect.any(Function),
     )
 
     const [, args] = execFileMock.mock.calls[0]
-    expect(args[2]).toContain('& {')
-    expect(args[2]).toContain('Get-Item -LiteralPath $archivePathArg')
-    expect(args[2]).toContain('Get-Item -LiteralPath $destinationPathArg')
-    expect(args[2]).toContain(
-      'Expand-Archive -LiteralPath $archivePath -DestinationPath $destinationPath -Force',
-    )
-    expect(args[3]).toBe(zipPath)
-    expect(String(args[4])).toContain(join(stagingDir, 'node-env-'))
+    expect(args[1]).toBe(zipPath)
+    expect(String(args[3])).toContain(join(stagingDir, 'node-env-'))
   })
 })

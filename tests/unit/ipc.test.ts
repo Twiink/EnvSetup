@@ -4,7 +4,7 @@
 
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, normalize, resolve } from 'node:path'
 
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { InstallTask, Primitive, Snapshot } from '../../src/main/core/contracts'
@@ -42,7 +42,7 @@ const getFocusedWindow = vi.fn()
 const send = vi.fn()
 const getVersion = vi.fn(() => '0.2.4')
 const isPackaged = false
-const runtimePlatform = (process.platform === 'win32' ? 'win32' : 'darwin') as const
+const runtimePlatform = process.platform === 'win32' ? 'win32' : 'darwin'
 
 vi.mock('../../src/main/core/appLogger', async (original) => ({
   ...(await original<typeof import('../../src/main/core/appLogger')>()),
@@ -557,7 +557,7 @@ describe('registerIpcHandlers', () => {
       baseDir: '/tmp/snapshots',
       taskId: 'task-1',
       type: 'auto',
-      trackedPaths: ['/tmp/toolchain'],
+      trackedPaths: [normalize('/tmp/toolchain')],
     })
     expect(taskMod.executeTask).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -883,7 +883,7 @@ describe('registerIpcHandlers', () => {
       taskId: 'task-created',
       type: 'manual',
       label: 'before retry',
-      trackedPaths: ['/tmp/toolchain'],
+      trackedPaths: [normalize('/tmp/toolchain')],
     })
   })
 
@@ -1092,7 +1092,10 @@ describe('registerIpcHandlers', () => {
       },
     )
 
-    expect(databaseServiceMod.getDatabaseStatus).toHaveBeenCalledWith('redis', '/Users/demo/Redis')
+    expect(databaseServiceMod.getDatabaseStatus).toHaveBeenCalledWith(
+      'redis',
+      resolve('/Users/demo/Redis'),
+    )
     expect(status).toMatchObject({ tool: 'redis', state: 'stopped' })
     await expect(
       handlers.get('database:status')?.({}, { tool: 'mysql', dataDir: 'relative/path' }),
@@ -1192,25 +1195,30 @@ describe('registerIpcHandlers', () => {
 
   it('caches bootstrap data and reloads it after derived caches are cleared', async () => {
     const templateMod = await import('../../src/main/core/template')
+    const executionModeMod = await import('../../src/main/core/executionMode')
+    const clearCaches = async () => {
+      vi.mocked(executionModeMod.resolveDryRun).mockReturnValueOnce(false)
+      await handlers.get('environment:cleanup')?.(
+        {},
+        {
+          id: 'node:global:/usr/bin/node',
+          tool: 'node',
+          kind: 'global',
+          path: '/usr/bin/node',
+          source: 'PATH',
+          cleanupSupported: true,
+        },
+      )
+    }
+    await clearCaches()
+    vi.mocked(templateMod.loadTemplatesFromDirectory).mockClear()
     const first = await handlers.get('bootstrap:load')?.({})
     const second = await handlers.get('bootstrap:load')?.({})
     expect(second).toBe(first)
     expect(templateMod.loadTemplatesFromDirectory).toHaveBeenCalledTimes(1)
 
     // 真实清理会清空派生缓存，下一次 bootstrap 必须重新读取模板。
-    const executionModeMod = await import('../../src/main/core/executionMode')
-    vi.mocked(executionModeMod.resolveDryRun).mockReturnValueOnce(false)
-    await handlers.get('environment:cleanup')?.(
-      {},
-      {
-        id: 'node:global:/usr/bin/node',
-        tool: 'node',
-        kind: 'global',
-        path: '/usr/bin/node',
-        source: 'PATH',
-        cleanupSupported: true,
-      },
-    )
+    await clearCaches()
     const third = await handlers.get('bootstrap:load')?.({})
     expect(third).not.toBe(first)
     expect(templateMod.loadTemplatesFromDirectory).toHaveBeenCalledTimes(2)

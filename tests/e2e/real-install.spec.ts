@@ -16,6 +16,7 @@ import {
   type Page,
 } from '@playwright/test'
 import { stopDatabasesInPaths } from '../../src/main/core/databaseService'
+import { inspectInstalledPackage } from '../../src/main/core/packageInstall'
 
 const isRealRun = process.env.ENVSETUP_REAL_RUN === '1'
 const isMac = process.platform === 'darwin'
@@ -167,7 +168,7 @@ type StoredTaskRecord = {
   params?: Record<string, unknown>
   plugins?: Array<{
     params?: { installRootDir?: unknown }
-    lastResult?: { paths?: Record<string, unknown> }
+    lastResult?: { paths?: Record<string, unknown>; context?: Record<string, unknown> }
   }>
 }
 
@@ -1141,7 +1142,7 @@ test.describe('real rollback via built Electron app IPC', () => {
   test.skip(!isRealRun, 'Only runs when ENVSETUP_REAL_RUN=1')
 
   for (const testCase of realRollbackCases) {
-    test(`${testCase.name} removes installed directory`, async () => {
+    test(`${testCase.name} restores the installation baseline`, async () => {
       const packagedRollbackCases = new Set([
         'node nvm',
         'mysql direct',
@@ -1173,6 +1174,8 @@ test.describe('real rollback via built Electron app IPC', () => {
         expect(started.pluginStatuses).toContain('verified_success')
         expect(started.pluginExecutionModes).toContain('real_run')
         await testCase.verifyInstalledState?.(installRoot)
+        const task = await resolveLatestTaskRecord(dataDir)
+        const baseline = task?.plugins?.[0]?.lastResult?.context
 
         const rollbackResult = await executeRollbackViaApp(page, started.snapshotId!, installRoot)
 
@@ -1182,7 +1185,21 @@ test.describe('real rollback via built Electron app IPC', () => {
           expect(rollbackResult.directoriesRemoved).toBeGreaterThanOrEqual(1)
         }
         await expect(fs.access(installRoot)).rejects.toThrow()
-        await testCase.verifyRolledBackState?.(installRoot)
+        if (baseline?.packageExistedBefore === true) {
+          const tool = testCase.templateId.replace(/-template$/, '') as
+            | 'git'
+            | 'mysql'
+            | 'redis'
+            | 'maven'
+          const current = await inspectInstalledPackage(tool, {
+            platform: isWindows ? 'win32' : 'darwin',
+            mysqlVersion: mysqlPackageVersion,
+          })
+          expect(current?.version).toBe(baseline.packageVersionBefore)
+          expect(current?.prefix).toBe(baseline.packagePrefixBefore)
+        } else {
+          await testCase.verifyRolledBackState?.(installRoot)
+        }
       } finally {
         await dumpTaskLogs(dataDir)
         await closeRealRunApp(app)

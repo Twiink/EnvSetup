@@ -13,7 +13,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 type ArchiveFormat = 'tar.gz' | 'zip'
 
-type ExecFileMock = (file: string, args: readonly string[], callback: () => void) => Promise<void>
+type ExecFileMock = (
+  file: string,
+  args: readonly string[],
+  callback: (error: Error | null, stdout?: string, stderr?: string) => void,
+) => void
 const execFileMock = vi.hoisted(() => vi.fn<ExecFileMock>())
 vi.mock('node:child_process', () => ({ execFile: execFileMock }))
 
@@ -26,10 +30,13 @@ let extractionCounter = 0
 
 /** 模拟系统解包工具：根据调用参数在目标目录写入文件。 */
 function mockExtraction(writeFileFn: (destinationDir: string) => Promise<void>): void {
-  execFileMock.mockImplementation(async (_file, args) => {
-    // tar 把目标目录放在最后一个参数；ditto/PowerShell 同样以目标路径结尾。
+  execFileMock.mockImplementation((_file, args, callback) => {
+    // tar/ditto 都把目标目录放在最后；promisify 通过回调完成，不能只返回 Promise。
     const destinationDir = String(args.at(-1))
-    await writeFileFn(destinationDir)
+    void writeFileFn(destinationDir).then(
+      () => callback(null, '', ''),
+      (error: Error) => callback(error),
+    )
   })
 }
 
@@ -95,6 +102,7 @@ describe('prepareExtractedArchive', () => {
   })
 
   it('invalidates the cache when the archive mtime changes', async () => {
+    await prepareExtractedArchive(options())
     const before = await stat(archivePath)
     await utimes(archivePath, before.atime, new Date(before.mtimeMs + 5000))
     const result = await prepareExtractedArchive(options())
@@ -129,8 +137,8 @@ describe('prepareExtractedArchive', () => {
   })
 
   it('cleans the temporary directory when extraction fails and allows a retry', async () => {
-    execFileMock.mockImplementationOnce(async () => {
-      throw new Error('tar exploded')
+    execFileMock.mockImplementationOnce((_file, _args, callback) => {
+      callback(new Error('tar exploded'))
     })
     await expect(prepareExtractedArchive(options())).rejects.toThrow('tar exploded')
     const entries = await readdir(join(cacheDir, 'cache'))
@@ -140,7 +148,7 @@ describe('prepareExtractedArchive', () => {
     expect(retried.cacheHit).toBe(false)
   })
 
-  it('dispatches zip archives to ditto on macOS and PowerShell on Windows', async () => {
+  it('dispatches zip archives to ditto on macOS and tar on Windows', async () => {
     Object.defineProperty(process, 'platform', { value: 'darwin' })
     mockExtraction(async (destinationDir) => {
       await writeFile(join(destinationDir, 'readme.txt'), 'zip')
@@ -163,9 +171,12 @@ describe('prepareExtractedArchive', () => {
       cacheDir: join(cacheDir, 'win'),
       format: 'zip',
     })
-    expect(execFileMock.mock.calls.at(-1)?.[0]).toBe('powershell')
-    expect(execFileMock.mock.calls.at(-1)?.[1]).toEqual(
-      expect.arrayContaining([expect.stringContaining('Expand-Archive -LiteralPath')]),
-    )
+    expect(execFileMock.mock.calls.at(-1)?.[0]).toBe('tar')
+    expect(execFileMock.mock.calls.at(-1)?.[1]).toEqual([
+      '-xf',
+      archivePath,
+      '-C',
+      expect.stringContaining('.tmp-'),
+    ])
   })
 })

@@ -14,13 +14,27 @@
  */
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { access, chmod, mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import {
+  access,
+  chmod,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { PluginExecutionInput } from './contracts'
 import { execFileAsync } from './exec'
-import { configureDatabaseAutostart, isDatabaseAutostartRegistered } from './databaseAutostart'
+import {
+  configureDatabaseAutostart,
+  databaseStartupArguments,
+  isDatabaseAutostartRegistered,
+} from './databaseAutostart'
 
 /** 当前支持的受管数据库类型。 */
 export type DatabaseTool = 'mysql' | 'redis'
@@ -258,11 +272,28 @@ async function protectDirectory(path: string): Promise<void> {
 }
 
 /**
- * 连接并验证服务确实属于指定数据目录。
+ * 比较数据库实际数据目录，兼容运行库路径与系统目录别名。
  *
  * 除可用性外还比较 MySQL `@@datadir` / Redis `CONFIG GET dir`，防止同端口
  * 被另一个实例占用时误判为安装成功。
  */
+async function databaseDataPathMatches(actualDir: string, dataDir: string): Promise<boolean> {
+  if (!actualDir) return false
+  const nativeDir =
+    process.platform === 'win32'
+      ? actualDir.replace(/^\/(?:cygdrive\/)?([A-Za-z])\//, '$1:/')
+      : actualDir
+  const [actual, expected] = await Promise.all([
+    realpath(nativeDir),
+    realpath(join(dataDir, 'data')),
+  ])
+  // realpath 同时消除 Windows 8.3 别名与 macOS /var -> /private/var 的差异。
+  return process.platform === 'win32'
+    ? actual.toLowerCase() === expected.toLowerCase()
+    : actual === expected
+}
+
+/** 验证连接和数据目录，确保命中当前安装的实例。 */
 export async function verifyDatabaseService(
   service: DatabaseService,
   signal?: AbortSignal,
@@ -281,7 +312,7 @@ export async function verifyDatabaseService(
       { signal, timeout: 5_000 },
     )
     const [one, actualDir] = stdout.trim().split('\t')
-    if (one !== '1' || !actualDir || resolve(actualDir) !== resolve(service.dataDir, 'data'))
+    if (one !== '1' || !actualDir || !(await databaseDataPathMatches(actualDir, service.dataDir)))
       throw new Error('MySQL connection did not reach the installed database.')
     return [
       `MySQL SELECT 1 passed: 127.0.0.1:${service.port}`,
@@ -300,7 +331,9 @@ export async function verifyDatabaseService(
     ['-h', '127.0.0.1', '-p', String(service.port), '--raw', 'CONFIG', 'GET', 'dir'],
     { signal, timeout: 5_000 },
   )
-  if (resolve(config.stdout.trim().split(/\r?\n/)[1] ?? '') !== resolve(service.dataDir, 'data'))
+  if (
+    !(await databaseDataPathMatches(config.stdout.trim().split(/\r?\n/)[1] ?? '', service.dataDir))
+  )
     throw new Error('Redis connection did not reach the installed database.')
   return [
     `Redis PING passed: 127.0.0.1:${service.port}`,
@@ -347,13 +380,10 @@ export async function startDatabaseService(
   signal?.throwIfAborted()
   const initFile = join(service.dataDir, 'credentials', 'initialize.sql')
   // MySQL 首次启动用 init-file 设置随机 root 密码；成功后立即删除该文件。
-  const args =
-    service.tool === 'mysql'
-      ? [
-          `--defaults-file=${service.configPath}`,
-          ...((await exists(initFile)) ? [`--init-file=${initFile}`] : []),
-        ]
-      : [service.configPath]
+  const args = [
+    ...databaseStartupArguments(service),
+    ...(service.tool === 'mysql' && (await exists(initFile)) ? [`--init-file=${initFile}`] : []),
+  ]
   const log = await open(join(service.dataDir, 'startup.log'), 'a', 0o600)
   let child: ReturnType<typeof spawn>
   try {

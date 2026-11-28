@@ -304,7 +304,7 @@ function buildWin32DirectCommands(
     `New-Item -ItemType Directory -Force -Path ${quotePowerShell(installPaths.installRootDir)} | Out-Null`,
     `if (Test-Path ${quotePowerShell(installPaths.standaloneMavenDir)}) { Remove-Item -LiteralPath ${quotePowerShell(installPaths.standaloneMavenDir)} -Recurse -Force -ErrorAction SilentlyContinue }`,
     `if (Test-Path ${quotePowerShell(extractedDir)}) { Remove-Item -LiteralPath ${quotePowerShell(extractedDir)} -Recurse -Force -ErrorAction SilentlyContinue }`,
-    `Expand-Archive -LiteralPath ${quotePowerShell(archivePath)} -DestinationPath ${quotePowerShell(installPaths.installRootDir)} -Force`,
+    `tar -xf ${quotePowerShell(archivePath)} -C ${quotePowerShell(installPaths.installRootDir)}; if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }`,
     `Move-Item -LiteralPath ${quotePowerShell(extractedDir)} -Destination ${quotePowerShell(installPaths.standaloneMavenDir)} -Force`,
     `$env:MAVEN_HOME = ${quotePowerShell(installPaths.standaloneMavenDir)}; $env:M2_HOME = ${quotePowerShell(installPaths.standaloneMavenDir)}; $env:Path = ${quotePowerShell(installPaths.standaloneMavenBinDir)} + ';' + $env:Path; & ${quotePowerShell(`${installPaths.standaloneMavenBinDir}\\mvn.cmd`)} -version`,
   ]

@@ -1,6 +1,6 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import type { Snapshot } from './contracts'
 import { executePlatformCommand } from './elevation'
 import {
@@ -24,13 +24,14 @@ export async function restoreNativePythonRegistrations(
   roots: string[],
   readSnapshotFile: (path: string) => Promise<Buffer>,
 ): Promise<void> {
+  const pathApi = process.platform === 'win32' ? win32 : posix
   for (const path of Object.keys(snapshot.files)) {
-    if (basename(path) !== '.envsetup-native-python.json') continue
-    const root = dirname(path)
+    if (pathApi.basename(path) !== '.envsetup-native-python.json') continue
+    const root = pathApi.dirname(path)
     // root 必须位于调用方指定的恢复根内，防止快照中伪造的绝对路径触发任意安装。
     const selected = roots.some((candidate) => {
-      const child = relative(resolve(candidate), root)
-      return child === '' || (!child.startsWith('..') && !isAbsolute(child))
+      const child = pathApi.relative(pathApi.resolve(candidate), root)
+      return child === '' || (!child.startsWith('..') && !pathApi.isAbsolute(child))
     })
     if (!selected) continue
     const metadata = JSON.parse((await readSnapshotFile(path)).toString('utf8')) as {
@@ -53,7 +54,10 @@ export async function restoreNativePythonRegistrations(
         root !== `${PYTHON_FRAMEWORK}/Versions/${pythonSeries(metadata.version)}`)
     )
       throw new Error('Cannot restore Python outside its official framework location.')
-    const source = join(root, windows ? '.envsetup-uninstall.exe' : '.envsetup-installer.pkg')
+    const source = pathApi.join(
+      root,
+      windows ? '.envsetup-uninstall.exe' : '.envsetup-installer.pkg',
+    )
     if (!snapshot.files[source])
       // 没有官方安装器就只能恢复文件，无法恢复系统登记；此时让回滚显式失败。
       throw new Error(
