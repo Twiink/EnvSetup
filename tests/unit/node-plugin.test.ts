@@ -33,7 +33,7 @@ vi.mock('../../src/main/core/archiveCache', () => ({
   }),
 }))
 
-import nodePlugin from '../../fixtures/plugins/node-env/index'
+import nodePlugin from '../../src/main/plugins/nodeEnvPlugin'
 
 describe('node env plugin', () => {
   it('returns install result with version paths and env changes', async () => {

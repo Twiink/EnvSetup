@@ -31,7 +31,7 @@ vi.mock('../../src/main/core/download', () => ({
 }))
 
 import { downloadArtifacts } from '../../src/main/core/download'
-import gitPlugin from '../../fixtures/plugins/git-env/index'
+import gitPlugin from '../../src/main/plugins/gitEnvPlugin'
 
 describe('git env plugin', () => {
   it('returns dry-run result for direct git install on darwin', async () => {
