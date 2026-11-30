@@ -40,6 +40,7 @@ import nodeEnvPlugin from '../../src/main/plugins/nodeEnvPlugin'
 import pythonEnvPlugin from '../../src/main/plugins/pythonEnvPlugin'
 import redisEnvPlugin from '../../src/main/plugins/redisEnvPlugin'
 import { resolvePythonInstallPaths, resolveJavaInstallPaths } from '../../src/main/core/platform'
+import { preserveRealInstallLogs } from './realInstallDiagnostics'
 
 const execFileAsync = promisify(execFile)
 const isRealRun = process.env.ENVSETUP_REAL_RUN === '1'
@@ -480,9 +481,13 @@ beforeEach(async () => {
   }
 })
 
-afterEach(async () => {
-  process.env = { ...originalEnv }
-  await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
+afterEach(async (context) => {
+  try {
+    if (context.task.result?.state === 'fail') await preserveRealInstallLogs(tasksDir, 'cycle')
+  } finally {
+    process.env = { ...originalEnv }
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
+  }
 }, cleanupHookTimeout)
 
 afterAll(async () => {

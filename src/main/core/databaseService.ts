@@ -550,14 +550,17 @@ export async function stopDatabaseService(
     saved.serverPath === service.serverPath
       ? saved.pid
       : service.pid
-  try {
-    // 优先使用数据库自身写出的 pid 文件；状态文件中的 pid 可能已过期。
-    const currentPid = Number(
-      (await readFile(join(service.dataDir, `${service.tool}.pid`), 'utf8')).trim(),
-    )
-    if (Number.isSafeInteger(currentPid) && currentPid > 0) pid = currentPid
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  if (process.platform !== 'win32' || service.tool !== 'redis') {
+    try {
+      // Windows Redis 的 MSYS2/Cygwin PID 不属于 Windows PID 命名空间，
+      // 必须保留 spawn 写入状态文件的原生 PID；其他平台使用数据库 pid 文件。
+      const currentPid = Number(
+        (await readFile(join(service.dataDir, `${service.tool}.pid`), 'utf8')).trim(),
+      )
+      if (Number.isSafeInteger(currentPid) && currentPid > 0) pid = currentPid
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
   }
   // 验证数据目录归属后再发关闭命令，端口被其他服务占用时绝不关闭它。
   try {

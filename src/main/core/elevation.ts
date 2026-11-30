@@ -173,7 +173,7 @@ export function buildEnsureDirectoryCommand(
   }
 
   const chmodCommand = formatMode(mode)
-    ? ` && chmod ${formatMode(mode)} -- ${quotePosix(targetPath)}`
+    ? ` && chmod -- ${formatMode(mode)} ${quotePosix(targetPath)}`
     : ''
   return `mkdir -p -- ${quotePosix(targetPath)}${chmodCommand}`
 }
@@ -195,7 +195,7 @@ export function buildCopyFileCommand(
   }
 
   const chmodCommand = formatMode(mode)
-    ? ` && chmod ${formatMode(mode)} -- ${quotePosix(targetPath)}`
+    ? ` && chmod -- ${formatMode(mode)} ${quotePosix(targetPath)}`
     : ''
   return `mkdir -p -- ${quotePosix(dirname(targetPath))} && cp -f -- ${quotePosix(sourcePath)} ${quotePosix(targetPath)}${chmodCommand}`
 }

@@ -79,6 +79,41 @@ afterEach(() => {
   vi.mocked(executePlatformCommandWithElevationFallback).mockClear()
 })
 
+it.skipIf(originalPlatform !== 'win32')(
+  'removes Scoop Redis without deleting shared shims or the package manager',
+  async () => {
+    const scoopRoot = join(sandboxHome, 'scoop')
+    const shimDir = join(scoopRoot, 'shims')
+    const redisAppDir = join(scoopRoot, 'apps', 'redis')
+    const redisShim = await createFile(join(shimDir, 'redis-server.exe'))
+    const scoopShim = await createFile(join(shimDir, 'scoop.cmd'))
+    const otherShim = await createFile(join(shimDir, 'git.cmd'))
+    await mkdir(redisAppDir, { recursive: true })
+    process.env.SCOOP = scoopRoot
+    const detection = {
+      id: `redis:runtime_executable:PATH:${redisShim}`,
+      tool: 'redis' as const,
+      kind: 'runtime_executable' as const,
+      path: redisShim,
+      source: 'PATH',
+      cleanupSupported: true,
+      cleanupPath: redisShim,
+    }
+
+    expect(await collectCleanupTrackedPaths([detection])).not.toContain(shimDir)
+    const result = await cleanupDetectedEnvironment(detection)
+
+    expect(result.plannedRemovePaths).not.toContain(shimDir)
+    expect(result.executedCommands?.join('\n')).toContain('uninstall redis')
+    expect(result.executedCommands?.join('\n')).not.toContain('msiexec')
+    await expect(access(scoopShim)).resolves.toBeUndefined()
+    await expect(access(otherShim)).resolves.toBeUndefined()
+    await expect(access(redisShim)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(access(redisAppDir)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(process.env.SCOOP).toBe(scoopRoot)
+  },
+)
+
 describe('environment detection', () => {
   it('detects node-managed roots from template values and current env vars', async () => {
     const installRootDir = await mkdtemp(join(tmpdir(), 'envsetup-node-'))

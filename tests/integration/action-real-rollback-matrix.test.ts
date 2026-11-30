@@ -32,6 +32,8 @@ import mysqlEnvPlugin from '../../src/main/plugins/mysqlEnvPlugin'
 import nodeEnvPlugin from '../../src/main/plugins/nodeEnvPlugin'
 import pythonEnvPlugin from '../../src/main/plugins/pythonEnvPlugin'
 import redisEnvPlugin from '../../src/main/plugins/redisEnvPlugin'
+import { sanitizeLog } from '../../src/main/core/logger'
+import { preserveRealInstallLogs } from './realInstallDiagnostics'
 
 const execFileAsync = promisify(execFile)
 const isRealRun = process.env.ENVSETUP_REAL_RUN === '1'
@@ -103,7 +105,8 @@ beforeEach(async () => {
   tmpDir = await rmAndMakeTemp('envsetup-real-rb-matrix-')
   tasksDir = join(tmpDir, 'tasks')
   snapshotsDir = join(tmpDir, 'snapshots')
-  downloadCacheDir = join(tmpDir, 'download-cache')
+  // 与前置安装矩阵复用已验证的工件，避免回滚场景重新访问 SourceForge 等下载站。
+  downloadCacheDir = process.env.ENVSETUP_DOWNLOAD_CACHE_DIR || join(tmpDir, 'download-cache')
   homeDir = join(tmpDir, 'home')
   await mkdir(downloadCacheDir, { recursive: true })
   await mkdir(homeDir, { recursive: true })
@@ -114,20 +117,24 @@ beforeEach(async () => {
 })
 
 afterEach(
-  async () => {
-    if (previousHome === undefined) {
-      delete process.env.HOME
-    } else {
-      process.env.HOME = previousHome
-    }
+  async (context) => {
+    try {
+      if (context.task.result?.state === 'fail') await preserveRealInstallLogs(tasksDir, 'rollback')
+    } finally {
+      if (previousHome === undefined) {
+        delete process.env.HOME
+      } else {
+        process.env.HOME = previousHome
+      }
 
-    if (previousScoop === undefined) {
-      delete process.env.SCOOP
-    } else {
-      process.env.SCOOP = previousScoop
-    }
+      if (previousScoop === undefined) {
+        delete process.env.SCOOP
+      } else {
+        process.env.SCOOP = previousScoop
+      }
 
-    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
+      await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
+    }
   },
   isWindows ? 300_000 : 30_000,
 )
@@ -346,7 +353,7 @@ const allRealRollbackCases: RealRollbackCase[] = [
     pluginId: 'git-env',
     plugin: gitEnvPlugin,
     templateId: 'git-template',
-    // macOS 会编译 Git 源码，与完整安装矩阵采用相同的时间预算。
+    // macOS 需要挂载 DMG 并展开 pkg，与完整安装矩阵采用相同的时间预算。
     timeout: isMac ? 900_000 : 300_000,
     buildParams: (installRootDir, cacheDir) => ({
       installRootDir,
@@ -627,7 +634,14 @@ describe.skipIf(!isRealRun || realRollbackCases.length === 0)('action real rollb
           tasksDir,
           dryRun: false,
         })
-        expect(result.status).toBe('succeeded')
+        const failureDetail = result.plugins
+          .map((plugin) =>
+            [plugin.pluginId, plugin.errorCode, plugin.error, ...plugin.logs.slice(-20)]
+              .filter(Boolean)
+              .join('\n'),
+          )
+          .join('\n')
+        expect(result.status, sanitizeLog(failureDetail)).toBe('succeeded')
         expect(result.plugins[0].status).toBe('verified_success')
         await testCase.verifyInstalledState?.(installRootDir)
 

@@ -48,7 +48,8 @@ export function nativePythonTrackedPaths(input: PythonPluginParams): string[] {
  * 检查目标已安装的 Python 是否完整、版本是否一致。
  *
  * Windows 额外读取 HKCU/HKLM 的 PythonCore 注册表，若同一系列已登记到
- * 不同目录则拒绝安装，避免两个安装器互相覆盖；目录存在但解释器缺失时，
+ * 不同的现存目录则拒绝安装，避免两个安装器互相覆盖；已删除目录的残留登记
+ * 不算现存安装，8.3 路径与目录链接按真实路径比较。目录存在但解释器缺失时，
  * `allowIncomplete` 决定是继续修复还是报错。
  */
 export async function inspectNativePython(
@@ -68,16 +69,25 @@ export async function inspectNativePython(
       { signal: input.signal },
     )
     const registered = stdout.trim().split(/\r?\n/).filter(Boolean)
-    if (
-      registered.some(
-        (path) =>
-          win32.resolve(path).toLowerCase() !==
-          win32.resolve(paths.standalonePythonDir).toLowerCase(),
-      )
-    ) {
-      // 已安装版本属于用户，不应由本任务接管；报错让用户选择保留或使用 Conda。
+    const normalize = (path: string) => win32.resolve(path).toLowerCase()
+    const canonicalPath = async (path: string): Promise<string | undefined> => {
+      try {
+        return normalize(await realpath(path))
+      } catch (error) {
+        if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
+          return undefined
+        throw error
+      }
+    }
+    const target = normalize(paths.standalonePythonDir)
+    const realTarget = await canonicalPath(paths.standalonePythonDir)
+    for (const path of registered) {
+      if (normalize(path) === target) continue
+      const realRegistered = await canonicalPath(path)
+      if (!realRegistered || realRegistered === realTarget) continue
+      // 保留确实存在的外部安装；不能仅因旧任务留下的悬空登记而阻止重装。
       throw new Error(
-        `Python ${series} is already registered at another directory. Preserve it or use a separate Conda environment.`,
+        `Python ${series} is already registered at another directory: ${path}. Preserve it or use a separate Conda environment.`,
       )
     }
   }

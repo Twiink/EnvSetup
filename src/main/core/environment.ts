@@ -379,20 +379,21 @@ async function resolveMemuraiRedisRoot(targetPath: string): Promise<string | und
   const normalizedPath = resolve(targetPath)
   const fileName = normalizedPath.split(/[/\\]/).pop()?.toLowerCase() ?? ''
 
-  if (
-    fileName === 'memurai.exe' ||
-    fileName === 'memurai-cli.exe' ||
-    fileName === 'redis-server.exe' ||
-    fileName === 'redis-cli.exe'
-  ) {
+  if (fileName === 'memurai.exe' || fileName === 'memurai-cli.exe') {
     return dirname(normalizedPath)
   }
 
+  // redis-server/redis-cli 也可能是 Scoop 的 shim，不能仅凭文件名把整个
+  // shims 目录作为 Memurai 安装根删除；必须有相邻的 Memurai 二进制。
+  const candidate =
+    fileName === 'redis-server.exe' || fileName === 'redis-cli.exe'
+      ? dirname(normalizedPath)
+      : normalizedPath
   if (
-    (await pathExists(join(normalizedPath, 'memurai.exe'))) ||
-    (await pathExists(join(normalizedPath, 'memurai-cli.exe')))
+    (await pathExists(join(candidate, 'memurai.exe'))) ||
+    (await pathExists(join(candidate, 'memurai-cli.exe')))
   ) {
-    return normalizedPath
+    return candidate
   }
 
   return undefined

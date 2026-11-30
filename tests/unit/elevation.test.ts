@@ -96,7 +96,7 @@ describe('elevation', () => {
 
   it('builds cross-platform filesystem commands', () => {
     expect(buildRemovePathCommand('/usr/bin/git', 'darwin')).toContain('rm -rf')
-    expect(buildEnsureDirectoryCommand('/Library/Java', 'darwin', 0o755)).toContain('chmod 755')
+    expect(buildEnsureDirectoryCommand('/Library/Java', 'darwin', 0o755)).toContain('chmod -- 755')
     expect(buildCopyFileCommand('/tmp/source', '/usr/bin/git', 'darwin', 0o755)).toContain('cp -f')
     expect(buildReadFileBase64Command('/usr/bin/git', 'darwin')).toContain('base64')
     expect(buildRemovePathCommand('C:\\Git', 'win32')).toContain('Remove-Item')

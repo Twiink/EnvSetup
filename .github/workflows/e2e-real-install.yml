@@ -218,10 +218,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: real-install-logs-${{ matrix.os }}-${{ matrix.tool }}-${{ matrix.version_id }}
-          path: |
-            tests/integration/
-            /tmp/envsetup-real-*
-            test-results/
+          path: test-results/real-install/
           if-no-files-found: ignore
           retention-days: 7
 
