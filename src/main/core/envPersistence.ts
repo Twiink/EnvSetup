@@ -416,6 +416,63 @@ export async function clearPersistedEnvKey(options: {
   await clearUnixEnvKey(options.key, options.profileTargets)
 }
 
+export function buildWindowsRemoveEnvScript(changes: EnvChange[]): string {
+  for (const change of changes) assertValidChange(change, 'win32')
+  const payload = Buffer.from(
+    JSON.stringify(changes.filter((change) => change.kind !== 'profile')),
+  ).toString('base64')
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$changes = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json`,
+    "$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
+    'try { foreach ($change in $changes) {',
+    "  $raw = [string]$key.GetValue($change.key, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+    "  if ($change.kind -eq 'path' -and $key.GetValueNames() -contains 'Path') {",
+    "    $kind = $key.GetValueKind('Path')",
+    "    $target = $change.value.Trim().TrimEnd([char[]]'\\/').ToLowerInvariant()",
+    "    $entries = @($raw -split ';' | Where-Object { $_.Trim().TrimEnd([char[]]'\\/').ToLowerInvariant() -ne $target })",
+    "    $key.SetValue('Path', ($entries -join ';'), $kind)",
+    "  } elseif ($change.kind -eq 'env' -and $raw -eq $change.value) { $key.DeleteValue($change.key, $false) }",
+    '} } finally { $key.Close() }',
+    buildWindowsUserEnvScript([]),
+  ].join('\n')
+}
+
+/** 只撤销这个工具的托管块和仍匹配安装值的变量，保留用户后续修改。 */
+export async function removeManagedEnvironment(
+  blockId: string,
+  changes: EnvChange[],
+  platform: AppPlatform,
+): Promise<void> {
+  for (const change of changes) assertValidChange(change, platform)
+  if (platform === 'darwin') {
+    for (const target of UNIX_PROFILE_FILE_NAMES.map((name) => join(homedir(), name))) {
+      const previous = await readProfileFile(target)
+      if (previous === undefined) continue
+      const next = removeMarkedBlocks(previous, buildManagedBlockMarkers(blockId))
+      if (next !== previous) await writeFile(target, next, 'utf8')
+    }
+  } else {
+    const command = buildWindowsRemoveEnvScript(changes)
+    await execFileAsync('powershell', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-EncodedCommand',
+      Buffer.from(command, 'utf16le').toString('base64'),
+    ])
+  }
+  const separator = platform === 'win32' ? ';' : ':'
+  for (const change of changes) {
+    if (change.kind === 'env' && process.env[change.key] === change.value)
+      delete process.env[change.key]
+    if (change.kind === 'path')
+      process.env.PATH = (process.env.PATH ?? '')
+        .split(separator)
+        .filter((entry) => entry !== change.value)
+        .join(separator)
+  }
+}
+
 /**
  * 持久化用户级环境变更。
  * blockId 通常是插件 id：每个插件写入自己的托管块，后应用的插件不会覆盖之前的配置。

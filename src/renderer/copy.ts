@@ -475,6 +475,7 @@ const taskStatusLabelMap: Record<TaskStatus, LocalizedTextInput> = {
   partially_succeeded: { 'zh-CN': '部分成功', en: 'Partially Succeeded' },
   succeeded: { 'zh-CN': '成功', en: 'Succeeded' },
   cancelled: { 'zh-CN': '已取消', en: 'Cancelled' },
+  paused: { 'zh-CN': '已暂停', en: 'Paused' },
 }
 
 /** 单个插件执行状态；与任务状态分开，避免把“插件成功”误显示成“任务成功”。 */

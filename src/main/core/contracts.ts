@@ -35,6 +35,7 @@ export const TASK_STATES = [
   'partially_succeeded',
   'succeeded',
   'cancelled',
+  'paused',
 ] as const
 
 /**
@@ -254,6 +255,7 @@ export type PrecheckResult = {
   detections: DetectedEnvironment[]
   networkChecks?: NetworkCheckResult[]
   createdAt: string
+  enhanced?: EnhancedPrecheckResult
 }
 
 /** 单个检测环境的清理结果；dry-run 使用 planned* 字段返回计划。 */
@@ -391,6 +393,17 @@ export type TaskProgressEvent = {
     | 'command_error'
     | 'plugin_done'
     | 'task_done'
+    | 'phase_start'
+    | 'download_progress'
+  phase?: 'snapshot' | 'check' | 'prepare' | 'download' | 'install' | 'verify' | 'environment'
+  download?: {
+    fileName: string
+    receivedBytes: number
+    totalBytes?: number
+    bytesPerSecond: number
+    cacheHit?: boolean
+    complete?: boolean
+  }
   message: string
   commandIndex?: number
   commandTotal?: number
@@ -514,6 +527,8 @@ export type TaskPluginSnapshot = {
   error?: string
   startedAt?: string
   finishedAt?: string
+  health?: EnvironmentHealth
+  failureAnalysis?: FailureAnalysis
 }
 
 /**
@@ -526,6 +541,8 @@ export type InstallTask = {
   id: string
   templateId: string
   templateVersion: string
+  templateIds?: string[]
+  name?: string
   locale: AppLocale
   status: TaskStatus
   params: Record<string, Primitive>
@@ -646,6 +663,7 @@ export type ConflictItem = {
   path?: string
   key?: string
   detail: string
+  severity?: 'warn' | 'block'
 }
 
 /** 用户可读的影响摘要，数值用于 UI 卡片和确认提示。 */
@@ -730,6 +748,9 @@ export type BootstrapData = {
   redisVersions: string[]
   mavenVersions: string[]
   loadedAt: string
+  platform?: string
+  arch?: string
+  executionMode?: 'dry_run' | 'real_run'
 }
 
 /** 环境变量变更的预览统计，不包含实际值。 */
@@ -798,6 +819,29 @@ export type LogExportResult = {
  * preload 实现、主进程 handler 和调用方，避免出现“类型存在但通道未注册”。
  */
 export type EnvSetupApi = {
+  pauseTask: (taskId: string) => Promise<InstallTask>
+  refreshTaskEnvironment: (taskId: string) => Promise<InstallTask>
+  listBundles: () => Promise<SavedBundle[]>
+  saveBundle: (bundle: BundleDraft) => Promise<SavedBundle>
+  deleteBundle: (id: string) => Promise<void>
+  exportBundle: (id: string) => Promise<boolean>
+  importBundle: () => Promise<SavedBundle | undefined>
+  listInstallations: () => Promise<ManagedInstallation[]>
+  activateInstallation: (target: InstallationTarget) => Promise<InstallationActionResult>
+  upgradeInstallation: (target: InstallationTarget) => Promise<InstallationActionResult>
+  uninstallInstallation: (
+    target: InstallationTarget & { removeData?: boolean },
+  ) => Promise<InstallationActionResult>
+  listTasks: () => Promise<InstallTask[]>
+  openInstalledPath: (payload: { taskId: string; pluginId: string }) => Promise<void>
+  openTerminal: (taskId: string) => Promise<void>
+  copyText: (text: string) => Promise<void>
+  verifyInstalledTool: (payload: { taskId: string; pluginId: string }) => Promise<{
+    command: string
+    output: string
+    success: boolean
+    task?: InstallTask
+  }>
   getDatabaseStatus: (payload: {
     tool: 'mysql' | 'redis'
     dataDir: string
@@ -818,11 +862,14 @@ export type EnvSetupApi = {
   listMavenVersions: () => Promise<string[]>
   runPrecheck: (payload: {
     templateId: string
+    templateIds?: string[]
     values: Record<string, Primitive>
     locale: AppLocale
   }) => Promise<PrecheckResult>
   createTask: (payload: {
     templateId: string
+    templateIds?: string[]
+    name?: string
     values: Record<string, Primitive>
     precheck?: PrecheckResult
     locale: AppLocale
@@ -869,4 +916,41 @@ export type EnvSetupApi = {
     context?: Record<string, unknown>
   }) => Promise<void>
   exportLogs: (format: LogExportFormat) => Promise<LogExportResult | undefined>
+}
+
+export type EnvironmentHealth = {
+  status: 'healthy' | 'unhealthy' | 'unknown' | 'removed'
+  checkedAt: string
+  checks: string[]
+  version?: string
+}
+
+export type BundleDraft = {
+  id?: string
+  name: string
+  templateIds: string[]
+  values: Record<string, Primitive>
+}
+export type SavedBundle = BundleDraft & {
+  id: string
+  schemaVersion: 1
+  platform: string
+  updatedAt: string
+}
+export type InstallationTarget = { taskId: string; pluginId: string }
+export type ManagedInstallation = InstallationTarget & {
+  name: string
+  version: string
+  manager: string
+  paths: string[]
+  health?: EnvironmentHealth
+  params: Record<string, Primitive>
+  canActivate: boolean
+  active: boolean
+}
+export type InstallationActionResult = {
+  executionMode: 'dry_run' | 'real_run'
+  message: string
+  snapshotId?: string
+  commands?: string[]
 }

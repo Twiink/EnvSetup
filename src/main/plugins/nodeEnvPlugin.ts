@@ -1,3 +1,4 @@
+import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * Node.js 安装插件（直装归档 + nvm/nvm-windows）。
  *
@@ -573,8 +574,8 @@ function buildVerifyCommands(input: NodePluginParams): string[] {
 
   if (input.platform === 'darwin' && input.nodeManager === 'nvm') {
     return [
-      `unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG PREFIX; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && nvm which ${input.nodeVersion}`,
-      `unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG PREFIX; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && npm config get cache && npm config get prefix`,
+      `unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG PREFIX; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && nvm exec ${input.nodeVersion} node --version && nvm which ${input.nodeVersion}`,
+      `unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG PREFIX; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && nvm exec ${input.nodeVersion} npm config get cache && nvm exec ${input.nodeVersion} npm config get prefix`,
     ]
   }
 
@@ -588,7 +589,7 @@ function buildVerifyCommands(input: NodePluginParams): string[] {
 
   if (input.nodeManager === 'nvm') {
     return [
-      `$_nvm = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.nvmDir)}); $_sym = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.nvmWindowsSymlinkDir)}); $env:NVM_HOME = $_nvm; $env:NVM_SYMLINK = $_sym; $env:Path = $_nvm + ';' + $_sym + ';' + $env:Path; & "$_sym\\node.exe" --version; & "$_sym\\npm.cmd" config get cache; & "$_sym\\npm.cmd" config get prefix`,
+      `$_nvm = [System.IO.Path]::GetFullPath(${quotePowerShell(installPaths.nvmDir)}); $_sym = [System.IO.Path]::GetFullPath(${quotePowerShell(`${installPaths.nvmDir}\\v${input.nodeVersion}`)}); $env:NVM_HOME = $_nvm; $env:NVM_SYMLINK = $_sym; $env:Path = $_nvm + ';' + $_sym + ';' + $env:Path; & "$_sym\\node.exe" --version; & "$_sym\\npm.cmd" config get cache; & "$_sym\\npm.cmd" config get prefix`,
     ]
   }
 
@@ -697,9 +698,12 @@ const nodeEnvPlugin = {
       const downloadStartedAt = Date.now()
       // 下载前先校验白名单；downloadArtifacts 内部仍会再次校验并校验 checksum。
       const resolvedDownloads = await downloadArtifacts({
+        signal: input.signal,
+        onProgress: createDownloadReporter(input, 'node-env'),
         downloads,
         cacheDir: params.downloadCacheDir,
       })
+      reportInstallationPhase(input, 'node-env')
       logs.push(
         ...resolvedDownloads.map(
           (item) =>
@@ -801,9 +805,14 @@ const nodeEnvPlugin = {
       input.signal,
     )
 
+    const actualVersion = verifyOutput
+      .filter((line) => !line.startsWith('$ '))
+      .join('\n')
+      .match(/(?:^|\n)v(\d+\.\d+\.\d+)/)?.[1]
     return {
-      // 验证命令失败会抛错，由任务编排转成 VERIFY_FAILED；到达此处即成功。
+      // 验证目标安装，避免 nvm 的默认版本掩盖所选版本的状态。
       status: 'verified_success',
+      version: actualVersion,
       checks: [
         ...(locale === 'zh-CN'
           ? [

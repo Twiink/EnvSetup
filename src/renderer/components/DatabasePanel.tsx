@@ -91,63 +91,72 @@ export function DatabasePanel({
 
   // 未拿到当前实例状态时不允许控制，避免把 A 目录的“运行中”误用于 B 目录。
   const disabled = busy || pending || !current || current.state === 'not_installed'
+  const copyConnection = async () => {
+    if (!current?.connectionCommand) return
+    try {
+      await window.envSetup.copyText(current.connectionCommand)
+    } catch (cause) {
+      setError(String(cause))
+    }
+  }
   return (
-    <section
-      aria-labelledby={headingId}
-      className="database-panel"
-      style={{
-        padding: '2rem',
-        borderRadius: 16,
-        background: '#FFFFFF',
-        border: '1px solid #EFEAE4',
-      }}
-    >
-      <h2 id={headingId}>
-        {tool === 'mysql' ? 'MySQL' : 'Redis'} {zh ? '服务管理' : 'service'}
-      </h2>
-      {/* 状态文字是读屏和视觉用户共同的状态源，端口仅在主进程返回时追加。 */}
-      <p role="status">
-        {current ? labels[current.state] : zh ? '正在读取服务状态' : 'Reading service status'}
-        {current?.port ? ` · 127.0.0.1:${current.port}` : ''}
-      </p>
-      <p style={{ overflowWrap: 'anywhere' }}>
-        {zh ? '数据目录：' : 'Data directory: '}
-        {dataDir}
-      </p>
-      <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-        {/* start 只在已安装且未运行时可用；stop/restart 要求当前确实处于 running。 */}
+    <section aria-labelledby={headingId} className="database-panel service-panel">
+      <div className="service-main">
+        <span className="tool-mark" data-tool={`${tool}-env`}>
+          {tool === 'mysql' ? 'My' : 'Re'}
+        </span>
+        <div className="service-title">
+          <h2 id={headingId}>
+            {tool === 'mysql' ? 'MySQL' : 'Redis'} {zh ? '服务管理' : 'service'}
+          </h2>
+          <p className="muted small">{current?.port ? `127.0.0.1:${current.port}` : dataDir}</p>
+        </div>
+        <p role="status" className="service-state">
+          {current ? labels[current.state] : zh ? '正在读取服务状态' : 'Reading service status'}
+        </p>
+        <div className="row">
+          <button
+            type="button"
+            disabled={disabled || !current?.connectionCommand}
+            onClick={() => void copyConnection()}
+          >
+            {zh ? '复制连接命令' : 'Copy connection command'}
+          </button>
+          <button
+            type="button"
+            disabled={disabled || current?.state === 'running'}
+            onClick={() => void run('start')}
+          >
+            {zh ? '启动' : 'Start'}
+          </button>
+          <button
+            type="button"
+            disabled={disabled || current?.state !== 'running'}
+            onClick={() => void run('stop')}
+          >
+            {zh ? '停止' : 'Stop'}
+          </button>
+          <button
+            type="button"
+            disabled={disabled || current?.state !== 'running'}
+            onClick={() => void run('restart')}
+          >
+            {zh ? '重启' : 'Restart'}
+          </button>
+        </div>
+      </div>
+      <div className="service-extra">
         <button
           type="button"
-          disabled={disabled || current?.state === 'running'}
-          onClick={() => void run('start')}
-        >
-          {zh ? '启动' : 'Start'}
-        </button>
-        <button
-          type="button"
-          disabled={disabled || current?.state !== 'running'}
-          onClick={() => void run('stop')}
-        >
-          {zh ? '停止' : 'Stop'}
-        </button>
-        <button
-          type="button"
-          disabled={disabled || current?.state !== 'running'}
-          onClick={() => void run('restart')}
-        >
-          {zh ? '重启' : 'Restart'}
-        </button>
-        {/* 刷新只增加本地计数器，进而触发上面的状态查询 effect。 */}
-        <button
-          type="button"
+          className="ghost"
           disabled={busy || pending}
           onClick={() => setRefresh((value) => value + 1)}
         >
           {zh ? '刷新状态' : 'Refresh status'}
         </button>
-        {/* 自启开关根据当前值切换动作；它的可操作性同样依赖有效状态。 */}
         <button
           type="button"
+          className="ghost"
           disabled={disabled}
           onClick={() => void run(current?.autoStart ? 'disable_autostart' : 'enable_autostart')}
         >
@@ -159,20 +168,25 @@ export function DatabasePanel({
               ? '开启登录后自动启动'
               : 'Enable login startup'}
         </button>
+        <span>
+          {zh ? '登录后自动启动：' : 'Start at login: '}
+          {current?.autoStart ? (zh ? '已开启' : 'Enabled') : zh ? '已关闭' : 'Disabled'}
+        </span>
       </div>
-      <p>
-        {zh ? '登录后自动启动：' : 'Start at login: '}
-        {current?.autoStart ? (zh ? '已开启' : 'Enabled') : zh ? '已关闭' : 'Disabled'}
-      </p>
-      {current?.connectionCommand && (
-        /* 连接命令由主进程生成：MySQL 使用受保护配置文件，Redis 显式指定回环端口。 */
-        <p style={{ overflowWrap: 'anywhere' }}>
-          {zh ? '连接命令：' : 'Connect: '}
-          <code>{current.connectionCommand}</code>
+      <details>
+        <summary>{zh ? '连接与数据目录' : 'Connection and data directory'}</summary>
+        <p className="small">
+          {zh ? '数据目录：' : 'Data directory: '}
+          {dataDir}
+        </p>
+        {current?.connectionCommand && <code>{current.connectionCommand}</code>}
+      </details>
+      {current?.detail && <p className="small muted">{current.detail}</p>}
+      {error && (
+        <p className="field-error" role="alert">
+          {error}
         </p>
       )}
-      {current?.detail && <p>{current.detail}</p>}
-      {error && <p role="alert">{error}</p>}
     </section>
   )
 }

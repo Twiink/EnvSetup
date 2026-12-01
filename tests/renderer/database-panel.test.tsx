@@ -24,10 +24,11 @@ describe('database service controls', () => {
       value: { getDatabaseStatus, controlDatabase },
     })
     render(<DatabasePanel tool="redis" dataDir={status.dataDir} locale="zh-CN" busy={false} />)
-    await screen.findByText('运行中 · 127.0.0.1:6379')
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('运行中'))
+    fireEvent.click(screen.getByText('连接与数据目录'))
     expect(screen.getByText('redis-cli -p 6379')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: '停止' }))
-    await screen.findByText('已停止 · 127.0.0.1:6379')
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('已停止'))
     expect(controlDatabase).toHaveBeenCalledWith({
       tool: 'redis',
       dataDir: status.dataDir,

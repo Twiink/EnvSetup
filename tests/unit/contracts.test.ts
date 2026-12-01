@@ -22,6 +22,7 @@ describe('contracts', () => {
       'partially_succeeded',
       'succeeded',
       'cancelled',
+      'paused',
     ])
   })
 

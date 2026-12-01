@@ -14,6 +14,8 @@ import {
   applyEnvChanges,
   buildWindowsUserEnvScript,
   clearPersistedEnvKey,
+  removeManagedEnvironment,
+  buildWindowsRemoveEnvScript,
 } from '../../src/main/core/envPersistence'
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -829,5 +831,52 @@ describe('applyEnvChanges (win32)', () => {
       ],
       expect.any(Function),
     )
+  })
+})
+
+describe('removing managed version environment settings', () => {
+  it('removes only the chosen plugin block and leaves other tools and user settings intact', async () => {
+    const node: EnvChange = {
+      kind: 'env',
+      key: 'NODE_HOME',
+      value: '/tmp/node',
+      scope: 'user',
+      description: '',
+    }
+    const java: EnvChange = {
+      kind: 'env',
+      key: 'JAVA_HOME',
+      value: '/tmp/java',
+      scope: 'user',
+      description: '',
+    }
+    await writeFile(join(sandboxHome, '.zshrc'), 'export USER_CUSTOM=kept\n')
+    await applyEnvChanges({
+      changes: [node],
+      platform: 'darwin',
+      blockId: 'node-env',
+      dryRun: false,
+    })
+    await applyEnvChanges({
+      changes: [java],
+      platform: 'darwin',
+      blockId: 'java-env',
+      dryRun: false,
+    })
+    await removeManagedEnvironment('node-env', [node], 'darwin')
+    const profile = await readFile(join(sandboxHome, '.zshrc'), 'utf8')
+    expect(profile).not.toContain('NODE_HOME')
+    expect(profile).toContain('JAVA_HOME')
+    expect(profile).toContain('export USER_CUSTOM=kept')
+    await expectValidShell(join(sandboxHome, '.zshrc'))
+  })
+  it('removes exact Windows values without expanding or changing the registry value kind', () => {
+    const script = buildWindowsRemoveEnvScript([
+      { kind: 'path', key: 'PATH', value: '%USERPROFILE%\\node', scope: 'user', description: '' },
+    ])
+    expect(script).toContain('DoNotExpandEnvironmentNames')
+    expect(script).toContain("GetValueKind('Path')")
+    expect(script).toContain('SendMessageTimeout')
+    expect(script).not.toContain('setx')
   })
 })

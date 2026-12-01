@@ -2,7 +2,7 @@
  * ipc 模块的单元测试。
  */
 
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, normalize, resolve } from 'node:path'
 
@@ -41,6 +41,8 @@ const showSaveDialog = vi.fn()
 const getFocusedWindow = vi.fn()
 const send = vi.fn()
 const getVersion = vi.fn(() => '0.2.4')
+const writeClipboard = vi.fn()
+const openPath = vi.fn(async () => '')
 const isPackaged = false
 const runtimePlatform = process.platform === 'win32' ? 'win32' : 'darwin'
 
@@ -56,6 +58,8 @@ vi.mock('electron', () => ({
   BrowserWindow: { getFocusedWindow },
   dialog: { showOpenDialog, showSaveDialog },
   ipcMain: { handle },
+  clipboard: { writeText: writeClipboard },
+  shell: { openPath },
 }))
 
 vi.mock('../../src/main/index', () => ({
@@ -221,7 +225,9 @@ vi.mock('../../src/main/core/snapshot', () => ({
   saveSnapshotMeta: vi.fn(async () => undefined),
   updateSnapshotMeta: vi.fn(async () => undefined),
 }))
-vi.mock('../../src/main/core/task', () => ({
+vi.mock('../../src/main/core/task', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/main/core/task')>()),
+  listTasks: vi.fn(async () => []),
   cancelTask: vi.fn(async ({ task }) => ({ ...task, status: 'cancelled' })),
   createTask: vi.fn(
     (input: CreateTaskInput): InstallTask => ({
@@ -354,7 +360,7 @@ vi.mock('../../src/main/core/template', () => ({
   mapTemplateValuesToPluginParams: vi.fn((pluginId, values) => ({ ...values, pluginId })),
 }))
 vi.mock('../../src/shared/locale', () => ({ normalizeLocale: vi.fn((locale) => locale) }))
-vi.mock('../../src/main/plugins/nodeEnvPlugin', () => ({ default: {} }))
+vi.mock('../../src/main/plugins/nodeEnvPlugin', () => ({ default: { verify: vi.fn() } }))
 vi.mock('../../src/main/plugins/javaEnvPlugin', () => ({ default: {} }))
 vi.mock('../../src/main/plugins/pythonEnvPlugin', () => ({ default: {} }))
 vi.mock('../../src/main/plugins/gitEnvPlugin', () => ({ default: {} }))
@@ -372,6 +378,8 @@ beforeEach(async () => {
   showSaveDialog.mockReset()
   getFocusedWindow.mockReset()
   send.mockReset()
+  writeClipboard.mockReset()
+  openPath.mockReset().mockResolvedValue('')
   const appLoggerMod = await import('../../src/main/core/appLogger')
   const databaseServiceMod = await import('../../src/main/core/databaseService')
   const databaseControlMod = await import('../../src/main/core/databaseControl')
@@ -440,6 +448,11 @@ beforeEach(async () => {
 
 describe('registerIpcHandlers', () => {
   it('registers key channels', () => {
+    expect(handlers.has('task:list')).toBe(true)
+    expect(handlers.has('workbench:copy')).toBe(true)
+    expect(handlers.has('workbench:open-path')).toBe(true)
+    expect(handlers.has('workbench:verify')).toBe(true)
+    expect(handlers.has('workbench:terminal')).toBe(true)
     expect(handlers.has('bootstrap:load')).toBe(true)
     expect(handlers.has('template:list')).toBe(true)
     expect(handlers.has('git:list-versions')).toBe(true)
@@ -463,6 +476,234 @@ describe('registerIpcHandlers', () => {
     expect(handlers.has('dialog:pick-plugin-import')).toBe(true)
     expect(handlers.has('plugin:import')).toBe(true)
     expect(handlers.has('precheck:enhanced')).toBe(true)
+  })
+
+  it('copies verification commands through the native clipboard', () => {
+    handlers.get('workbench:copy')?.({}, 'java -version')
+    expect(writeClipboard).toHaveBeenCalledWith('java -version')
+  })
+
+  it('verifies the selected real installation using its lifecycle and saved parameters', async () => {
+    const taskMod = await import('../../src/main/core/task')
+    const nodePlugin = (await import('../../src/main/plugins/nodeEnvPlugin')).default
+    const task = await taskMod.loadTask('workbench-real-verify', '/tmp/tasks')
+    task.status = 'succeeded'
+    task.plugins[0].status = 'verified_success'
+    vi.mocked(taskMod.loadTask).mockResolvedValueOnce(task)
+    vi.mocked(nodePlugin.verify).mockResolvedValueOnce({
+      status: 'verified_success',
+      checks: ['v20.11.1'],
+    })
+
+    expect(
+      await handlers.get('workbench:verify')?.({}, { taskId: task.id, pluginId: 'node-env' }),
+    ).toMatchObject({ command: 'node --version', output: 'v20.11.1', success: true })
+    expect(nodePlugin.verify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dryRun: false,
+        ...task.plugins[0].params,
+        installResult: task.plugins[0].lastResult,
+      }),
+    )
+  })
+
+  it('opens the selected verified installation folder and reports native opening errors', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'envsetup-workbench-folder-'))
+    try {
+      const taskMod = await import('../../src/main/core/task')
+      const task = await taskMod.loadTask('workbench-real-folder', '/tmp/tasks')
+      task.status = 'succeeded'
+      task.plugins[0].status = 'verified_success'
+      task.plugins[0].lastResult!.paths = { nvmDir: dir }
+      vi.mocked(taskMod.loadTask).mockResolvedValueOnce(task)
+      await handlers.get('workbench:open-path')?.({}, { taskId: task.id, pluginId: 'node-env' })
+      expect(openPath).toHaveBeenCalledWith(dir)
+
+      openPath.mockResolvedValueOnce('File manager unavailable')
+      vi.mocked(taskMod.loadTask).mockResolvedValueOnce(task)
+      await expect(
+        handlers.get('workbench:open-path')?.({}, { taskId: task.id, pluginId: 'node-env' }),
+      ).rejects.toThrow('File manager unavailable')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects native workbench actions for a dry-run plan', async () => {
+    const taskMod = await import('../../src/main/core/task')
+    const task = await taskMod.loadTask('workbench-plan-only', '/tmp/tasks')
+    task.plugins[0].status = 'verified_success'
+    task.plugins[0].lastResult!.executionMode = 'dry_run'
+    for (const channel of ['workbench:open-path', 'workbench:verify', 'workbench:terminal']) {
+      vi.mocked(taskMod.loadTask).mockResolvedValueOnce(task)
+      await expect(
+        handlers.get(channel)?.(
+          {},
+          channel === 'workbench:terminal' ? task.id : { taskId: task.id, pluginId: 'node-env' },
+        ),
+      ).rejects.toThrow(/真实安装/)
+    }
+    expect(openPath).not.toHaveBeenCalled()
+  })
+
+  it('persists failed verification health while keeping the original installation history', async () => {
+    const taskMod = await import('../../src/main/core/task')
+    const nodePlugin = (await import('../../src/main/plugins/nodeEnvPlugin')).default
+    const value = await taskMod.loadTask('workbench-stale-health', '/tmp/tasks')
+    value.plugins[0].status = 'verified_success'
+    vi.mocked(taskMod.loadTask).mockResolvedValueOnce(value)
+    vi.mocked(nodePlugin.verify).mockResolvedValueOnce({
+      status: 'failed',
+      checks: [],
+      error: 'Binary removed externally',
+    })
+    const checked = await handlers.get('workbench:verify')?.(
+      {},
+      { taskId: value.id, pluginId: 'node-env' },
+    )
+    expect(checked).toMatchObject({
+      success: false,
+      task: {
+        plugins: [
+          expect.objectContaining({
+            status: 'verified_success',
+            health: expect.objectContaining({ status: 'unhealthy' }),
+          }),
+        ],
+      },
+    })
+    expect(taskMod.persistTask).toHaveBeenCalledWith(
+      expect.objectContaining({ id: value.id }),
+      '/tmp/tasks',
+    )
+  })
+
+  it('returns scoped activation and uninstall plans without executing native mutations in dry-run mode', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'envsetup-manage-plan-'))
+    try {
+      const taskMod = await import('../../src/main/core/task')
+      const value = await taskMod.loadTask('managed-version-plan', '/tmp/tasks')
+      value.plugins[0].params.installRootDir = root
+      value.plugins[0].status = 'verified_success'
+      await mkdir(
+        join(root, process.platform === 'win32' ? 'v20.11.1' : 'versions/node/v20.11.1'),
+        { recursive: true },
+      )
+      for (const channel of ['installation:activate', 'installation:uninstall']) {
+        vi.mocked(taskMod.loadTask).mockResolvedValueOnce(value)
+        const planned = await handlers.get(channel)?.(
+          {},
+          { taskId: value.id, pluginId: 'node-env' },
+        )
+        expect(planned).toMatchObject({ executionMode: 'dry_run', commands: expect.any(Array) })
+      }
+      expect(taskMod.persistTask).not.toHaveBeenCalled()
+      const snapshotMod = await import('../../src/main/core/snapshot')
+      expect(snapshotMod.createSnapshot).not.toHaveBeenCalled()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves an explicitly removed installation in the inventory instead of reporting it as broken', async () => {
+    const taskMod = await import('../../src/main/core/task')
+    const value = await taskMod.loadTask('removed-installation-inventory', '/tmp/tasks')
+    value.plugins[0].health = { status: 'removed', checkedAt: '', checks: ['Removed'] }
+    vi.mocked(taskMod.listTasks).mockResolvedValueOnce([value])
+    const inventory = await handlers.get('installation:list')?.({})
+    expect(inventory).toEqual([
+      expect.objectContaining({ health: expect.objectContaining({ status: 'removed' }) }),
+    ])
+  })
+
+  it('classifies execution failures before publishing the final task', async () => {
+    const taskMod = await import('../../src/main/core/task')
+    const value = await taskMod.loadTask('task-network-failure-analysis', '/tmp/tasks')
+    value.status = 'failed'
+    value.plugins[0].status = 'failed'
+    value.plugins[0].errorCode = 'DOWNLOAD_RETRY_EXHAUSTED'
+    value.plugins[0].error = 'Network connection failed'
+    vi.mocked(taskMod.loadTask).mockResolvedValueOnce(value)
+    vi.mocked(taskMod.executeTask).mockResolvedValueOnce(value)
+    await handlers.get('task:start')?.({}, value.id)
+    await vi.waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        'task:progress',
+        expect.objectContaining({
+          type: 'task_done',
+          taskSnapshot: expect.objectContaining({
+            plugins: [
+              expect.objectContaining({
+                failureAnalysis: expect.objectContaining({ category: 'network', retryable: true }),
+              }),
+            ],
+          }),
+        }),
+      ),
+    )
+  })
+
+  it('rechecks only affected installations after a successful rollback', async () => {
+    const taskMod = await import('../../src/main/core/task')
+    const snapshotMod = await import('../../src/main/core/snapshot')
+    const rollbackMod = await import('../../src/main/core/rollback')
+    const nodePlugin = (await import('../../src/main/plugins/nodeEnvPlugin')).default
+    const target = await taskMod.loadTask('rollback-health-target', '/tmp/tasks')
+    const unrelated = await taskMod.loadTask('rollback-health-unrelated', '/tmp/tasks')
+    target.plugins[0].status = unrelated.plugins[0].status = 'verified_success'
+    unrelated.plugins[0].params.installRootDir = '/tmp/unrelated-installation'
+    vi.mocked(taskMod.listTasks).mockResolvedValueOnce([target, unrelated])
+    vi.mocked(taskMod.loadTask).mockResolvedValueOnce(target)
+    const baseline = { ...snapshotStub, taskId: target.id, trackedPaths: ['/tmp/toolchain'] }
+    vi.mocked(snapshotMod.loadSnapshot)
+      .mockResolvedValueOnce(baseline)
+      .mockResolvedValueOnce(baseline)
+    vi.mocked(rollbackMod.executeRollback).mockResolvedValueOnce({
+      success: true,
+      executionMode: 'real_run',
+      snapshotId: baseline.id,
+      filesRestored: 0,
+      envVariablesRestored: 0,
+      shellConfigsRestored: 0,
+      directoriesRemoved: 0,
+      errors: [],
+      message: 'restored',
+    })
+    vi.mocked(nodePlugin.verify)
+      .mockClear()
+      .mockResolvedValueOnce({ status: 'verified_success', checks: ['v20.11.1'] })
+    await handlers.get('rollback:execute')?.({}, { snapshotId: baseline.id })
+    expect(nodePlugin.verify).toHaveBeenCalledOnce()
+    expect(taskMod.persistTask).not.toHaveBeenCalledWith(
+      expect.objectContaining({ id: unrelated.id }),
+      '/tmp/tasks',
+    )
+    expect(taskMod.persistTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: target.id,
+        plugins: [
+          expect.objectContaining({ health: expect.objectContaining({ status: 'healthy' }) }),
+        ],
+      }),
+      '/tmp/tasks',
+    )
+  })
+
+  it('recovers an interrupted task as retryable without executing it automatically', async () => {
+    const taskMod = await import('../../src/main/core/task')
+    const task = await taskMod.loadTask('workbench-interrupted-task', '/tmp/tasks')
+    task.status = 'running'
+    task.plugins[0].status = 'running'
+    vi.mocked(taskMod.listTasks).mockResolvedValueOnce([task])
+
+    const restored = (await handlers.get('task:list')?.({})) as InstallTask[]
+    expect(restored[0]).toMatchObject({ status: 'failed' })
+    expect(restored[0].plugins[0]).toMatchObject({
+      status: 'failed',
+      errorCode: 'PLUGIN_EXECUTION_FAILED',
+    })
+    expect(taskMod.persistTask).toHaveBeenCalledWith(restored[0], '/tmp/tasks')
+    expect(taskMod.executeTask).not.toHaveBeenCalled()
   })
 
   it('creates task with mapped plugin params and persists it', async () => {

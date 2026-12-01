@@ -1,3 +1,4 @@
+import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * Java 安装插件（Temurin 直装 + SDKMAN）。
  *
@@ -646,12 +647,12 @@ function buildVerifyCommands(input: JavaPluginParams): string[] {
     const versionCheckScript = [
       `export SDKMAN_DIR=${quoteShell(installPaths.sdkmanDir)}`,
       `. ${quoteShell(`${installPaths.sdkmanDir}/bin/sdkman-init.sh`)}`,
-      'java -version',
+      `${quoteShell(`${installPaths.sdkmanDir}/local/java-${sanitizePathSegment(input.javaVersion)}/bin/java`)} -version`,
     ].join(' && ')
     const whichCheckScript = [
       `export SDKMAN_DIR=${quoteShell(installPaths.sdkmanDir)}`,
       `. ${quoteShell(`${installPaths.sdkmanDir}/bin/sdkman-init.sh`)}`,
-      'which java',
+      `test -x ${quoteShell(`${installPaths.sdkmanDir}/local/java-${sanitizePathSegment(input.javaVersion)}/bin/java`)} && printf '%s\\n' ${quoteShell(`${installPaths.sdkmanDir}/local/java-${sanitizePathSegment(input.javaVersion)}/bin/java`)}`,
     ].join(' && ')
 
     return [versionCheckScript, whichCheckScript]
@@ -666,7 +667,7 @@ function buildVerifyCommands(input: JavaPluginParams): string[] {
     const verifyScript = [
       `export SDKMAN_DIR=${quoteShell(installPaths.sdkmanDir.replace(/\\/g, '/'))}`,
       '. "$SDKMAN_DIR/bin/sdkman-init.sh"',
-      'java -version',
+      `${quoteShell(`${installPaths.sdkmanDir.replace(/\\/g, '/')}/local/java-${sanitizePathSegment(input.javaVersion)}/bin/java.exe`)} -version`,
     ].join(' && ')
     return [
       `$gitBash = Get-Command 'bash.exe' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1; if (-not $gitBash) { $fallbackBash = [System.IO.Path]::GetFullPath(${quotePowerShell(fallbackBashPath)}); if (Test-Path $fallbackBash) { $gitBash = $fallbackBash } }; if (-not $gitBash) { throw 'Git Bash not found for SDKMAN verify.' }; & $gitBash -lc ${quotePowerShellSingle(verifyScript)}`,
@@ -767,9 +768,12 @@ const javaEnvPlugin = {
 
       const downloadStartedAt = Date.now()
       const resolvedDownloads = await downloadArtifacts({
+        signal: input.signal,
+        onProgress: createDownloadReporter(input, 'java-env'),
         downloads,
         cacheDir: params.downloadCacheDir,
       })
+      reportInstallationPhase(input, 'java-env')
       logs.push(
         ...resolvedDownloads.map(
           (item) =>
@@ -865,9 +869,14 @@ const javaEnvPlugin = {
       input.signal,
     )
 
+    const actualVersion = verifyOutput
+      .filter((line) => !line.startsWith('$ '))
+      .join('\n')
+      .match(/(?:version\s+"|(?:openjdk|java)\s+)(\d+(?:\.\d+)*(?:[_+.-][\w.-]+)?)/i)?.[1]
     return {
-      // 命令执行成功且 java -version 输出可用，才认为验证通过。
+      // 执行目标版本的绝对路径，避免检测其他版本时读取默认 JDK。
       status: 'verified_success',
+      version: actualVersion,
       checks: [
         ...(locale === 'zh-CN'
           ? [

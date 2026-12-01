@@ -199,6 +199,13 @@ async function executeRollbackViaApp(page: Page, snapshotId: string, installRoot
 }
 
 async function selectNodeTemplate(page: Page) {
+  await page.getByRole('button', { name: '组合安装', exact: true }).click()
+  await page.locator('.bundle-presets').waitFor({ timeout: 60_000 })
+  await page.locator('details.more-tools').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
   await expect(page.getByRole('button', { name: 'Node.js 开发环境' })).toBeVisible({
     timeout: 15_000,
   })
@@ -207,12 +214,26 @@ async function selectNodeTemplate(page: Page) {
 }
 
 async function selectJavaTemplate(page: Page) {
+  await page.getByRole('button', { name: '组合安装', exact: true }).click()
+  await page.locator('.bundle-presets').waitFor({ timeout: 60_000 })
+  await page.locator('details.more-tools').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
   await expect(page.getByRole('button', { name: 'Java 开发环境' })).toBeVisible({ timeout: 15_000 })
   await page.getByRole('button', { name: 'Java 开发环境' }).click()
   await page.locator('select[id="java.javaVersion"]').selectOption({ index: 0 })
 }
 
 async function selectPythonTemplate(page: Page) {
+  await page.getByRole('button', { name: '组合安装', exact: true }).click()
+  await page.locator('.bundle-presets').waitFor({ timeout: 60_000 })
+  await page.locator('details.more-tools').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
   await expect(page.getByRole('button', { name: 'Python 开发环境' })).toBeVisible({
     timeout: 15_000,
   })
@@ -221,6 +242,13 @@ async function selectPythonTemplate(page: Page) {
 }
 
 async function selectGitTemplate(page: Page) {
+  await page.getByRole('button', { name: '组合安装', exact: true }).click()
+  await page.locator('.bundle-presets').waitFor({ timeout: 60_000 })
+  await page.locator('details.more-tools').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
   await expect(page.getByRole('button', { name: 'Git 版本控制' })).toBeVisible({ timeout: 15_000 })
   await page.getByRole('button', { name: 'Git 版本控制' }).click()
   await page
@@ -230,6 +258,13 @@ async function selectGitTemplate(page: Page) {
 }
 
 async function selectMysqlTemplate(page: Page) {
+  await page.getByRole('button', { name: '组合安装', exact: true }).click()
+  await page.locator('.bundle-presets').waitFor({ timeout: 60_000 })
+  await page.locator('details.more-tools').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
   await expect(page.getByRole('button', { name: 'MySQL 数据库环境' })).toBeVisible({
     timeout: 15_000,
   })
@@ -237,6 +272,13 @@ async function selectMysqlTemplate(page: Page) {
 }
 
 async function selectRedisTemplate(page: Page) {
+  await page.getByRole('button', { name: '组合安装', exact: true }).click()
+  await page.locator('.bundle-presets').waitFor({ timeout: 60_000 })
+  await page.locator('details.more-tools').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
   await expect(page.getByRole('button', { name: 'Redis 缓存环境' })).toBeVisible({
     timeout: 15_000,
   })
@@ -244,6 +286,13 @@ async function selectRedisTemplate(page: Page) {
 }
 
 async function selectMavenTemplate(page: Page) {
+  await page.getByRole('button', { name: '组合安装', exact: true }).click()
+  await page.locator('.bundle-presets').waitFor({ timeout: 60_000 })
+  await page.locator('details.more-tools').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
   await expect(page.getByRole('button', { name: 'Maven 构建环境' })).toBeVisible({
     timeout: 15_000,
   })
@@ -262,6 +311,11 @@ async function waitForCreateTaskEnabled(page: Page) {
 }
 
 async function runDryRunFlow(page: Page) {
+  await page.locator('details.technical-details').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByTestId('precheck-level-badge')).toBeVisible({ timeout: 30_000 })
   await expect(page.getByTestId('precheck-level-badge')).toContainText(/通过|警告|阻塞/, {
@@ -344,15 +398,19 @@ const dryRunRollbackCases = [
 ] as const
 
 test('app launches and shows envsetup shell', async () => {
+  test.setTimeout(60_000)
   const { app, page } = await launchZhApp()
-
-  await expect(page.getByRole('heading', { name: '开工吧' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: '团队标准模板' })).toBeVisible()
-  await page.getByRole('button', { name: 'English' }).click()
-  await expect(page.getByRole('heading', { name: 'EnvSetup' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Team Standard Templates' })).toBeVisible()
-
-  await app.close()
+  try {
+    await expect(page.getByRole('heading', { name: '一套选好，一起开工。' })).toBeVisible({
+      timeout: 30_000,
+    })
+    await expect(page.getByRole('button', { name: '组合安装', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'English' }).click()
+    await expect(page.getByRole('heading', { name: 'Your tools. Ready together.' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Bundle setup', exact: true })).toBeVisible()
+  } finally {
+    await app.close()
+  }
 })
 
 test('database service panel shows status and controls before installation', async ({
@@ -377,6 +435,11 @@ test('unsupported hosts show a blocking platform precheck', async () => {
   const { app, page } = await launchZhApp()
   try {
     await selectNodeTemplate(page)
+    await page.locator('details.technical-details').evaluateAll((details) =>
+      details.forEach((element) => {
+        ;(element as HTMLDetailsElement).open = true
+      }),
+    )
     await page.getByRole('button', { name: '运行预检' }).click()
     await expect(page.getByTestId('precheck-level-badge')).toContainText('阻塞')
     await expect(page.getByTestId('create-task-button')).toBeDisabled()
@@ -393,6 +456,11 @@ test('user can select template and create task', async () => {
   const { app, page } = await launchZhApp()
 
   await selectNodeTemplate(page)
+  await page.locator('details.technical-details').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByTestId('precheck-level-badge')).toBeVisible({ timeout: 30_000 })
   await expect(page.getByTestId('precheck-level-badge')).toContainText(/通过|警告|阻塞/, {
@@ -507,12 +575,12 @@ test.describe('ui shell (platform independent)', () => {
     const { app, page } = await launchZhApp()
     try {
       await page.getByRole('button', { name: 'English' }).click()
-      await expect(page.getByRole('heading', { name: 'EnvSetup' })).toBeVisible()
+      await expect(page.getByRole('heading', { name: 'Your tools. Ready together.' })).toBeVisible()
       expect(await page.evaluate(() => document.documentElement.lang)).toBe('en')
 
       await page.reload()
 
-      await expect(page.getByRole('heading', { name: 'EnvSetup' })).toBeVisible()
+      await expect(page.getByRole('heading', { name: 'Your tools. Ready together.' })).toBeVisible()
       expect(await page.evaluate(() => window.localStorage.getItem('envsetup.locale'))).toBe('en')
     } finally {
       await app.close()
@@ -523,19 +591,24 @@ test.describe('ui shell (platform independent)', () => {
     const { app, page } = await launchZhApp()
     try {
       await selectNodeTemplate(page)
+      await page.locator('details.technical-details').evaluateAll((details) =>
+        details.forEach((element) => {
+          ;(element as HTMLDetailsElement).open = true
+        }),
+      )
       await page.getByRole('button', { name: '运行预检' }).click()
       await expect(page.getByTestId('precheck-level-badge')).toContainText(/通过|警告|阻塞/, {
         timeout: 30_000,
       })
       const badgeBefore = await page.getByTestId('precheck-level-badge').textContent()
 
-      await page.getByRole('button', { name: '新手知识' }).click()
+      await page.getByRole('button', { name: '新手指南', exact: true }).click()
       await expect(
         page.getByRole('heading', { name: '给小白用户的常用命令与基础概念' }),
       ).toBeVisible()
       await expect(page.getByTestId('precheck-level-badge')).toHaveCount(0)
 
-      await page.getByRole('button', { name: '环境配置' }).click()
+      await page.getByRole('button', { name: '组合安装', exact: true }).click()
 
       await expect(page.getByTestId('precheck-level-badge')).toHaveText(badgeBefore ?? '')
     } finally {
@@ -547,11 +620,17 @@ test.describe('ui shell (platform independent)', () => {
     const { app, page } = await launchZhApp()
     try {
       await selectNodeTemplate(page)
+      await page.locator('details.technical-details').evaluateAll((details) =>
+        details.forEach((element) => {
+          ;(element as HTMLDetailsElement).open = true
+        }),
+      )
       await page.getByRole('button', { name: '运行预检' }).click()
       await expect(page.getByTestId('precheck-level-badge')).toContainText(/通过|警告|阻塞/, {
         timeout: 30_000,
       })
-      await expect(page.getByTestId('create-task-button')).toBeEnabled()
+      if (nativePlatform) await expect(page.getByTestId('create-task-button')).toBeEnabled()
+      else await expect(page.getByTestId('create-task-button')).toBeDisabled()
 
       await page.locator('input[id="node.installRootDir"]').fill('/tmp/envsetup-e2e-changed')
 
@@ -565,6 +644,7 @@ test.describe('ui shell (platform independent)', () => {
   test('snapshot list and database status round-trip through IPC', async () => {
     const { app, page } = await launchZhApp()
     try {
+      await page.getByRole('button', { name: '快照与回滚', exact: true }).click()
       const snapshotPanel = page.getByRole('heading', { name: '快照' })
       await expect(snapshotPanel).toBeVisible()
       // 空数据目录下尚无快照；按钮可点击但任务不存在时主进程应给出明确错误。

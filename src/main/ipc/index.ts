@@ -9,16 +9,45 @@
  * preload 只暴露这里注册的通道；新增通道必须同步更新 contracts.EnvSetupApi。
  */
 
-import { app, BrowserWindow, dialog, ipcMain } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron'
 import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
-import { stat, writeFile } from 'node:fs/promises'
+import { readFile, stat, writeFile, rename } from 'node:fs/promises'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { spawn } from 'node:child_process'
+import { homedir } from 'node:os'
 
 import { getMainWindow } from '../index'
 import { ensureAppPaths } from '../core/appPaths'
 import { buildExportContent, logInfo, logWarn, writeLog } from '../core/appLogger'
-import { applyEnvChanges, previewEnvChanges } from '../core/envPersistence'
+import {
+  applyEnvChanges,
+  previewEnvChanges,
+  removeManagedEnvironment,
+} from '../core/envPersistence'
+import { analyzeFailure } from '../core/failureAnalysis'
+import { previewInstallation } from '../core/installationPreview'
+import { verifyInstallation } from '../core/environmentHealth'
+import {
+  listSavedBundles,
+  saveBundle,
+  deleteBundle,
+  validateBundle,
+  portableBundle,
+} from '../core/savedBundles'
+import {
+  activationCommands,
+  activationTrackedPaths,
+  activationEnvironment,
+  assertInstallationExists,
+  collectInstallations,
+  installationPaths,
+  uninstallPlan,
+  packageActionCommand,
+} from '../core/managedInstallations'
+import { inspectInstalledPackage } from '../core/packageInstall'
+import { executePlatformCommandWithElevationFallback } from '../core/elevation'
+import { removeDatabaseAutostartsInPaths } from '../core/databaseService'
 import {
   cleanupDetectedEnvironment,
   cleanupDetectedEnvironments,
@@ -65,6 +94,8 @@ import {
   loadTask,
   prepareTaskPluginRetry,
   persistTask,
+  listTasks,
+  buildExecutionInput,
   type PluginRegistry,
 } from '../core/task'
 import {
@@ -85,6 +116,8 @@ import type {
   Primitive,
   ResolvedTemplate,
   TaskProgressEvent,
+  BundleDraft,
+  InstallationTarget,
 } from '../core/contracts'
 import nodeEnvPlugin from '../plugins/nodeEnvPlugin'
 import javaEnvPlugin from '../plugins/javaEnvPlugin'
@@ -94,6 +127,9 @@ import mysqlEnvPlugin from '../plugins/mysqlEnvPlugin'
 import redisEnvPlugin from '../plugins/redisEnvPlugin'
 import mavenEnvPlugin from '../plugins/mavenEnvPlugin'
 import { normalizeLocale } from '../../shared/locale'
+import { composeTemplates } from '../../shared/bundles'
+import { validateResolvedTemplateValues } from '../../shared/templateFields'
+import { sanitizeLog } from '../core/logger'
 
 const BUILTIN_TEMPLATE_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -145,7 +181,89 @@ const precheckCache =
 const taskCache = new Map<string, InstallTask>()
 const runningTaskControllers = new Map<string, AbortController>()
 const runningTaskExecutions = new Map<string, Promise<InstallTask>>()
+const taskPhases = new Map<string, TaskProgressEvent['phase']>()
+const operations = new Set<Promise<unknown>>()
+let stopRequested = false
 let ipcRegistered = false
+
+export function hasActiveOperations() {
+  return runningTaskExecutions.size > 0 || operations.size > 0
+}
+export async function stopActiveOperations() {
+  stopRequested = true
+  for (const controller of runningTaskControllers.values()) controller.abort()
+  await Promise.allSettled([...operations, ...runningTaskExecutions.values()])
+}
+async function exclusiveOperation<T>(action: () => Promise<T>): Promise<T> {
+  if (hasActiveOperations() || stopRequested)
+    throw new Error('请等待当前操作结束 / Another operation is running.')
+  const work = Promise.resolve().then(action)
+  operations.add(work)
+  try {
+    return await work
+  } finally {
+    operations.delete(work)
+  }
+}
+
+async function storeActiveInstallation(pluginId: string, taskId?: string) {
+  const { rootDir } = await ensureAppPaths()
+  const file = join(rootDir, 'active-installations.json')
+  const active = await readActiveInstallations()
+  if (taskId) active[pluginId] = taskId
+  else delete active[pluginId]
+  await writeFile(`${file}.tmp`, JSON.stringify(active), { mode: 0o600 })
+  await rename(`${file}.tmp`, file)
+}
+async function readActiveInstallations(): Promise<Record<string, string>> {
+  const { rootDir } = await ensureAppPaths()
+  try {
+    return JSON.parse(await readFile(join(rootDir, 'active-installations.json'), 'utf8'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    throw error
+  }
+}
+function updateProcessEnvironment(changes: EnvChange[]) {
+  for (const change of changes) {
+    if (change.kind === 'env') process.env[change.key] = change.value
+    if (change.kind === 'path') {
+      const separator = process.platform === 'win32' ? ';' : ':'
+      process.env.PATH = [
+        change.value,
+        ...(process.env.PATH ?? '').split(separator).filter((entry) => entry !== change.value),
+      ].join(separator)
+    }
+  }
+}
+
+async function refreshTaskEnvironment(taskId: string): Promise<InstallTask> {
+  const paths = await ensureAppPaths()
+  let task = await getTask(taskId, paths.tasksDir)
+  const options = await getExecutionOptions(paths)
+  for (const plugin of task.plugins) {
+    if (plugin.lastResult?.executionMode !== 'real_run' || plugin.health?.status === 'removed')
+      continue
+    const health = await verifyInstallation(task, plugin, options.registry, options.platform)
+    task = {
+      ...task,
+      updatedAt: new Date().toISOString(),
+      plugins: task.plugins.map((entry) =>
+        entry.pluginId === plugin.pluginId ? { ...entry, health } : entry,
+      ),
+    }
+  }
+  await persistTask(task, paths.tasksDir)
+  emitTaskProgress({
+    taskId: task.id,
+    pluginId: 'task',
+    type: 'task_done',
+    message: 'Environment refreshed',
+    timestamp: task.updatedAt,
+    taskSnapshot: task,
+  })
+  return task
+}
 
 /** 对话框优先依附当前聚焦窗口；无窗口时退化为全局对话框。 */
 function showOpenDialog(options: OpenDialogOptions) {
@@ -274,6 +392,9 @@ async function loadBootstrap(): Promise<BootstrapData> {
       redisVersions,
       mavenVersions,
       loadedAt: new Date().toISOString(),
+      platform: process.platform,
+      arch: process.arch,
+      executionMode: resolveDryRun(app.isPackaged) ? 'dry_run' : 'real_run',
     }
   })
 }
@@ -289,10 +410,15 @@ function clearRuntimeDerivedCaches(): void {
 
 /** 把最新任务快照写入内存缓存，并广播给当前渲染窗口。 */
 function emitTaskProgress(event: TaskProgressEvent): void {
+  if (event.phase) taskPhases.set(event.taskId, event.phase)
   if (event.taskSnapshot) {
     taskCache.set(event.taskSnapshot.id, event.taskSnapshot)
   }
-  getMainWindow()?.webContents.send('task:progress', event)
+  getMainWindow()?.webContents.send('task:progress', {
+    ...event,
+    message: sanitizeLog(event.message),
+    output: event.output === undefined ? undefined : sanitizeLog(event.output),
+  })
 }
 
 /** 按 ID 获取模板；未知模板在进入任务前直接失败。 */
@@ -302,6 +428,43 @@ async function getTemplate(templateId: string): Promise<ResolvedTemplate> {
     throw new Error(`Unknown template: ${templateId}`)
   }
   return template
+}
+
+async function getSelection(payload: { templateId: string; templateIds?: string[] }) {
+  return payload.templateIds
+    ? composeTemplates(await listTemplates(), payload.templateIds)
+    : getTemplate(payload.templateId)
+}
+
+function validateSelection(
+  template: ResolvedTemplate,
+  values: Record<string, Primitive>,
+  locale: string,
+) {
+  const errors = validateResolvedTemplateValues(template, values, normalizeLocale(locale))
+  if (Object.keys(errors).length)
+    throw new Error(
+      Object.entries(errors)
+        .map(([key, value]) => `${key}: ${value}`)
+        .join('\n'),
+    )
+}
+
+function selectionValues(
+  template: ResolvedTemplate,
+  payload: { templateIds?: string[]; values: Record<string, Primitive> },
+) {
+  const values = payload.templateIds
+    ? Object.fromEntries(
+        Object.values(template.fields).map((field) => [
+          field.key,
+          Object.prototype.hasOwnProperty.call(payload.values, field.key)
+            ? payload.values[field.key]
+            : field.value,
+        ]),
+      )
+    : payload.values
+  return resolveTemplatePathValues(template, values)
 }
 
 /** 优先返回内存中最新任务，避免读回尚未落盘的进度快照。 */
@@ -437,7 +600,58 @@ async function finalizeBackgroundTask(
   task: InstallTask,
   paths: { snapshotsDir: string; tasksDir: string },
 ): Promise<InstallTask> {
-  let nextTask = task
+  let nextTask: InstallTask = {
+    ...task,
+    plugins: task.plugins.map((plugin) => {
+      if (plugin.status === 'verified_success')
+        return {
+          ...plugin,
+          failureAnalysis: undefined,
+          health:
+            plugin.lastResult?.executionMode === 'real_run'
+              ? {
+                  status: 'healthy' as const,
+                  checkedAt: new Date().toISOString(),
+                  checks: plugin.verifyResult?.checks ?? [],
+                  version: plugin.verifyResult?.version,
+                }
+              : plugin.health,
+        }
+      if (
+        task.status === 'paused' ||
+        task.status === 'cancelled' ||
+        !['failed', 'installed_unverified'].includes(plugin.status)
+      )
+        return plugin
+      const analysis = analyzeFailure({
+        ...(plugin.lastResult ?? {
+          executionMode: 'dry_run',
+          version: '',
+          paths: {},
+          envChanges: [],
+          downloads: [],
+          commands: [],
+          logs: plugin.logs,
+          summary: '',
+        }),
+        status: 'failed',
+        error: plugin.error,
+        errorCode: plugin.errorCode,
+      })
+      return {
+        ...plugin,
+        failureAnalysis: {
+          ...analysis,
+          message: sanitizeLog(analysis.message),
+          detail: analysis.detail ? sanitizeLog(analysis.detail) : undefined,
+        },
+      }
+    }),
+  }
+  for (const plugin of task.plugins) {
+    if (plugin.status === 'verified_success' && plugin.lastResult?.executionMode === 'real_run')
+      await storeActiveInstallation(plugin.pluginId, task.id)
+  }
 
   if (nextTask.status === 'succeeded' && nextTask.snapshotId) {
     try {
@@ -455,7 +669,10 @@ async function finalizeBackgroundTask(
     nextTask.snapshotId
   ) {
     try {
-      const rollbackSuggestions = await suggestRollbackSnapshots(paths.snapshotsDir, nextTask.id)
+      const analysis = nextTask.plugins.find((plugin) => plugin.failureAnalysis)?.failureAnalysis
+      const rollbackSuggestions = analysis
+        ? await suggestRollbackSnapshots(paths.snapshotsDir, nextTask.id, analysis)
+        : await suggestRollbackSnapshots(paths.snapshotsDir, nextTask.id)
       nextTask = { ...nextTask, rollbackSuggestions }
     } catch (err) {
       logWarn('ipc', 'suggestRollbackSnapshots failed', { taskId: nextTask.id, error: String(err) })
@@ -489,6 +706,7 @@ async function beginTaskExecution(options: {
   pluginFilter?: string
 }): Promise<InstallTask> {
   const executionOptions = await getExecutionOptions(options.paths)
+  if (stopRequested) throw new Error('Application is closing')
   if (!executionOptions.dryRun) {
     const requirements = await inspectRuntimeRequirements(
       options.task,
@@ -518,6 +736,12 @@ async function beginTaskExecution(options: {
           blockId: pluginId,
           dryRun: false,
         })
+        updateProcessEnvironment(result.envChanges)
+        if (pluginId === 'java-env' && result.context?.javaManager === 'sdkman') {
+          const javaHome = join(result.paths.sdkmanDir, 'candidates/java/current')
+          process.env.JAVA_HOME = javaHome
+          process.env.PATH = `${join(javaHome, 'bin')}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH ?? ''}`
+        }
       }
     },
   })
@@ -575,13 +799,547 @@ export function registerIpcHandlers(): void {
   }
 
   ipcRegistered = true
+  ipcMain.handle('bundle:list', async () =>
+    listSavedBundles(join((await ensureAppPaths()).rootDir, 'bundles')),
+  )
+  ipcMain.handle('bundle:save', async (_event, draft: BundleDraft) =>
+    saveBundle(join((await ensureAppPaths()).rootDir, 'bundles'), draft, await listTemplates()),
+  )
+  ipcMain.handle('bundle:delete', async (_event, id: string) =>
+    deleteBundle(join((await ensureAppPaths()).rootDir, 'bundles'), id),
+  )
+  ipcMain.handle('bundle:export', async (_event, id: string) => {
+    const bundle = (await listSavedBundles(join((await ensureAppPaths()).rootDir, 'bundles'))).find(
+      (entry) => entry.id === id,
+    )
+    if (!bundle) throw new Error('Bundle not found')
+    const result = await showSaveDialog({
+      defaultPath: `${bundle.name.replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]/g, '_')}.envsetup.json`,
+      filters: [{ name: 'EnvSetup bundle', extensions: ['json'] }],
+    })
+    if (result.canceled || !result.filePath) return false
+    await writeFile(
+      result.filePath,
+      JSON.stringify(portableBundle(bundle, await listTemplates()), null, 2),
+      { mode: 0o600 },
+    )
+    return true
+  })
+  ipcMain.handle('bundle:import', async () => {
+    const result = await showOpenDialog({
+      properties: ['openFile'],
+      filters: [{ name: 'EnvSetup bundle', extensions: ['json'] }],
+    })
+    if (result.canceled || !result.filePaths[0]) return undefined
+    if ((await stat(result.filePaths[0])).size > 256_000)
+      throw new Error('套装文件过大 / Bundle file is too large.')
+    const input = JSON.parse(await readFile(result.filePaths[0], 'utf8'))
+    const templates = await listTemplates()
+    return saveBundle(
+      join((await ensureAppPaths()).rootDir, 'bundles'),
+      validateBundle(input, templates, true),
+      templates,
+    )
+  })
+  ipcMain.handle('workbench:refresh', async (_event, id: string) =>
+    exclusiveOperation(() => refreshTaskEnvironment(id)),
+  )
+  ipcMain.handle('task:pause', async (_event, taskId: string) => {
+    if (taskPhases.get(taskId) !== 'download' || !runningTaskControllers.has(taskId))
+      throw new Error('当前步骤无法暂停，下载阶段可暂停 / Pause is available during downloads.')
+    runningTaskControllers.get(taskId)!.abort('paused')
+    return runningTaskExecutions.get(taskId)!
+  })
+  ipcMain.handle('installation:list', async () => {
+    const paths = await ensureAppPaths()
+    const tasks = (await listTasks(paths.tasksDir)).map((task) => taskCache.get(task.id) ?? task)
+    const platform = process.platform === 'win32' ? 'win32' : 'darwin'
+    const entries = collectInstallations(tasks, platform, await readActiveInstallations())
+    for (const entry of entries) {
+      if (
+        entry.health?.status !== 'removed' &&
+        entry.paths.length &&
+        !(await stat(entry.paths[0]).catch(() => undefined))?.isDirectory()
+      )
+        entry.health = {
+          status: 'unhealthy',
+          checkedAt: new Date().toISOString(),
+          checks: ['安装目录不存在 / Installation directory is missing.'],
+        }
+    }
+    return entries
+  })
+  ipcMain.handle('installation:activate', async (_event, target: InstallationTarget) =>
+    exclusiveOperation(async () => {
+      const paths = await ensureAppPaths()
+      const task = await getTask(target.taskId, paths.tasksDir)
+      const plugin = task.plugins.find((entry) => entry.pluginId === target.pluginId)
+      if (
+        !plugin ||
+        plugin.lastResult?.executionMode !== 'real_run' ||
+        plugin.health?.status === 'removed'
+      )
+        throw new Error('No real installation is available')
+      if (['mysql-env', 'redis-env'].includes(plugin.pluginId))
+        throw new Error(
+          '数据库版本通过服务配置管理 / Manage database versions through their service settings.',
+        )
+      const options = await getExecutionOptions(paths)
+      await assertInstallationExists(plugin, options.platform)
+      const commands = activationCommands(plugin, options.platform)
+      if (options.dryRun)
+        return {
+          executionMode: 'dry_run',
+          message: '已生成切换计划 / Activation plan prepared.',
+          commands,
+        }
+      const snapshot = await createSnapshot({
+        baseDir: paths.snapshotsDir,
+        taskId: task.id,
+        type: 'manual',
+        label: 'before-version-switch',
+        trackedPaths: [
+          ...activationTrackedPaths(plugin, options.platform),
+          join(paths.rootDir, 'active-installations.json'),
+        ],
+      })
+      await updateSnapshotMeta(paths.snapshotsDir, snapshot)
+      for (const command of commands)
+        await executePlatformCommandWithElevationFallback(command, options.platform)
+      const changes = activationEnvironment(plugin, options.platform)
+      await applyEnvChanges({
+        changes,
+        platform: options.platform,
+        blockId: plugin.pluginId,
+        dryRun: false,
+      })
+      updateProcessEnvironment(changes)
+      const health = await verifyInstallation(task, plugin, options.registry, options.platform)
+      const next = {
+        ...task,
+        updatedAt: health.checkedAt,
+        plugins: task.plugins.map((entry) =>
+          entry.pluginId === plugin.pluginId ? { ...entry, health } : entry,
+        ),
+      }
+      await persistTask(next, paths.tasksDir)
+      emitTaskProgress({
+        taskId: task.id,
+        pluginId: plugin.pluginId,
+        type: 'plugin_done',
+        message: 'Default version updated',
+        timestamp: health.checkedAt,
+        taskSnapshot: next,
+      })
+      if (health.status !== 'healthy')
+        throw new Error(
+          `切换后验证失败，可从快照恢复 / Verification failed after switching. Snapshot: ${snapshot.id}\n${health.checks.join('\n')}`,
+        )
+      await storeActiveInstallation(plugin.pluginId, task.id)
+      clearRuntimeDerivedCaches()
+      return {
+        executionMode: 'real_run',
+        message: '默认版本已更新，新开终端即可使用 / Default version updated. Open a new terminal.',
+        snapshotId: snapshot.id,
+      }
+    }),
+  )
+  ipcMain.handle(
+    'installation:uninstall',
+    async (_event, target: InstallationTarget & { removeData?: boolean }) =>
+      exclusiveOperation(async () => {
+        const paths = await ensureAppPaths()
+        const task = await getTask(target.taskId, paths.tasksDir)
+        const plugin = task.plugins.find((entry) => entry.pluginId === target.pluginId)
+        if (
+          !plugin ||
+          plugin.lastResult?.executionMode !== 'real_run' ||
+          plugin.health?.status === 'removed'
+        )
+          throw new Error('No real installation is available')
+        const options = await getExecutionOptions(paths)
+        if (
+          !options.dryRun &&
+          ['package', 'homebrew', 'scoop'].includes(
+            String(plugin.params[`${plugin.pluginId.replace(/-env$/, '')}Manager`]),
+          )
+        ) {
+          const installed = await inspectInstalledPackage(
+            plugin.pluginId.replace(/-env$/, '') as 'git' | 'mysql' | 'redis' | 'maven',
+            buildExecutionInput(task, plugin, options.platform, false),
+          )
+          if (!installed) throw new Error('Package is no longer installed')
+          plugin.lastResult = {
+            ...plugin.lastResult!,
+            paths: { ...plugin.lastResult!.paths, packagePrefix: installed.prefix },
+          }
+        }
+        const plan = await uninstallPlan(plugin, options.platform, target.removeData === true)
+        if (options.dryRun)
+          return {
+            executionMode: 'dry_run',
+            message: '已生成卸载计划，未修改环境 / Uninstall plan prepared; no changes were made.',
+            commands: plan.commands,
+          }
+        const stopped = await stopDatabasesInPaths(plan.trackedPaths)
+        let snapshotId: string | undefined
+        try {
+          const snapshot = await createSnapshot({
+            baseDir: paths.snapshotsDir,
+            taskId: task.id,
+            type: 'manual',
+            label: `before-uninstall-${plugin.pluginId}`,
+            trackedPaths: [...plan.trackedPaths, join(paths.rootDir, 'active-installations.json')],
+          })
+          snapshotId = snapshot.id
+          await updateSnapshotMeta(paths.snapshotsDir, snapshot)
+          await removeDatabaseAutostartsInPaths(plan.trackedPaths)
+          for (const command of plan.commands)
+            await executePlatformCommandWithElevationFallback(command, options.platform)
+          const active = await readActiveInstallations()
+          const activeTask = active[plugin.pluginId]
+            ? await getTask(active[plugin.pluginId], paths.tasksDir).catch(() => undefined)
+            : undefined
+          const activePlugin = activeTask?.plugins.find(
+            (entry) => entry.pluginId === plugin.pluginId,
+          )
+          if (
+            active[plugin.pluginId] === task.id ||
+            (activePlugin &&
+              installationPaths(activePlugin, options.platform).join('|') ===
+                installationPaths(plugin, options.platform).join('|'))
+          ) {
+            await removeManagedEnvironment(
+              plugin.pluginId,
+              activationEnvironment(plugin, options.platform),
+              options.platform,
+            )
+            await storeActiveInstallation(plugin.pluginId)
+          }
+          const removedPaths = installationPaths(plugin, options.platform)
+          for (const stored of await listTasks(paths.tasksDir)) {
+            const current = taskCache.get(stored.id) ?? stored
+            let changed = false
+            const plugins = current.plugins.map((entry) => {
+              if (
+                entry.pluginId !== plugin.pluginId ||
+                installationPaths(entry, options.platform).join('|') !== removedPaths.join('|')
+              )
+                return entry
+              changed = true
+              return {
+                ...entry,
+                health: {
+                  status: 'removed' as const,
+                  checkedAt: new Date().toISOString(),
+                  checks: ['此安装已卸载 / This installation was removed.'],
+                },
+              }
+            })
+            if (!changed) continue
+            const next = { ...current, plugins, updatedAt: new Date().toISOString() }
+            await persistTask(next, paths.tasksDir)
+            emitTaskProgress({
+              taskId: next.id,
+              pluginId: plugin.pluginId,
+              type: 'plugin_done',
+              message: 'Installation removed',
+              timestamp: next.updatedAt,
+              taskSnapshot: next,
+            })
+          }
+          clearRuntimeDerivedCaches()
+          return {
+            executionMode: 'real_run',
+            message: target.removeData
+              ? '工具与数据已卸载，已保存快照 / Tool and data removed; snapshot saved.'
+              : '工具已卸载，数据目录已保留 / Tool removed; data directory preserved.',
+            snapshotId,
+          }
+        } catch (error) {
+          await resumeDatabasesInPaths(stopped.map((service) => service.dataDir)).catch(
+            () => undefined,
+          )
+          throw new Error(
+            `${String(error)}${snapshotId ? `\n恢复快照 / Recovery snapshot: ${snapshotId}` : ''}`,
+          )
+        }
+      }),
+  )
+  ipcMain.handle('installation:upgrade', async (_event, target: InstallationTarget) =>
+    exclusiveOperation(async () => {
+      const paths = await ensureAppPaths()
+      const task = await getTask(target.taskId, paths.tasksDir)
+      const plugin = task.plugins.find((entry) => entry.pluginId === target.pluginId)
+      if (
+        !plugin ||
+        plugin.lastResult?.executionMode !== 'real_run' ||
+        plugin.health?.status === 'removed'
+      )
+        throw new Error('No real installation is available')
+      const options = await getExecutionOptions(paths)
+      const command = packageActionCommand(plugin, options.platform, 'upgrade')
+      if (options.dryRun)
+        return {
+          executionMode: 'dry_run',
+          message: '已生成升级计划 / Upgrade plan prepared.',
+          commands: [command],
+        }
+      const tool = plugin.pluginId.replace(/-env$/, '') as 'git' | 'mysql' | 'redis' | 'maven'
+      const input = buildExecutionInput(
+        task,
+        plugin,
+        options.platform,
+        false,
+        options.runtimeContext,
+      )
+      const installed = await inspectInstalledPackage(tool, input)
+      if (!installed) throw new Error('Package is no longer installed')
+      const trackedPaths = [
+        installed.prefix,
+        join(paths.rootDir, 'active-installations.json'),
+        ...(typeof plugin.params.dataDir === 'string' ? [plugin.params.dataDir] : []),
+      ]
+      if (options.platform === 'darwin' && installed.prefix.includes('/Cellar/')) {
+        const brewRoot = installed.prefix.split('/Cellar/')[0]
+        const formula = String(
+          plugin.context.packageFormula ||
+            (tool === 'mysql'
+              ? `mysql@${String(plugin.params.mysqlVersion).split('.').slice(0, 2).join('.')}`
+              : tool),
+        )
+        trackedPaths.push(
+          join(brewRoot, 'opt', formula),
+          join(brewRoot, 'var/homebrew/linked', formula),
+        )
+      }
+      const stopped = await stopDatabasesInPaths(trackedPaths)
+      let snapshotId: string | undefined
+      try {
+        const snapshot = await createSnapshot({
+          baseDir: paths.snapshotsDir,
+          taskId: task.id,
+          type: 'manual',
+          label: `before-package-upgrade-${tool}`,
+          trackedPaths,
+        })
+        snapshotId = snapshot.id
+        await updateSnapshotMeta(paths.snapshotsDir, snapshot)
+        await executePlatformCommandWithElevationFallback(command, options.platform)
+        const updated = await inspectInstalledPackage(tool, input)
+        if (!updated) throw new Error('Package upgrade did not leave an installed package')
+        const params = { ...plugin.params, [`${tool}Version`]: updated.version }
+        const runner =
+          options.registry[`${plugin.pluginId}@${plugin.version}`] ??
+          options.registry[plugin.pluginId]
+        const result = await runner.install({ ...input, ...params })
+        result.paths.packagePrefix = updated.prefix
+        const nextPlugin = { ...plugin, params, lastResult: result }
+        const health = await verifyInstallation(
+          task,
+          nextPlugin,
+          options.registry,
+          options.platform,
+        )
+        const next = {
+          ...task,
+          updatedAt: new Date().toISOString(),
+          plugins: task.plugins.map((entry) =>
+            entry.pluginId === plugin.pluginId ? { ...nextPlugin, health } : entry,
+          ),
+        }
+        await persistTask(next, paths.tasksDir)
+        emitTaskProgress({
+          taskId: task.id,
+          pluginId: plugin.pluginId,
+          type: 'plugin_done',
+          message: 'Package updated',
+          timestamp: next.updatedAt,
+          taskSnapshot: next,
+        })
+        if (health.status !== 'healthy') throw new Error(health.checks.join('\n'))
+        await applyEnvChanges({
+          changes: result.envChanges,
+          platform: options.platform,
+          blockId: plugin.pluginId,
+          dryRun: false,
+        })
+        updateProcessEnvironment(result.envChanges)
+        clearRuntimeDerivedCaches()
+        return {
+          executionMode: 'real_run',
+          message: `已更新至 / Updated to ${updated.version}`,
+          snapshotId,
+        }
+      } catch (error) {
+        await resumeDatabasesInPaths(stopped.map((service) => service.dataDir)).catch(
+          () => undefined,
+        )
+        throw new Error(
+          `${String(error)}${snapshotId ? `\n恢复快照 / Recovery snapshot: ${snapshotId}` : ''}`,
+        )
+      }
+    }),
+  )
+  ipcMain.handle('task:list', async () => {
+    const paths = await ensureAppPaths()
+    const stored = await listTasks(paths.tasksDir)
+    return Promise.all(
+      stored.map(async (task) => {
+        if (taskCache.has(task.id)) return taskCache.get(task.id)!
+        if (task.status === 'running' || task.status === 'prechecking') {
+          task = {
+            ...task,
+            status: 'failed',
+            finishedAt: new Date().toISOString(),
+            plugins: task.plugins.map((plugin) =>
+              plugin.status === 'running' || plugin.status === 'not_started'
+                ? {
+                    ...plugin,
+                    status: 'failed' as const,
+                    errorCode: 'PLUGIN_EXECUTION_FAILED' as const,
+                    error: '上次安装被中断，请重试 / Installation interrupted. Retry to continue.',
+                  }
+                : plugin,
+            ),
+          }
+          await persistTask(task, paths.tasksDir)
+        }
+        taskCache.set(task.id, task)
+        return task
+      }),
+    )
+  })
+  ipcMain.handle('workbench:copy', (_event, text: string) => {
+    if (typeof text !== 'string' || text.length > 100_000) throw new Error('Invalid clipboard text')
+    clipboard.writeText(text)
+  })
+  ipcMain.handle(
+    'workbench:open-path',
+    async (_event, payload: { taskId: string; pluginId: string }) => {
+      const paths = await ensureAppPaths()
+      const task = await getTask(payload.taskId, paths.tasksDir)
+      const plugin = task.plugins.find((entry) => entry.pluginId === payload.pluginId)
+      if (
+        plugin?.status !== 'verified_success' ||
+        plugin.lastResult?.executionMode !== 'real_run' ||
+        plugin.health?.status === 'removed'
+      )
+        throw new Error('只能打开已验证的真实安装目录 / No verified installation directory.')
+      const result = plugin.lastResult
+      const keys: Record<string, string> = {
+        'node-env': plugin.params.nodeManager === 'nvm' ? 'nvmDir' : 'nodeInstallDir',
+        'java-env': plugin.params.javaManager === 'sdkman' ? 'sdkmanDir' : 'jdkDir',
+        'python-env': plugin.params.pythonManager === 'conda' ? 'condaEnvDir' : 'pythonDir',
+        'git-env': 'gitDir',
+        'mysql-env': 'mysqlDir',
+        'redis-env': 'redisDir',
+        'maven-env': 'mavenDir',
+      }
+      const target = result.paths[keys[plugin.pluginId]] ?? result.paths.installRootDir
+      if (!target || !(await stat(target)).isDirectory())
+        throw new Error('Installation directory is unavailable.')
+      const error = await shell.openPath(target)
+      if (error) throw new Error(error)
+    },
+  )
+  ipcMain.handle(
+    'workbench:verify',
+    async (_event, payload: { taskId: string; pluginId: string }) =>
+      exclusiveOperation(async () => {
+        const paths = await ensureAppPaths()
+        const task = await getTask(payload.taskId, paths.tasksDir)
+        const plugin = task.plugins.find((entry) => entry.pluginId === payload.pluginId)
+        if (
+          !plugin?.lastResult ||
+          plugin.lastResult.executionMode !== 'real_run' ||
+          plugin.status !== 'verified_success'
+        )
+          throw new Error('该工具尚未完成真实安装 / No verified real installation.')
+        const options = await getExecutionOptions(paths)
+        const runner =
+          options.registry[`${plugin.pluginId}@${plugin.version}`] ??
+          options.registry[plugin.pluginId]
+        if (!runner) throw new Error('Plugin is unavailable')
+        const health = await verifyInstallation(task, plugin, options.registry, options.platform)
+        const nextTask = {
+          ...task,
+          updatedAt: health.checkedAt,
+          plugins: task.plugins.map((entry) =>
+            entry.pluginId === plugin.pluginId ? { ...entry, health } : entry,
+          ),
+        }
+        await persistTask(nextTask, paths.tasksDir)
+        emitTaskProgress({
+          taskId: task.id,
+          pluginId: plugin.pluginId,
+          type: 'plugin_done',
+          message: 'Environment verification updated',
+          timestamp: health.checkedAt,
+          taskSnapshot: nextTask,
+        })
+
+        const commands: Record<string, string> = {
+          'node-env': 'node --version',
+          'java-env': 'java -version',
+          'python-env': options.platform === 'darwin' ? 'python3 --version' : 'python --version',
+          'git-env': 'git --version',
+          'mysql-env': 'mysql --version',
+          'redis-env':
+            options.platform === 'win32' && plugin.params.redisManager === 'redis'
+              ? 'memurai --version'
+              : 'redis-server --version',
+          'maven-env': 'mvn --version',
+        }
+        return {
+          command: commands[plugin.pluginId] ?? plugin.pluginId,
+          output: health.checks.join('\n'),
+          success: health.status === 'healthy',
+          task: nextTask,
+        }
+      }),
+  )
+  ipcMain.handle('workbench:terminal', async (_event, taskId: string) => {
+    const paths = await ensureAppPaths()
+    const task = await getTask(taskId, paths.tasksDir)
+    if (
+      !task.plugins.some(
+        (plugin) =>
+          plugin.status === 'verified_success' &&
+          plugin.lastResult?.executionMode === 'real_run' &&
+          (!plugin.health || plugin.health.status === 'healthy'),
+      )
+    )
+      throw new Error('请先完成真实安装 / Complete a real installation first.')
+    const command =
+      process.platform === 'darwin'
+        ? '/usr/bin/open'
+        : process.platform === 'win32'
+          ? 'powershell.exe'
+          : undefined
+    if (!command) throw new Error('Terminal integration supports macOS and Windows.')
+    const args = process.platform === 'darwin' ? ['-a', 'Terminal'] : ['-NoExit']
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(command, args, {
+        cwd: homedir(),
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      })
+      child.once('error', reject)
+      child.once('spawn', () => {
+        child.unref()
+        resolve()
+      })
+    })
+  })
   ipcMain.handle('database:status', async (_event, payload) => {
     const { tool, dataDir } = validateDatabaseTarget(payload)
     return getDatabaseStatus(tool, dataDir)
   })
   ipcMain.handle('database:control', async (_event, payload) => {
     // 数据库状态切换会影响安装/快照一致性，安装任务运行期间禁止并发控制。
-    if (runningTaskExecutions.size > 0)
+    if (hasActiveOperations())
       throw new Error('请等待安装任务结束 / Wait for the installation task to finish.')
     return controlManagedDatabase(payload)
   })
@@ -595,112 +1353,143 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('mysql:list-versions', async () => listMysqlVersionsCached())
   ipcMain.handle('redis:list-versions', async () => listRedisVersionsCached())
   ipcMain.handle('maven:list-versions', async () => listMavenVersionsCached())
-  ipcMain.handle('environment:cleanup', async (_event, detection: DetectedEnvironment) => {
-    logInfo('ipc', 'environment:cleanup', { tool: detection.tool, path: detection.path })
-    // 与安装任务一致：开发模式默认只生成清理计划，设置 ENVSETUP_REAL_RUN=1 才会真正删除。
-    const dryRun = resolveDryRun(app.isPackaged)
-    const result = await cleanupDetectedEnvironment(detection, { dryRun })
-    if (!dryRun) {
-      clearRuntimeDerivedCaches()
-    }
-    return result
-  })
+  ipcMain.handle('environment:cleanup', async (_event, detection: DetectedEnvironment) =>
+    exclusiveOperation(async () => {
+      logInfo('ipc', 'environment:cleanup', { tool: detection.tool, path: detection.path })
+      // 与安装任务一致：开发模式默认只生成清理计划，设置 ENVSETUP_REAL_RUN=1 才会真正删除。
+      const dryRun = resolveDryRun(app.isPackaged)
+      const result = await cleanupDetectedEnvironment(detection, { dryRun })
+      if (!dryRun) {
+        clearRuntimeDerivedCaches()
+      }
+      return result
+    }),
+  )
   ipcMain.handle('environment:cleanup-plan', async (_event, detections: DetectedEnvironment[]) => {
     logInfo('ipc', 'environment:cleanup-plan', { count: detections?.length ?? 0 })
     // 只计算清理计划，供界面在真正删除前列出将要删除的路径和命令。
     return cleanupDetectedEnvironments(selectCleanupTargets(detections), { dryRun: true })
   })
-  ipcMain.handle('environment:cleanup-batch', async (_event, detections: DetectedEnvironment[]) => {
-    logInfo('ipc', 'environment:cleanup-batch', { count: detections?.length ?? 0 })
-    const cleanupTargets = selectCleanupTargets(detections)
+  ipcMain.handle('environment:cleanup-batch', async (_event, detections: DetectedEnvironment[]) =>
+    exclusiveOperation(async () => {
+      logInfo('ipc', 'environment:cleanup-batch', { count: detections?.length ?? 0 })
+      const cleanupTargets = selectCleanupTargets(detections)
 
-    if (resolveDryRun(app.isPackaged)) {
-      // dry-run 不删除任何内容，因此也不需要回滚快照。
-      return cleanupDetectedEnvironments(cleanupTargets, { dryRun: true })
-    }
+      if (resolveDryRun(app.isPackaged)) {
+        // dry-run 不删除任何内容，因此也不需要回滚快照。
+        return cleanupDetectedEnvironments(cleanupTargets, { dryRun: true })
+      }
 
-    const paths = await ensureAppPaths()
-    const trackedPaths = await collectCleanupTrackedPaths(cleanupTargets)
-    // 先停服务再拍快照，避免正在写入的数据/二进制导致快照不一致或删除失败。
-    const stopped = await stopDatabasesInPaths(trackedPaths)
-    // 快照失败会直接抛错：没有备份时不执行清理。
-    let snapshot: Awaited<ReturnType<typeof createSnapshot>>
-    try {
-      snapshot = await createSnapshot({
-        baseDir: paths.snapshotsDir,
-        taskId: `cleanup-${Date.now()}`,
-        type: 'manual',
-        label: 'cleanup-backup',
-        trackedPaths,
-      })
-      await updateSnapshotMeta(paths.snapshotsDir, snapshot)
-    } catch (error) {
-      // 快照失败时恢复已停服务，任务保持“未清理”状态。
-      await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
-      throw error
-    }
+      const paths = await ensureAppPaths()
+      const trackedPaths = await collectCleanupTrackedPaths(cleanupTargets)
+      // 先停服务再拍快照，避免正在写入的数据/二进制导致快照不一致或删除失败。
+      const stopped = await stopDatabasesInPaths(trackedPaths)
+      // 快照失败会直接抛错：没有备份时不执行清理。
+      let snapshot: Awaited<ReturnType<typeof createSnapshot>>
+      try {
+        snapshot = await createSnapshot({
+          baseDir: paths.snapshotsDir,
+          taskId: `cleanup-${Date.now()}`,
+          type: 'manual',
+          label: 'cleanup-backup',
+          trackedPaths,
+        })
+        await updateSnapshotMeta(paths.snapshotsDir, snapshot)
+      } catch (error) {
+        // 快照失败时恢复已停服务，任务保持“未清理”状态。
+        await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
+        throw error
+      }
 
-    const cleanupResult = await cleanupDetectedEnvironments(cleanupTargets, { dryRun: false })
-    clearRuntimeDerivedCaches()
-    return {
-      snapshotId: snapshot.id,
-      ...cleanupResult,
-    }
-  })
+      const cleanupResult = await cleanupDetectedEnvironments(cleanupTargets, { dryRun: false })
+      clearRuntimeDerivedCaches()
+      return {
+        snapshotId: snapshot.id,
+        ...cleanupResult,
+      }
+    }),
+  )
   ipcMain.handle('environment:preview-changes', async (_event, changes: EnvChange[]) =>
     previewEnvChanges(changes ?? []),
   )
   ipcMain.handle(
     'environment:apply-changes',
-    async (_event, payload: { changes: EnvChange[]; blockId?: string }) => {
-      if (!Array.isArray(payload?.changes)) {
-        throw new Error('changes must be an array')
-      }
+    async (_event, payload: { changes: EnvChange[]; blockId?: string }) =>
+      exclusiveOperation(async () => {
+        if (!Array.isArray(payload?.changes)) {
+          throw new Error('changes must be an array')
+        }
 
-      const dryRun = resolveDryRun(app.isPackaged)
-      logInfo('ipc', 'environment:apply-changes', {
-        count: payload.changes.length,
-        blockId: payload.blockId,
-        dryRun,
-      })
-      const result = await applyEnvChanges({
-        changes: payload.changes,
-        platform: (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin',
-        blockId: payload.blockId,
-        dryRun,
-      })
-      if (!dryRun) {
-        clearRuntimeDerivedCaches()
-      }
-      return result
-    },
+        const dryRun = resolveDryRun(app.isPackaged)
+        logInfo('ipc', 'environment:apply-changes', {
+          count: payload.changes.length,
+          blockId: payload.blockId,
+          dryRun,
+        })
+        const result = await applyEnvChanges({
+          changes: payload.changes,
+          platform: (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin',
+          blockId: payload.blockId,
+          dryRun,
+        })
+        if (!dryRun) {
+          clearRuntimeDerivedCaches()
+        }
+        return result
+      }),
   )
 
   ipcMain.handle(
     'task:precheck',
     async (
       _event,
-      payload: { templateId: string; values: Record<string, Primitive>; locale: string },
+      payload: {
+        templateId: string
+        templateIds?: string[]
+        values: Record<string, Primitive>
+        locale: string
+      },
     ) => {
       const normalizedLocale = normalizeLocale(payload.locale)
       // 缓存键包含模板、全部字段值、语言和关键环境变量；其中任一项变化都重新检测。
       const cacheKey = JSON.stringify({
         templateId: payload.templateId,
+        templateIds: payload.templateIds,
         values: payload.values,
         locale: normalizedLocale,
         environment: buildPrecheckEnvironmentFingerprint(),
       })
 
       return precheckCache.getOrLoad(cacheKey, PRECHECK_CACHE_TTL_MS, async () => {
-        const [template, paths] = await Promise.all([
-          getTemplate(payload.templateId),
-          ensureAppPaths(),
-        ])
-        const values = resolveTemplatePathValues(template, payload.values)
+        const [template, paths] = await Promise.all([getSelection(payload), ensureAppPaths()])
+        const values = selectionValues(template, payload)
+        if (payload.templateIds) validateSelection(template, values, normalizedLocale)
         const input = await buildRuntimePrecheckInput(template, values, {
           downloadCacheDir: paths.downloadCacheDir,
         })
-        return runPrecheck(input, normalizedLocale)
+        const checked = await runPrecheck(input, normalizedLocale)
+        if (checked.level !== 'block') {
+          const preview = await previewInstallation(
+            template,
+            values,
+            normalizedLocale,
+            process.platform === 'win32' ? 'win32' : 'darwin',
+            await buildPluginRegistry(paths),
+          )
+          checked.enhanced = preview
+          if (preview.conflicts.length) {
+            checked.level = preview.canProceed ? 'warn' : 'block'
+            checked.items.push({
+              code: 'EXISTING_ENV_DETECTED',
+              level: checked.level,
+              message:
+                normalizedLocale === 'zh-CN'
+                  ? '安装将变更现有路径或环境变量，请检查影响预览。'
+                  : 'Review the planned changes to existing paths and environment settings.',
+            })
+          }
+        }
+        return checked
       })
     },
   )
@@ -711,6 +1500,8 @@ export function registerIpcHandlers(): void {
       _event,
       payload: {
         templateId: string
+        templateIds?: string[]
+        name?: string
         values: Record<string, Primitive>
         precheck?: InstallTask['precheck']
         locale: string
@@ -718,15 +1509,15 @@ export function registerIpcHandlers(): void {
       },
     ) => {
       logInfo('ipc', 'task:create', { templateId: payload.templateId, values: payload.values })
-      const [paths, template] = await Promise.all([
-        ensureAppPaths(),
-        getTemplate(payload.templateId),
-      ])
+      const [paths, template] = await Promise.all([ensureAppPaths(), getSelection(payload)])
       // 插件拿到的安装目录必须是绝对路径，否则会随主进程的工作目录变化。
-      const values = resolveTemplatePathValues(template, payload.values)
+      const values = selectionValues(template, payload)
+      if (payload.templateIds) validateSelection(template, values, payload.locale)
       const task = createTask({
         templateId: template.id,
         templateVersion: template.version,
+        templateIds: payload.templateIds,
+        name: typeof payload.name === 'string' ? payload.name.slice(0, 100) : undefined,
         locale: normalizeLocale(payload.locale),
         params: values,
         rollbackBaseSnapshotId: payload.rollbackBaseSnapshotId,
@@ -746,59 +1537,75 @@ export function registerIpcHandlers(): void {
   )
 
   ipcMain.handle('task:start', async (_event, taskId: string) => {
-    logInfo('ipc', 'task:start', { taskId })
-    const paths = await ensureAppPaths()
-    const task = await getTask(taskId, paths.tasksDir)
+    if (runningTaskExecutions.has(taskId)) return taskCache.get(taskId)
+    return exclusiveOperation(async () => {
+      logInfo('ipc', 'task:start', { taskId })
+      const paths = await ensureAppPaths()
+      const task = await getTask(taskId, paths.tasksDir)
 
-    if (runningTaskExecutions.has(task.id)) {
-      // 重复点击“开始”返回当前内存任务，不创建第二个执行器。
-      return taskCache.get(task.id) ?? task
-    }
-
-    // 任务开始前创建快照，收集各插件会写入的路径
-    const pluginTrackedPaths = collectTaskTrackedPaths(task)
-    const pendingTrackedPaths = collectTaskTrackedPaths({
-      ...task,
-      plugins: task.plugins.filter((plugin) => plugin.status !== 'verified_success'),
-    })
-    const stopped = !resolveDryRun(app.isPackaged)
-      ? await stopDatabasesInPaths(pendingTrackedPaths)
-      : []
-
-    let snapshotId: string | undefined
-    try {
-      // 重试已有任务时复用基线快照；首次执行才创建新的自动快照。
-      if (task.snapshotId) {
-        await loadSnapshot(paths.snapshotsDir, task.snapshotId)
-        snapshotId = task.snapshotId
-      } else {
-        const snapshot = await createSnapshot({
-          baseDir: paths.snapshotsDir,
-          taskId: task.id,
-          type: 'auto',
-          trackedPaths: [...new Set(pluginTrackedPaths)],
-        })
-        await updateSnapshotMeta(paths.snapshotsDir, snapshot)
-        snapshotId = snapshot.id
+      if (runningTaskExecutions.has(task.id)) {
+        // 重复点击“开始”返回当前内存任务，不创建第二个执行器。
+        return taskCache.get(task.id) ?? task
       }
-    } catch (err) {
-      // 没有快照就不允许真实安装，避免失败后无法回滚。
-      await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
-      throw new Error(`Cannot start installation without a rollback snapshot: ${String(err)}`)
-    }
+      if (runningTaskExecutions.size)
+        throw new Error('请等待当前安装结束 / Another task is running.')
+      if (task.precheck?.level === 'block')
+        throw new Error('预检存在阻断项 / Precheck blocked installation.')
 
-    try {
-      return await beginTaskExecution({
-        task: {
-          ...task,
-          snapshotId,
-        },
-        paths,
+      emitTaskProgress({
+        taskId: task.id,
+        pluginId: '',
+        type: 'phase_start',
+        phase: 'snapshot',
+        message: 'Saving installation snapshot',
+        timestamp: new Date().toISOString(),
       })
-    } catch (error) {
-      await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
-      throw error
-    }
+
+      // 任务开始前创建快照，收集各插件会写入的路径
+      const pluginTrackedPaths = collectTaskTrackedPaths(task)
+      const pendingTrackedPaths = collectTaskTrackedPaths({
+        ...task,
+        plugins: task.plugins.filter((plugin) => plugin.status !== 'verified_success'),
+      })
+      const stopped = !resolveDryRun(app.isPackaged)
+        ? await stopDatabasesInPaths(pendingTrackedPaths)
+        : []
+
+      let snapshotId: string | undefined
+      try {
+        // 重试已有任务时复用基线快照；首次执行才创建新的自动快照。
+        if (task.snapshotId) {
+          await loadSnapshot(paths.snapshotsDir, task.snapshotId)
+          snapshotId = task.snapshotId
+        } else {
+          const snapshot = await createSnapshot({
+            baseDir: paths.snapshotsDir,
+            taskId: task.id,
+            type: 'auto',
+            trackedPaths: [...new Set(pluginTrackedPaths)],
+          })
+          await updateSnapshotMeta(paths.snapshotsDir, snapshot)
+          snapshotId = snapshot.id
+        }
+      } catch (err) {
+        // 没有快照就不允许真实安装，避免失败后无法回滚。
+        await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
+        throw new Error(`Cannot start installation without a rollback snapshot: ${String(err)}`)
+      }
+
+      try {
+        return await beginTaskExecution({
+          task: {
+            ...task,
+            snapshotId,
+          },
+          paths,
+        })
+      } catch (error) {
+        await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
+        throw error
+      }
+    })
   })
 
   ipcMain.handle('task:cancel', async (_event, taskId: string) => {
@@ -813,41 +1620,42 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'task:retry-plugin',
-    async (_event, payload: { taskId: string; pluginId: string }) => {
-      logInfo('ipc', 'task:retry-plugin', { taskId: payload.taskId, pluginId: payload.pluginId })
-      const paths = await ensureAppPaths()
-      const task = await getTask(payload.taskId, paths.tasksDir)
-      if (runningTaskExecutions.has(task.id))
-        throw new Error('The installation task is already running.')
-      const nextTask = await prepareTaskPluginRetry({
-        task,
-        pluginId: payload.pluginId,
-        tasksDir: paths.tasksDir,
-      })
-
-      const stopped = !resolveDryRun(app.isPackaged)
-        ? await stopDatabasesInPaths(
-            collectTaskTrackedPaths({
-              ...nextTask,
-              plugins: nextTask.plugins.filter((plugin) => plugin.pluginId === payload.pluginId),
-            }),
-          )
-        : []
-      try {
-        // 重试只运行目标插件；已完成插件保留结果，不重复安装。
-        return await beginTaskExecution({
-          task: {
-            ...nextTask,
-            snapshotId: task.snapshotId,
-          },
-          paths,
-          pluginFilter: payload.pluginId,
+    async (_event, payload: { taskId: string; pluginId: string }) =>
+      exclusiveOperation(async () => {
+        logInfo('ipc', 'task:retry-plugin', { taskId: payload.taskId, pluginId: payload.pluginId })
+        const paths = await ensureAppPaths()
+        const task = await getTask(payload.taskId, paths.tasksDir)
+        if (runningTaskExecutions.has(task.id))
+          throw new Error('The installation task is already running.')
+        const nextTask = await prepareTaskPluginRetry({
+          task,
+          pluginId: payload.pluginId,
+          tasksDir: paths.tasksDir,
         })
-      } catch (error) {
-        await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
-        throw error
-      }
-    },
+
+        const stopped = !resolveDryRun(app.isPackaged)
+          ? await stopDatabasesInPaths(
+              collectTaskTrackedPaths({
+                ...nextTask,
+                plugins: nextTask.plugins.filter((plugin) => plugin.pluginId === payload.pluginId),
+              }),
+            )
+          : []
+        try {
+          // 重试只运行目标插件；已完成插件保留结果，不重复安装。
+          return await beginTaskExecution({
+            task: {
+              ...nextTask,
+              snapshotId: task.snapshotId,
+            },
+            paths,
+            pluginFilter: payload.pluginId,
+          })
+        } catch (error) {
+          await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
+          throw error
+        }
+      }),
   )
 
   ipcMain.handle('plugin:import', async (_event, payload: { path: string }) => {
@@ -906,9 +1714,8 @@ export function registerIpcHandlers(): void {
     return loadSnapshotMeta(paths.snapshotsDir)
   })
 
-  ipcMain.handle(
-    'snapshot:create',
-    async (_event, payload: { taskId?: string; label?: string }) => {
+  ipcMain.handle('snapshot:create', async (_event, payload: { taskId?: string; label?: string }) =>
+    exclusiveOperation(async () => {
       logInfo('ipc', 'snapshot:create', { taskId: payload.taskId, label: payload.label })
       if (!payload.taskId) {
         throw new Error('taskId is required to create a snapshot')
@@ -931,18 +1738,20 @@ export function registerIpcHandlers(): void {
       } finally {
         await resumeDatabasesInPaths(stopped.map((service) => service.dataDir))
       }
-    },
+    }),
   )
 
-  ipcMain.handle('snapshot:delete', async (_event, snapshotId: string) => {
-    logInfo('ipc', 'snapshot:delete', { snapshotId })
-    const paths = await ensureAppPaths()
-    await deleteSnapshot(paths.snapshotsDir, snapshotId)
-    // 同步移除 meta 中的条目，保证列表与磁盘一致
-    const meta = await loadSnapshotMeta(paths.snapshotsDir)
-    meta.snapshots = meta.snapshots.filter((s) => s.id !== snapshotId)
-    await saveSnapshotMeta(paths.snapshotsDir, meta)
-  })
+  ipcMain.handle('snapshot:delete', async (_event, snapshotId: string) =>
+    exclusiveOperation(async () => {
+      logInfo('ipc', 'snapshot:delete', { snapshotId })
+      const paths = await ensureAppPaths()
+      await deleteSnapshot(paths.snapshotsDir, snapshotId)
+      // 同步移除 meta 中的条目，保证列表与磁盘一致
+      const meta = await loadSnapshotMeta(paths.snapshotsDir)
+      meta.snapshots = meta.snapshots.filter((s) => s.id !== snapshotId)
+      await saveSnapshotMeta(paths.snapshotsDir, meta)
+    }),
+  )
 
   // 回滚
   ipcMain.handle(
@@ -958,43 +1767,107 @@ export function registerIpcHandlers(): void {
     async (
       _event,
       payload: { snapshotId: string; trackedPaths?: string[]; installPaths?: string[] },
-    ) => {
-      logInfo('ipc', 'rollback:execute', { snapshotId: payload.snapshotId })
-      const paths = await ensureAppPaths()
-      let rollbackCommands: string[] = []
-      let targetSnapshotId = payload.snapshotId
-      let skipRollbackCommands = false
+    ) =>
+      exclusiveOperation(async () => {
+        logInfo('ipc', 'rollback:execute', { snapshotId: payload.snapshotId })
+        const paths = await ensureAppPaths()
+        let rollbackCommands: string[] = []
+        let targetSnapshotId = payload.snapshotId
+        let skipRollbackCommands = false
 
-      try {
-        const snapshot = await loadSnapshot(paths.snapshotsDir, payload.snapshotId)
-        const task = await getTask(snapshot.taskId, paths.tasksDir)
-        if (task.rollbackBaseSnapshotId && task.snapshotId === payload.snapshotId) {
-          // 如果当前失败任务是建立在清理快照之上的，则回滚到清理前的基线快照。
-          // 此时任务自己的 rollbackCommands 来自安装过程，不应在清理回滚中执行。
-          targetSnapshotId = task.rollbackBaseSnapshotId
-          skipRollbackCommands = true
+        try {
+          const snapshot = await loadSnapshot(paths.snapshotsDir, payload.snapshotId)
+          const task = await getTask(snapshot.taskId, paths.tasksDir)
+          if (snapshot.type === 'manual') skipRollbackCommands = true
+          if (task.rollbackBaseSnapshotId && task.snapshotId === payload.snapshotId) {
+            // 如果当前失败任务是建立在清理快照之上的，则回滚到清理前的基线快照。
+            // 此时任务自己的 rollbackCommands 来自安装过程，不应在清理回滚中执行。
+            targetSnapshotId = task.rollbackBaseSnapshotId
+            skipRollbackCommands = true
+          }
+          rollbackCommands = [
+            ...new Set(task.plugins.flatMap((plugin) => plugin.lastResult?.rollbackCommands ?? [])),
+          ]
+        } catch {
+          rollbackCommands = []
         }
-        rollbackCommands = [
-          ...new Set(task.plugins.flatMap((plugin) => plugin.lastResult?.rollbackCommands ?? [])),
-        ]
-      } catch {
-        rollbackCommands = []
-      }
 
-      const rollbackResult = await executeRollback(
-        paths.snapshotsDir,
-        targetSnapshotId,
-        payload.trackedPaths ?? [],
-        payload.installPaths,
-        {
-          dryRun: resolveDryRun(app.isPackaged),
-          rollbackCommands,
-          skipRollbackCommands,
-        },
-      )
-      clearRuntimeDerivedCaches()
-      return rollbackResult
-    },
+        const rollbackResult = await executeRollback(
+          paths.snapshotsDir,
+          targetSnapshotId,
+          payload.trackedPaths ?? [],
+          payload.installPaths,
+          {
+            dryRun: resolveDryRun(app.isPackaged),
+            rollbackCommands,
+            skipRollbackCommands,
+          },
+        )
+        clearRuntimeDerivedCaches()
+        if (rollbackResult.success && rollbackResult.executionMode === 'real_run') {
+          const restoredSnapshot = await loadSnapshot(paths.snapshotsDir, targetSnapshotId)
+          const normalize = (value: string) => {
+            const path = value.replace(/\\/g, '/').replace(/\/$/, '')
+            return process.platform === 'win32' ? path.toLowerCase() : path
+          }
+          const affected = (path: string) =>
+            restoredSnapshot.trackedPaths.some((target) => {
+              const first = normalize(path),
+                second = normalize(target)
+              return (
+                first === second || first.startsWith(`${second}/`) || second.startsWith(`${first}/`)
+              )
+            })
+          for (const stored of await listTasks(paths.tasksDir)) {
+            const current = taskCache.get(stored.id) ?? stored
+            if (!current.plugins.some((plugin) => plugin.lastResult?.executionMode === 'real_run'))
+              continue
+            if (
+              current.id !== restoredSnapshot.taskId &&
+              !current.plugins.some((plugin) =>
+                installationPaths(plugin, process.platform === 'win32' ? 'win32' : 'darwin').some(
+                  affected,
+                ),
+              )
+            )
+              continue
+            const unknown = {
+              ...current,
+              updatedAt: new Date().toISOString(),
+              plugins: current.plugins.map((plugin) => ({
+                ...plugin,
+                health:
+                  plugin.lastResult?.executionMode === 'real_run'
+                    ? {
+                        status: 'unknown' as const,
+                        checkedAt: new Date().toISOString(),
+                        checks: ['回滚后需要重新检测 / Rechecking after rollback.'],
+                      }
+                    : plugin.health,
+              })),
+            }
+            taskCache.set(unknown.id, unknown)
+            await persistTask(unknown, paths.tasksDir)
+            emitTaskProgress({
+              taskId: unknown.id,
+              pluginId: 'task',
+              type: 'plugin_done',
+              message: 'Environment changed after rollback',
+              timestamp: unknown.updatedAt,
+              taskSnapshot: unknown,
+            })
+            try {
+              await refreshTaskEnvironment(unknown.id)
+            } catch (error) {
+              logWarn('ipc', 'Post-rollback verification failed', {
+                taskId: unknown.id,
+                error: String(error),
+              })
+            }
+          }
+        }
+        return rollbackResult
+      }),
   )
 
   // 增强预检

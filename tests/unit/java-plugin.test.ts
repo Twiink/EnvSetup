@@ -251,7 +251,7 @@ describe('java env plugin', () => {
       expect.arrayContaining([
         expect.stringContaining("& $gitBash -lc 'export SDKMAN_DIR=''C:/envsetup/toolchain''"),
         expect.stringContaining('. "$SDKMAN_DIR/bin/sdkman-init.sh"'),
-        expect.stringContaining('java -version'),
+        expect.stringContaining('/local/java-21/bin/java.exe'),
       ]),
     )
   })

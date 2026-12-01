@@ -211,13 +211,13 @@ describe('PrecheckPanel', () => {
     )
 
     // Impact summary stats are rendered with labels
-    expect(screen.getByText('Files created')).toBeInTheDocument()
+    expect(screen.getByText('计划新增路径')).toBeInTheDocument()
     expect(screen.getByText('3')).toBeInTheDocument()
-    expect(screen.getByText('Files modified')).toBeInTheDocument()
+    expect(screen.getByText('计划修改路径')).toBeInTheDocument()
     expect(screen.getByText('1')).toBeInTheDocument()
-    expect(screen.getByText('Env vars changed')).toBeInTheDocument()
+    expect(screen.getByText('环境配置变更')).toBeInTheDocument()
     expect(screen.getByText('2')).toBeInTheDocument()
-    expect(screen.getByText('Disk usage')).toBeInTheDocument()
+    expect(screen.getByText('空间估算')).toBeInTheDocument()
     expect(screen.getByText('50.0 MB')).toBeInTheDocument()
   })
 
@@ -244,7 +244,7 @@ describe('PrecheckPanel', () => {
       />,
     )
 
-    expect(screen.getByText('2 conflicts detected')).toBeInTheDocument()
+    expect(screen.getByText('2 项变更需要确认')).toBeInTheDocument()
     expect(screen.getByText(/File already exists at target path/)).toBeInTheDocument()
     expect(screen.getByText(/PATH already contains \/usr\/local\/bin/)).toBeInTheDocument()
   })

@@ -6,16 +6,41 @@
  * 应用，Dock 激活时按需重建窗口；Windows/Linux 关闭全部窗口即退出。
  */
 
-import { app, BrowserWindow, nativeImage } from 'electron'
+import { app, BrowserWindow, nativeImage, dialog } from 'electron'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { ensureAppPaths, setDefaultAppDataDir } from './core/appPaths'
 import { collectSystemInfo, initAppLogger, logInfo } from './core/appLogger'
-import { registerIpcHandlers } from './ipc/index'
+import { registerIpcHandlers, hasActiveOperations, stopActiveOperations } from './ipc/index'
+import { createExitGuard } from './core/exitGuard'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 let mainWindow: BrowserWindow | null = null
+const guardExit = createExitGuard({
+  isBusy: hasActiveOperations,
+  confirm: async () => {
+    const options = {
+      type: 'warning' as const,
+      title: '开工吧 / EnvSetup',
+      message: '安装或环境操作正在进行 / An environment operation is running.',
+      detail:
+        '停止任务后退出；已完成的工具与下载缓存会保留。 / Stop the task before exiting. Completed tools and cached downloads will be kept.',
+      buttons: ['继续操作 / Keep running', '停止并退出 / Stop and exit'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    }
+    const window = getMainWindow()
+    const result = window
+      ? await dialog.showMessageBox(window, options)
+      : await dialog.showMessageBox(options)
+    return result.response === 1
+  },
+  stop: stopActiveOperations,
+  reportError: (error) =>
+    dialog.showErrorBox('无法结束操作 / Could not stop operation', String(error)),
+})
 
 /** 返回当前主窗口；窗口尚未创建或已销毁时返回 null。 */
 export function getMainWindow() {
@@ -58,6 +83,10 @@ function createWindow() {
       nodeIntegration: false,
     },
   })
+  mainWindow.on('close', (event) => guardExit(event, () => app.quit()))
+  mainWindow.on('closed', () => {
+    mainWindow = null
+  })
 
   if (process.env.ELECTRON_RENDERER_URL) {
     // electron-vite dev server 提供 HMR；打包产物则从本地 HTML 加载。
@@ -97,3 +126,4 @@ app.on('window-all-closed', () => {
     app.quit()
   }
 })
+app.on('before-quit', (event) => guardExit(event, () => app.quit()))

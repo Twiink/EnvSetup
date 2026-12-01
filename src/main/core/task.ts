@@ -11,7 +11,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { appendTaskLog, sanitizeLog } from './logger'
@@ -38,6 +38,8 @@ import { DEFAULT_LOCALE } from '../../shared/locale'
 export type CreateTaskInput = {
   templateId: string
   templateVersion: string
+  templateIds?: string[]
+  name?: string
   locale?: AppLocale
   params: Record<string, Primitive>
   rollbackBaseSnapshotId?: string
@@ -96,8 +98,8 @@ function cloneTask(task: InstallTask): InstallTask {
 
 /** 任务收口时统一计算状态，避免不同执行路径对“部分成功”有不同定义。 */
 function finalizeTaskStatus(task: InstallTask): TaskStatus {
-  if (task.status === 'cancelled') {
-    return 'cancelled'
+  if (task.status === 'cancelled' || task.status === 'paused') {
+    return task.status
   }
 
   const pluginStates = task.plugins.map((plugin) => plugin.status)
@@ -166,7 +168,7 @@ function buildPluginLogs(
 }
 
 /** 合并前置插件上下文并构造当前插件的生命周期输入。 */
-function buildExecutionInput(
+export function buildExecutionInput(
   task: InstallTask,
   plugin: TaskPluginSnapshot,
   platform: AppPlatform,
@@ -249,6 +251,8 @@ export function createTask(input: CreateTaskInput): InstallTask {
     id: randomUUID(),
     templateId: input.templateId,
     templateVersion: input.templateVersion,
+    templateIds: input.templateIds,
+    name: input.name,
     locale: input.locale ?? DEFAULT_LOCALE,
     status: 'draft',
     params: input.params,
@@ -323,12 +327,55 @@ export async function persistTask(task: InstallTask, tasksDir: string): Promise<
 
 /** 读取旧任务时补齐后来新增的可选字段，保持向后兼容。 */
 export async function loadTask(taskId: string, tasksDir: string): Promise<InstallTask> {
+  if (!/^[a-zA-Z0-9_-]+$/.test(taskId)) throw new Error('Invalid task ID')
   const raw = await readFile(join(tasksDir, `${taskId}.json`), 'utf8')
   const task = JSON.parse(raw) as InstallTask
   return {
     ...task,
     locale: task.locale ?? DEFAULT_LOCALE,
   }
+}
+
+export async function listTasks(tasksDir: string): Promise<InstallTask[]> {
+  await mkdir(tasksDir, { recursive: true })
+  const files = (await readdir(tasksDir)).filter((name) => /^[a-zA-Z0-9_-]+\.json$/.test(name))
+  const tasks = await Promise.all(
+    files.map(async (name) => {
+      try {
+        return await loadTask(name.slice(0, -5), tasksDir)
+      } catch {
+        return undefined
+      }
+    }),
+  )
+  return tasks
+    .filter((task): task is InstallTask => Boolean(task))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
+
+export async function pauseTask(options: {
+  task: InstallTask
+  tasksDir: string
+}): Promise<InstallTask> {
+  const task: InstallTask = {
+    ...options.task,
+    status: 'paused',
+    finishedAt: undefined,
+    updatedAt: timestamp(),
+    plugins: options.task.plugins.map((plugin) =>
+      plugin.status === 'running'
+        ? {
+            ...plugin,
+            status: 'needs_rerun',
+            error: undefined,
+            errorCode: undefined,
+            finishedAt: undefined,
+          }
+        : plugin,
+    ),
+  }
+  await persistTask(task, options.tasksDir)
+  return task
 }
 
 /**
@@ -369,7 +416,7 @@ export async function executeTask(options: {
 
   for (const plugin of nextTask.plugins) {
     if (options.abortSignal?.aborted) {
-      nextTask = await cancelTask({
+      nextTask = await (options.abortSignal.reason === 'paused' ? pauseTask : cancelTask)({
         task: nextTask,
         tasksDir: options.tasksDir,
       })
@@ -382,6 +429,30 @@ export async function executeTask(options: {
 
     if (!options.pluginFilter && plugin.status === 'verified_success') {
       // 全量执行时跳过已完成插件；单插件重试模式会绕过这条逻辑。
+      continue
+    }
+
+    const javaDependency =
+      plugin.pluginId === 'maven-env'
+        ? nextTask.plugins.find((entry) => entry.pluginId === 'java-env')
+        : undefined
+    if (javaDependency && javaDependency.status !== 'verified_success') {
+      nextTask = withTaskUpdate(nextTask, (draft) => {
+        const blocked = draft.plugins.find((entry) => entry.pluginId === plugin.pluginId)!
+        blocked.status = 'failed'
+        blocked.errorCode = 'PLUGIN_DEPENDENCY_MISSING'
+        blocked.error = 'Java 未安装成功，Maven 已跳过 / Java must succeed before Maven.'
+        blocked.finishedAt = timestamp()
+      })
+      await persistTask(nextTask, options.tasksDir)
+      options.onProgress?.({
+        taskId: nextTask.id,
+        pluginId: plugin.pluginId,
+        type: 'plugin_done',
+        message: 'Java dependency failed; Maven skipped.',
+        timestamp: timestamp(),
+        taskSnapshot: nextTask,
+      })
       continue
     }
 
@@ -455,6 +526,16 @@ export async function executeTask(options: {
       }
 
       // 执行顺序固定为 check -> prepare -> install -> verify，保证状态可预测。
+      const reportPhase = (phase: TaskProgressEvent['phase']) =>
+        options.onProgress?.({
+          taskId: nextTask.id,
+          pluginId: plugin.pluginId,
+          type: 'phase_start',
+          phase,
+          message: `${plugin.pluginId}: ${phase}`,
+          timestamp: timestamp(),
+        })
+      reportPhase('check')
       throwIfAborted(options.abortSignal)
       if (runner.check) {
         const checkResult = await runner.check(executionInput)
@@ -465,23 +546,28 @@ export async function executeTask(options: {
 
       throwIfAborted(options.abortSignal)
       if (runner.prepare) {
+        reportPhase('prepare')
         await runner.prepare(executionInput)
       }
 
       throwIfAborted(options.abortSignal)
+      reportPhase('install')
       const installResult = await runner.install(executionInput)
       // 验证失败或取消时仍保留卸载命令与服务信息，以便完整回滚。
       draftPlugin.lastResult = installResult
       await persistTask(nextTask, options.tasksDir)
       throwIfAborted(options.abortSignal)
+      reportPhase('verify')
       const verifyResult = await runner.verify({
         ...executionInput,
         installResult,
       })
 
-      if (verifyResult.status === 'verified_success')
+      if (verifyResult.status === 'verified_success') {
+        reportPhase('environment')
         // 环境变量只在验证通过后写入；安装失败或验证失败都保留旧的 shell 配置。
         await options.applyEnvironment?.(installResult, plugin.pluginId)
+      }
 
       nextTask = applyPluginResult(nextTask, plugin.pluginId, installResult, verifyResult)
       await appendTaskLog(
@@ -505,17 +591,22 @@ export async function executeTask(options: {
     } catch (error) {
       if (isAbortError(error) || options.abortSignal?.aborted) {
         // 取消不是插件故障：统一转入 cancelTask，避免被失败分析误分类。
-        nextTask = await cancelTask({
+        const paused = options.abortSignal?.reason === 'paused'
+        nextTask = await (paused ? pauseTask : cancelTask)({
           task: nextTask,
           tasksDir: options.tasksDir,
         })
-        await appendTaskLog(nextTask.id, ['Task cancelled by user'], options.tasksDir)
+        await appendTaskLog(
+          nextTask.id,
+          [paused ? 'Task paused; download retained' : 'Task cancelled by user'],
+          options.tasksDir,
+        )
         options.onProgress?.({
           taskId: nextTask.id,
           pluginId: plugin.pluginId,
           type: 'command_error',
-          message: 'Task cancelled by user',
-          output: 'Task cancelled by user',
+          message: paused ? 'Task paused; download retained' : 'Task cancelled by user',
+          output: paused ? 'Task paused; download retained' : 'Task cancelled by user',
           timestamp: timestamp(),
           taskSnapshot: nextTask,
         })

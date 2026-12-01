@@ -1,3 +1,4 @@
+import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * Python 安装插件（python.org 原生安装器 + Miniconda）。
  *
@@ -573,9 +574,12 @@ const pythonEnvPlugin = {
 
       const downloadStartedAt = Date.now()
       const resolvedDownloads = await downloadArtifacts({
+        signal: input.signal,
+        onProgress: createDownloadReporter(input, 'python-env'),
         downloads,
         cacheDir: params.downloadCacheDir,
       })
+      reportInstallationPhase(input, 'python-env')
       logs.push(
         ...resolvedDownloads.map(
           (item) =>

@@ -398,8 +398,8 @@ export function PrecheckPanel({
               }}
             >
               <strong style={{ color: '#C65D5D', fontSize: '0.95rem' }}>
-                {enhancedPrecheck.conflicts.length} conflict
-                {enhancedPrecheck.conflicts.length > 1 ? 's' : ''} detected
+                {enhancedPrecheck.conflicts.length}{' '}
+                {locale === 'zh-CN' ? '项变更需要确认' : 'change(s) to review'}
               </strong>
               <ul
                 style={{
@@ -418,6 +418,32 @@ export function PrecheckPanel({
             </div>
           )}
 
+          <h3>{locale === 'zh-CN' ? '安装影响预览' : 'Installation impact preview'}</h3>
+          <p className="small muted">
+            {locale === 'zh-CN'
+              ? '路径与环境配置来自安装计划；空间与耗时为基础估算，实际值会随工具、缓存和网络变化。'
+              : 'Paths and settings come from the installation plan. Space and duration are estimates and depend on tools, caches and network conditions.'}
+          </p>
+          <details className="impact-details">
+            <summary>
+              {locale === 'zh-CN' ? '查看路径与环境配置' : 'View paths and environment settings'}
+            </summary>
+            <ul>
+              {enhancedPrecheck.plan.fileOperations.map((operation, index) => (
+                <li key={`${operation.path}:${index}`}>
+                  <code>{operation.path}</code> / {operation.type}
+                </li>
+              ))}
+            </ul>
+            <ul>
+              {enhancedPrecheck.plan.envChanges.map((change, index) => (
+                <li key={`${change.key}:${index}`}>
+                  <code>{change.key}</code> / {change.action}
+                  <pre>{change.value}</pre>
+                </li>
+              ))}
+            </ul>
+          </details>
           {/* 影响摘要只做数量级预览，不替代执行前的最终确认。 */}
           <div
             style={{
@@ -439,7 +465,7 @@ export function PrecheckPanel({
                   letterSpacing: '0.05em',
                 }}
               >
-                Files created
+                {locale === 'zh-CN' ? '计划新增路径' : 'Files created'}
               </span>
               <strong style={{ fontSize: '1.1rem', color: '#2A2421' }}>
                 {enhancedPrecheck.impact.filesCreated}
@@ -454,7 +480,7 @@ export function PrecheckPanel({
                   letterSpacing: '0.05em',
                 }}
               >
-                Files modified
+                {locale === 'zh-CN' ? '计划修改路径' : 'Files modified'}
               </span>
               <strong style={{ fontSize: '1.1rem', color: '#2A2421' }}>
                 {enhancedPrecheck.impact.filesModified}
@@ -469,7 +495,7 @@ export function PrecheckPanel({
                   letterSpacing: '0.05em',
                 }}
               >
-                Env vars changed
+                {locale === 'zh-CN' ? '环境配置变更' : 'Env vars changed'}
               </span>
               <strong style={{ fontSize: '1.1rem', color: '#2A2421' }}>
                 {enhancedPrecheck.impact.envVarsChanged}
@@ -484,7 +510,7 @@ export function PrecheckPanel({
                   letterSpacing: '0.05em',
                 }}
               >
-                Disk usage
+                {locale === 'zh-CN' ? '空间估算' : 'Disk usage'}
               </span>
               <strong style={{ fontSize: '1.1rem', color: '#2A2421' }}>
                 {formatBytes(enhancedPrecheck.impact.totalDiskUsage)}
@@ -499,7 +525,7 @@ export function PrecheckPanel({
                   letterSpacing: '0.05em',
                 }}
               >
-                Est. duration
+                {locale === 'zh-CN' ? '耗时估算' : 'Est. duration'}
               </span>
               <strong style={{ fontSize: '1.1rem', color: '#2A2421' }}>
                 {formatDuration(enhancedPrecheck.impact.estimatedDurationMs)}

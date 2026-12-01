@@ -1,3 +1,4 @@
+import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * Redis 安装插件（macOS 源码构建 + Windows Memurai + 包管理器）。
  *
@@ -614,9 +615,12 @@ const redisEnvPlugin = {
 
         const downloadStartedAt = Date.now()
         const resolvedDownloads = await downloadArtifacts({
+          signal: input.signal,
+          onProgress: createDownloadReporter(input, 'redis-env'),
           downloads,
           cacheDir: params.downloadCacheDir,
         })
+        reportInstallationPhase(input, 'redis-env')
         logs.push(
           ...resolvedDownloads.map(
             (item) =>

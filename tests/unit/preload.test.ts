@@ -144,7 +144,7 @@ describe('preload', () => {
 
     api.runEnhancedPrecheck(payload)
 
-    expect(invoke).toHaveBeenCalledWith('precheck:enhanced', payload)
+    expect(invoke).toHaveBeenCalledWith('precheck:enhanced', { pluginResults: payload })
   })
 
   it('registers and removes task progress listener', async () => {

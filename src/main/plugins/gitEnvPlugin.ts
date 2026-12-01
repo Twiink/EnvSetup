@@ -1,3 +1,4 @@
+import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * Git 安装插件（官方 DMG/便携归档 + Homebrew/Scoop）。
  *
@@ -796,9 +797,12 @@ const gitEnvPlugin = {
 
       const downloadStartedAt = Date.now()
       const resolvedDownloads = await downloadArtifacts({
+        signal: input.signal,
+        onProgress: createDownloadReporter(input, 'git-env'),
         downloads,
         cacheDir: params.downloadCacheDir,
       })
+      reportInstallationPhase(input, 'git-env')
       logs.push(
         ...resolvedDownloads.map(
           (item) =>

@@ -1,3 +1,4 @@
+import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * MySQL 安装插件（官方归档/包管理器 + 本地服务初始化）。
  *
@@ -494,9 +495,12 @@ const mysqlEnvPlugin = {
 
         const downloadStartedAt = Date.now()
         const resolvedDownloads = await downloadArtifacts({
+          signal: input.signal,
+          onProgress: createDownloadReporter(input, 'mysql-env'),
           downloads,
           cacheDir: params.downloadCacheDir,
         })
+        reportInstallationPhase(input, 'mysql-env')
         logs.push(
           ...resolvedDownloads.map(
             (item) =>

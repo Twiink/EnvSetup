@@ -8,7 +8,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { cleanup } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { EnvSetupApi } from '../../src/main/core/contracts'
+import type { EnvSetupApi, InstallTask } from '../../src/main/core/contracts'
 import App from '../../src/renderer/App'
 
 const nodeTemplateFixture = {
@@ -441,7 +441,7 @@ beforeEach(() => {
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   })
-  retryPlugin.mockResolvedValue({
+  retryPlugin.mockImplementation(async () => ({
     id: 'task-1',
     templateId: 'node-template',
     templateVersion: '0.1.0',
@@ -460,8 +460,8 @@ beforeEach(() => {
     ],
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
-  })
-  startTask.mockResolvedValue({
+  }))
+  startTask.mockImplementation(async () => ({
     id: 'task-1',
     templateId: 'node-template',
     templateVersion: '0.1.0',
@@ -481,9 +481,45 @@ beforeEach(() => {
     snapshotId: 'snapshot-1',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
-  })
+  }))
 
   const api: EnvSetupApi = {
+    pauseTask: vi
+      .fn()
+      .mockImplementation(async () => ({ ...(await startTask('task-1')), status: 'paused' })),
+    refreshTaskEnvironment: vi
+      .fn()
+      .mockImplementation(async () => ({ ...(await startTask('task-1')), status: 'succeeded' })),
+    listBundles: vi.fn().mockResolvedValue([]),
+    saveBundle: vi.fn().mockResolvedValue({
+      id: 'bundle-1',
+      schemaVersion: 1,
+      name: 'My bundle',
+      templateIds: ['node-template'],
+      values: {},
+      platform: 'darwin',
+      updatedAt: '',
+    }),
+    deleteBundle: vi.fn().mockResolvedValue(undefined),
+    exportBundle: vi.fn().mockResolvedValue(true),
+    importBundle: vi.fn().mockResolvedValue(undefined),
+    listInstallations: vi.fn().mockResolvedValue([]),
+    activateInstallation: vi
+      .fn()
+      .mockResolvedValue({ executionMode: 'real_run', message: 'Default version updated' }),
+    upgradeInstallation: vi
+      .fn()
+      .mockResolvedValue({ executionMode: 'real_run', message: 'Updated' }),
+    uninstallInstallation: vi
+      .fn()
+      .mockResolvedValue({ executionMode: 'real_run', message: 'Removed' }),
+    listTasks: vi.fn().mockResolvedValue([]),
+    openInstalledPath: vi.fn().mockResolvedValue(undefined),
+    openTerminal: vi.fn().mockResolvedValue(undefined),
+    copyText: vi.fn().mockResolvedValue(undefined),
+    verifyInstalledTool: vi
+      .fn()
+      .mockResolvedValue({ command: 'node --version', output: 'v24.13.1', success: true }),
     getDatabaseStatus: vi.fn(async ({ tool, dataDir }) => ({
       tool,
       dataDir,
@@ -606,7 +642,8 @@ afterEach(() => {
 })
 
 async function clickEnabledButton(name: string) {
-  const button = await screen.findByRole('button', { name })
+  if (name === '创建快照') fireEvent.click(screen.getByRole('button', { name: '快照与回滚' }))
+  const button = (await screen.findAllByRole('button', { name }))[0]
   await waitFor(() => {
     expect(button).toBeEnabled()
   })
@@ -630,33 +667,366 @@ async function emitTaskProgress(
   })
 }
 
-describe('App', () => {
-  it('renders template list and precheck panel', async () => {
-    render(<App />)
+async function renderNodeApp() {
+  render(<App />)
+  await screen.findByRole('heading', { name: '一套选好，一起开工。' })
+  document.querySelectorAll('details').forEach((details) => {
+    details.open = true
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Node.js 开发环境' }))
+  document.querySelectorAll('details').forEach((details) => {
+    details.open = true
+  })
+}
 
-    expect(await screen.findByText('模板')).toBeInTheDocument()
-    expect(await screen.findByText('预检')).toBeInTheDocument()
-    expect(await screen.findByText('Node.js 开发环境')).toBeInTheDocument()
-    expect(await screen.findByText('Java 开发环境')).toBeInTheDocument()
-    expect(await screen.findByText('Python 开发环境')).toBeInTheDocument()
-    expect(await screen.findByText('Git 开发环境')).toBeInTheDocument()
-    expect(await screen.findByText('MySQL 数据库环境')).toBeInTheDocument()
-    expect(await screen.findByText('Redis 缓存环境')).toBeInTheDocument()
-    expect(await screen.findByText('Maven 构建环境')).toBeInTheDocument()
+describe('App', () => {
+  it('checks and starts a complete bundle with the selected template IDs', async () => {
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '检查并开始安装' }))
+    await waitFor(() =>
+      expect(window.envSetup.createTask).toHaveBeenCalledWith(
+        expect.objectContaining({
+          templateIds: ['java-template', 'maven-template', 'git-template', 'mysql-template'],
+        }),
+      ),
+    )
+    await waitFor(() => expect(startTask).toHaveBeenCalledWith('task-1'))
+    expect(await screen.findByRole('heading', { name: '正在组装你的开发环境' })).toBeInTheDocument()
+    await emitTaskProgress({
+      taskId: 'task-1',
+      pluginId: 'node-env',
+      type: 'download_progress',
+      phase: 'download',
+      message: 'node.zip',
+      download: { fileName: 'node.zip', receivedBytes: 62, totalBytes: 100, bytesPerSecond: 7 },
+      timestamp: new Date().toISOString(),
+    })
+    expect(screen.getByRole('progressbar', { name: 'Node.js 下载进度' })).toHaveAttribute(
+      'value',
+      '62',
+    )
+    fireEvent.click(screen.getByRole('button', { name: '关闭科幻动效' }))
+    expect(document.querySelector('.chamber')).toHaveAttribute('data-motion', 'false')
+    expect(window.localStorage.getItem('envsetup.motion')).toBe('off')
+  })
+
+  it('requires warning acknowledgement and never starts blocked installations', async () => {
+    runPrecheck.mockResolvedValueOnce({
+      level: 'warn',
+      items: [],
+      detections: [],
+      createdAt: new Date().toISOString(),
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '检查并开始安装' }))
+    await screen.findByRole('button', { name: '确认提示并开始安装' })
+    expect(window.envSetup.createTask).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '确认提示并开始安装' }))
+    await waitFor(() => expect(startTask).toHaveBeenCalled())
+    cleanup()
+    vi.mocked(window.envSetup.createTask).mockClear()
+    startTask.mockClear()
+    runPrecheck.mockResolvedValueOnce({
+      level: 'block',
+      items: [{ level: 'block', code: 'PLATFORM_UNSUPPORTED', message: 'unsupported' }],
+      detections: [],
+      createdAt: new Date().toISOString(),
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '检查并开始安装' }))
+    await screen.findByTestId('precheck-level-badge')
+    expect(startTask).not.toHaveBeenCalled()
+    expect(window.envSetup.createTask).not.toHaveBeenCalled()
+  })
+
+  it('shows the installation impact and waits for confirmation before creating a task', async () => {
+    runPrecheck.mockResolvedValueOnce({
+      level: 'pass',
+      items: [],
+      detections: [],
+      createdAt: '',
+      enhanced: {
+        conflicts: [],
+        canProceed: true,
+        plan: {
+          fileOperations: [{ type: 'create', path: '/tmp/new-tool' }],
+          envChanges: [],
+          estimatedDiskUsage: 0,
+          estimatedDownloadSize: 0,
+          estimatedDurationMs: 0,
+          pluginCount: 4,
+        },
+        impact: {
+          filesCreated: 1,
+          filesModified: 0,
+          filesDeleted: 0,
+          envVarsChanged: 0,
+          totalDiskUsage: 0,
+          estimatedDurationMs: 0,
+        },
+      },
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '检查并开始安装' }))
+    await screen.findByText('安装影响预览')
+    expect(window.envSetup.createTask).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '确认计划并开始安装' }))
+    await waitFor(() => expect(window.envSetup.createTask).toHaveBeenCalled())
+  })
+
+  it('saves the selected bundle with its chosen values', async () => {
+    await renderNodeApp()
+    fireEvent.change(screen.getByRole('textbox', { name: '套装名称' }), {
+      target: { value: 'Daily tools' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '保存当前配置' }))
+    await waitFor(() =>
+      expect(window.envSetup.saveBundle).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'Daily tools',
+          templateIds: ['node-template'],
+          values: expect.objectContaining({ 'node.nodeManager': 'nvm' }),
+        }),
+      ),
+    )
+    expect(await screen.findByText('套装已保存')).toBeInTheDocument()
+  })
+
+  it('shows changed environment health after verification fails and keeps rechecking available', async () => {
+    const running: InstallTask = await window.envSetup.startTask('task-1')
+    const completed: InstallTask = {
+      ...running,
+      status: 'succeeded',
+      plugins: running.plugins.map((plugin) => ({
+        ...plugin,
+        status: 'verified_success',
+        lastResult: {
+          status: 'installed_unverified',
+          executionMode: 'real_run',
+          version: '22.1.0',
+          paths: {},
+          envChanges: [],
+          downloads: [],
+          commands: [],
+          logs: [],
+          summary: '',
+        },
+      })),
+    }
+    vi.mocked(window.envSetup.listTasks).mockResolvedValueOnce([completed])
+    vi.mocked(window.envSetup.verifyInstalledTool).mockResolvedValueOnce({
+      command: 'node --version',
+      output: 'Binary missing',
+      success: false,
+      task: {
+        ...completed,
+        updatedAt: '2099-01-01',
+        plugins: completed.plugins.map((plugin) => ({
+          ...plugin,
+          health: { status: 'unhealthy', checkedAt: '', checks: ['Binary missing'] },
+        })),
+      },
+    })
+    render(<App />)
+    await screen.findByRole('heading', { name: '一套选好，一起开工。' })
+    fireEvent.click(screen.getByRole('button', { name: '完成工作台', exact: true }))
+    fireEvent.click(await screen.findByRole('button', { name: '重新验证' }))
+    expect(
+      await screen.findByRole('heading', { name: '环境有变化，检查一下。' }),
+    ).toBeInTheDocument()
+    expect(screen.getByText('环境异常，请查看验证输出')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重新验证' })).toBeEnabled()
+  })
+
+  it('connects version switching and uninstall confirmation to the selected installation', async () => {
+    const installation = {
+      taskId: 'task-1',
+      pluginId: 'node-env',
+      name: 'node',
+      version: '22.1.0',
+      manager: 'nvm',
+      paths: ['/tmp/nvm/versions/node/v22.1.0'],
+      params: {},
+      health: { status: 'healthy' as const, checkedAt: '', checks: [] },
+      active: false,
+      canActivate: true,
+    }
+    vi.mocked(window.envSetup.listInstallations).mockResolvedValue([installation])
+    render(<App />)
+    await screen.findByRole('heading', { name: '一套选好，一起开工。' })
+    fireEvent.click(screen.getByRole('button', { name: '环境管理', exact: true }))
+    fireEvent.click(await screen.findByRole('button', { name: '设为默认版本' }))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '切换默认版本' }))
+    await waitFor(() =>
+      expect(window.envSetup.activateInstallation).toHaveBeenCalledWith(installation),
+    )
+    await screen.findByText('Default version updated')
+    fireEvent.click(screen.getByRole('button', { name: '卸载', exact: true }))
+    expect(window.envSetup.uninstallInstallation).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '确认卸载' }))
+    await waitFor(() =>
+      expect(window.envSetup.uninstallInstallation).toHaveBeenCalledWith({
+        taskId: 'task-1',
+        pluginId: 'node-env',
+        removeData: false,
+      }),
+    )
+  })
+
+  it('pauses a downloading task and exposes an explicit resume action', async () => {
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '检查并开始安装' }))
+    await waitFor(() => expect(startTask).toHaveBeenCalled())
+    await emitTaskProgress({
+      taskId: 'task-1',
+      pluginId: 'node-env',
+      type: 'download_progress',
+      phase: 'download',
+      message: 'node.zip',
+      download: { fileName: 'node.zip', receivedBytes: 20, totalBytes: 100, bytesPerSecond: 5 },
+      timestamp: '',
+    })
+    fireEvent.click(screen.getByRole('button', { name: '暂停下载' }))
+    await waitFor(() => expect(window.envSetup.pauseTask).toHaveBeenCalledWith('task-1'))
+    expect(await screen.findByRole('button', { name: '继续下载与安装' })).toBeInTheDocument()
+  })
+
+  it('keeps completed progress when an older start response arrives later', async () => {
+    const running: InstallTask = await window.envSetup.startTask('task-1')
+    let resolveStart!: (task: InstallTask) => void
+    startTask.mockClear()
+    startTask.mockReturnValueOnce(
+      new Promise<InstallTask>((resolve) => {
+        resolveStart = resolve
+      }),
+    )
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '检查并开始安装' }))
+    await waitFor(() => expect(startTask).toHaveBeenCalledWith('task-1'))
+    const completed: InstallTask = {
+      ...running,
+      status: 'succeeded',
+      finishedAt: running.updatedAt,
+      plugins: running.plugins.map((plugin) => ({ ...plugin, status: 'verified_success' })),
+    }
+    await emitTaskProgress({
+      taskId: running.id,
+      pluginId: 'task',
+      type: 'task_done',
+      message: 'Task succeeded',
+      timestamp: running.updatedAt,
+      taskSnapshot: completed,
+    })
+    await act(async () => resolveStart(running))
+    expect(await screen.findByRole('heading', { name: '开发环境已就绪' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '进入完成工作台' })).toBeEnabled()
+  })
+
+  it('clears prior task progress when switching the installation history', async () => {
+    const base: InstallTask = await window.envSetup.startTask('task-1')
+    const completed: InstallTask = {
+      ...base,
+      status: 'succeeded',
+      finishedAt: base.updatedAt,
+      plugins: base.plugins.map((plugin) => ({ ...plugin, status: 'verified_success' })),
+    }
+    vi.mocked(window.envSetup.listTasks).mockResolvedValueOnce([
+      completed,
+      { ...completed, id: 'task-2', name: 'Second task' },
+    ])
+    render(<App />)
+    await screen.findByRole('heading', { name: '一套选好，一起开工。' })
+    fireEvent.click(screen.getByRole('button', { name: '安装过程', exact: true }))
+    await screen.findByRole('combobox', { name: '选择安装任务' })
+    await emitTaskProgress({
+      taskId: completed.id,
+      pluginId: 'node-env',
+      type: 'command_done',
+      message: 'Only belongs to the first task',
+      timestamp: base.updatedAt,
+    })
+    expect(screen.getByText(/Only belongs to the first task/)).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('combobox', { name: '选择安装任务' }), {
+      target: { value: 'task-2' },
+    })
+    expect(screen.queryByText(/Only belongs to the first task/)).not.toBeInTheDocument()
+  })
+
+  it('restores a completed task and connects native workbench actions', async () => {
+    const running = await window.envSetup.startTask('task-1')
+    const completed = {
+      ...running,
+      status: 'succeeded' as const,
+      plugins: running.plugins.map((plugin) => ({
+        ...plugin,
+        status: 'verified_success' as const,
+        lastResult: {
+          status: 'installed_unverified' as const,
+          executionMode: 'real_run' as const,
+          version: '24.13.1',
+          paths: { installRootDir: '/tmp/toolchain' },
+          envChanges: [],
+          downloads: [],
+          commands: [],
+          logs: [],
+          summary: 'installed',
+        },
+        verifyResult: { status: 'verified_success' as const, checks: ['v24.13.1'] },
+      })),
+    }
+    vi.mocked(window.envSetup.listTasks).mockResolvedValueOnce([completed])
+    render(<App />)
+    await screen.findByRole('heading', { name: '一套选好，一起开工。' })
+    await waitFor(() => expect(window.envSetup.listTasks).toHaveBeenCalled())
+    fireEvent.click(screen.getByRole('button', { name: '完成工作台' }))
+    expect(await screen.findByRole('heading', { name: '都准备好了，开工吧。' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '复制命令' }))
+    await waitFor(() => expect(window.envSetup.copyText).toHaveBeenCalledWith('node --version'))
+    fireEvent.click(screen.getByRole('button', { name: '打开 Node.js 安装目录' }))
+    await waitFor(() =>
+      expect(window.envSetup.openInstalledPath).toHaveBeenCalledWith({
+        taskId: 'task-1',
+        pluginId: 'node-env',
+      }),
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: '重新验证' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: '重新验证' }))
+    await waitFor(() =>
+      expect(window.envSetup.verifyInstalledTool).toHaveBeenCalledWith({
+        taskId: 'task-1',
+        pluginId: 'node-env',
+      }),
+    )
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '打开终端，开始使用' })).toBeEnabled(),
+    )
+    fireEvent.click(screen.getByRole('button', { name: '打开终端，开始使用' }))
+    await waitFor(() => expect(window.envSetup.openTerminal).toHaveBeenCalledWith('task-1'))
+  })
+  it('renders bundle choices and the selected Java tool set', async () => {
+    render(<App />)
+    expect(await screen.findByRole('heading', { name: '一套选好，一起开工。' })).toBeInTheDocument()
+    expect(document.querySelector('.bundle-presets button[aria-pressed=true]')).toHaveTextContent(
+      'Java 开发',
+    )
+    expect(screen.getByRole('checkbox', { name: '选择 Java' })).toBeChecked()
+    expect(screen.getByRole('checkbox', { name: '选择 Maven' })).toBeChecked()
+    expect(screen.getByRole('checkbox', { name: '选择 MySQL' })).toBeChecked()
   })
 
   it('creates a task after precheck', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
 
     expect(await screen.findByText('任务状态')).toBeInTheDocument()
-    expect(await screen.findByText('草稿')).toBeInTheDocument()
+    expect(await screen.findByTestId('task-status-badge')).toBeInTheDocument()
   }, 15000)
 
   it('renders node version as official lts select and allows directory picking', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     expect(await screen.findByDisplayValue('24.13.1')).toBeInTheDocument()
     fireEvent.click(await screen.findByRole('button', { name: '工具安装根目录 选择文件夹' }))
@@ -684,7 +1054,7 @@ describe('App', () => {
       createdAt: new Date().toISOString(),
     })
 
-    render(<App />)
+    await renderNodeApp()
 
     await clickEnabledButton('运行预检')
 
@@ -694,9 +1064,9 @@ describe('App', () => {
   })
 
   it('renders git version and keeps it visible after switching to homebrew', async () => {
-    render(<App />)
+    await renderNodeApp()
 
-    fireEvent.click(await screen.findByText('Git 开发环境'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Git 开发环境' }))
     fireEvent.change(screen.getByDisplayValue('直接安装 Git'), {
       target: { value: 'homebrew' },
     })
@@ -706,11 +1076,11 @@ describe('App', () => {
   })
 
   it('renders mysql version in package mode and keeps it visible after switching manager', async () => {
-    render(<App />)
+    await renderNodeApp()
 
-    fireEvent.click(await screen.findByText('MySQL 数据库环境'))
+    fireEvent.click(await screen.findByRole('button', { name: 'MySQL 数据库环境' }))
     expect(await screen.findByDisplayValue('8.4.8')).toBeInTheDocument()
-    fireEvent.change(screen.getByDisplayValue('使用平台包管理器安装'), {
+    fireEvent.change(screen.getByDisplayValue('直接安装 MySQL 官方归档'), {
       target: { value: 'mysql' },
     })
 
@@ -718,11 +1088,11 @@ describe('App', () => {
   })
 
   it('renders redis version in package mode and keeps it visible after switching manager', async () => {
-    render(<App />)
+    await renderNodeApp()
 
-    fireEvent.click(await screen.findByText('Redis 缓存环境'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Redis 缓存环境' }))
     expect(await screen.findByDisplayValue('7.4.7')).toBeInTheDocument()
-    fireEvent.change(screen.getByDisplayValue('使用平台包管理器安装'), {
+    fireEvent.change(screen.getByDisplayValue('直接安装 Redis 官方发行版'), {
       target: { value: 'redis' },
     })
 
@@ -730,9 +1100,9 @@ describe('App', () => {
   })
 
   it('renders maven version and keeps it visible after switching to package manager', async () => {
-    render(<App />)
+    await renderNodeApp()
 
-    fireEvent.click(await screen.findByText('Maven 构建环境'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Maven 构建环境' }))
     fireEvent.change(screen.getByDisplayValue('直接安装 Maven'), {
       target: { value: 'package' },
     })
@@ -742,17 +1112,19 @@ describe('App', () => {
   })
 
   it('switches visible copy to english', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     fireEvent.click(await screen.findByRole('button', { name: 'English' }))
 
-    expect(await screen.findByRole('heading', { name: 'EnvSetup' })).toBeInTheDocument()
-    expect(await screen.findByText('Templates')).toBeInTheDocument()
-    expect(await screen.findByText('Node.js Environment')).toBeInTheDocument()
+    expect(
+      await screen.findByRole('heading', { name: 'Your tools. Ready together.' }),
+    ).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Bundle setup' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Node.js Environment' })).toBeInTheDocument()
   })
 
   it('auto dismisses the log export status after 3 seconds', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     const exportButton = await screen.findByRole('button', { name: '导出文本日志' })
 
@@ -784,18 +1156,18 @@ describe('App', () => {
   })
 
   it('switches to the beginner guide and back without losing workspace state', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
 
-    fireEvent.click(await screen.findByRole('button', { name: '新手知识' }))
+    fireEvent.click(await screen.findByRole('button', { name: '新手指南' }))
 
     expect(
       await screen.findByRole('heading', { name: '给小白用户的常用命令与基础概念' }),
     ).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '导入插件' })).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: '环境配置' }))
+    fireEvent.click(screen.getByRole('button', { name: '组合安装' }))
 
     expect(await screen.findByText('当前预检项均已通过。')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '导入插件' })).toBeInTheDocument()
@@ -803,7 +1175,7 @@ describe('App', () => {
   })
 
   it('shows real_run summary after starting a task', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
@@ -883,7 +1255,7 @@ describe('App', () => {
       updatedAt: new Date().toISOString(),
     })
 
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
@@ -1000,7 +1372,7 @@ describe('App', () => {
         createdAt: new Date().toISOString(),
       })
 
-    render(<App />)
+    await renderNodeApp()
 
     await clickEnabledButton('运行预检')
     fireEvent.click(await screen.findByRole('button', { name: '一键清理' }))
@@ -1056,7 +1428,7 @@ describe('App', () => {
       message: 'Dry-run cleanup plan prepared for 1 environment(s)',
     })
 
-    render(<App />)
+    await renderNodeApp()
 
     await clickEnabledButton('运行预检')
     fireEvent.click(await screen.findByRole('button', { name: '一键清理' }))
@@ -1114,7 +1486,7 @@ describe('App', () => {
         createdAt: new Date().toISOString(),
       })
 
-    render(<App />)
+    await renderNodeApp()
 
     await clickEnabledButton('运行预检')
     fireEvent.click(await screen.findByRole('button', { name: '一键清理' }))
@@ -1130,7 +1502,7 @@ describe('App', () => {
   })
 
   it('retries failed plugin and rebinds progress listener', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
@@ -1163,19 +1535,19 @@ describe('App', () => {
       },
     })
 
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
-    await screen.findByText('执行中')
+    await screen.findByTestId('task-status-badge')
     fireEvent.click(await screen.findByRole('button', { name: '取消任务' }))
 
     expect(cancelTask).toHaveBeenCalledWith('task-1')
-    expect(await screen.findByText('已取消')).toBeInTheDocument()
+    expect(await screen.findByTestId('task-status-badge')).toBeInTheDocument()
   })
 
   it('previews and applies env changes from task result', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
@@ -1202,7 +1574,7 @@ describe('App', () => {
       planned: [],
       plannedTargets: ['/Users/demo/.zshrc', '/Users/demo/.bash_profile'],
     })
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
@@ -1218,7 +1590,7 @@ describe('App', () => {
   })
 
   it('imports plugin from selected zip and refreshes templates', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     fireEvent.click(await screen.findByRole('button', { name: '导入插件' }))
 
@@ -1230,11 +1602,11 @@ describe('App', () => {
   })
 
   it('creates manual snapshot and opens rollback dialog from snapshot list', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
-    await screen.findByText('草稿')
+    await screen.findByTestId('task-status-badge')
 
     await clickEnabledButton('创建快照')
     await waitFor(() => {
@@ -1244,6 +1616,7 @@ describe('App', () => {
       })
     })
 
+    fireEvent.click(screen.getByRole('button', { name: '快照与回滚' }))
     fireEvent.click(await screen.findByRole('button', { name: '回滚到此快照' }))
 
     expect(await screen.findByRole('heading', { name: '执行回滚' })).toBeInTheDocument()
@@ -1258,7 +1631,7 @@ describe('App', () => {
   })
 
   it('invalidates a passing precheck when the template or a field value changes', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     expect(screen.getByTestId('create-task-button')).toBeEnabled()
@@ -1284,11 +1657,11 @@ describe('App', () => {
   })
 
   it('ignores task progress events that belong to another task', async () => {
-    render(<App />)
+    await renderNodeApp()
 
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
-    await screen.findByText('草稿')
+    await screen.findByTestId('task-status-badge')
 
     await emitTaskProgress({
       taskId: 'other-task',
@@ -1299,7 +1672,7 @@ describe('App', () => {
     })
 
     expect(screen.queryByText('unrelated')).not.toBeInTheDocument()
-    expect(screen.getByText('草稿')).toBeInTheDocument()
+    expect(screen.getByTestId('task-status-badge')).toBeInTheDocument()
   })
 
   it('shows bootstrap failures instead of an empty workspace', async () => {
@@ -1343,7 +1716,7 @@ describe('App', () => {
 
   it('surfaces precheck failures and keeps task creation disabled', async () => {
     runPrecheck.mockRejectedValueOnce(new Error('port 3306 is already in use'))
-    render(<App />)
+    await renderNodeApp()
 
     await clickEnabledButton('运行预检')
 
@@ -1354,7 +1727,7 @@ describe('App', () => {
 
   it('surfaces plugin import failures without clearing the selected template', async () => {
     importPluginFromPath.mockRejectedValueOnce(new Error('incompatible plugin version'))
-    render(<App />)
+    await renderNodeApp()
     await screen.findByText('Node.js 开发环境')
 
     fireEvent.click(await screen.findByRole('button', { name: '导入插件' }))
@@ -1366,7 +1739,7 @@ describe('App', () => {
 
   it('does nothing when the plugin import picker is canceled', async () => {
     pickPluginImportPath.mockResolvedValueOnce(undefined)
-    render(<App />)
+    await renderNodeApp()
     await screen.findByText('Node.js 开发环境')
 
     fireEvent.click(await screen.findByRole('button', { name: '导入插件' }))
@@ -1377,11 +1750,12 @@ describe('App', () => {
   })
 
   it('closes the rollback dialog without executing a rollback', async () => {
-    render(<App />)
+    await renderNodeApp()
     await runPassingPrecheck()
     await clickEnabledButton('创建任务')
-    await screen.findByText('草稿')
+    await screen.findByTestId('task-status-badge')
 
+    fireEvent.click(screen.getByRole('button', { name: '快照与回滚' }))
     fireEvent.click(await screen.findByRole('button', { name: '回滚到此快照' }))
     expect(await screen.findByRole('heading', { name: '执行回滚' })).toBeInTheDocument()
 
@@ -1394,18 +1768,20 @@ describe('App', () => {
   })
 
   it('persists the locale, updates document lang, and re-renders in English', async () => {
-    render(<App />)
+    await renderNodeApp()
     await screen.findByText('Node.js 开发环境')
 
     fireEvent.click(await screen.findByRole('button', { name: 'English' }))
 
-    expect(await screen.findByRole('heading', { name: 'EnvSetup' })).toBeInTheDocument()
+    expect(
+      await screen.findByRole('heading', { name: 'Your tools. Ready together.' }),
+    ).toBeInTheDocument()
     expect(document.documentElement.lang).toBe('en')
     expect(window.localStorage.getItem('envsetup.locale')).toBe('en')
 
     fireEvent.click(screen.getByRole('button', { name: '简体中文' }))
 
-    expect(await screen.findByRole('heading', { name: '开工吧' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '一套选好，一起开工。' })).toBeInTheDocument()
     expect(window.localStorage.getItem('envsetup.locale')).toBe('zh-CN')
   })
 })

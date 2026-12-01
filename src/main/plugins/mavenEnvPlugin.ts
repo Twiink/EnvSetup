@@ -1,3 +1,4 @@
+import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * Maven 安装插件。
  *
@@ -510,9 +511,12 @@ const mavenEnvPlugin = {
 
         const downloadStartedAt = Date.now()
         const resolvedDownloads = await downloadArtifacts({
+          signal: input.signal,
+          onProgress: createDownloadReporter(input, 'maven-env'),
           downloads,
           cacheDir: params.downloadCacheDir,
         })
+        reportInstallationPhase(input, 'maven-env')
         logs.push(
           ...resolvedDownloads.map(
             (item) =>

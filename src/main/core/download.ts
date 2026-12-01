@@ -10,10 +10,11 @@
  */
 
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
-import type { DownloadArtifact, ErrorCode } from './contracts'
+import type { DownloadArtifact, ErrorCode, TaskProgressEvent } from './contracts'
 
 const OFFICIAL_DOWNLOAD_HOSTS: Record<DownloadArtifact['tool'], Set<string>> = {
   node: new Set(['nodejs.org']),
@@ -52,6 +53,8 @@ export type DownloadArtifactsOptions = {
   cacheDir: string
   fetchImpl?: typeof fetch
   retryCount?: number
+  signal?: AbortSignal
+  onProgress?: (progress: NonNullable<TaskProgressEvent['download']>) => void
 }
 
 const inFlightDownloads = new Map<string, Promise<DownloadResolvedArtifact>>()
@@ -185,6 +188,8 @@ async function fetchWithRetry(options: {
   url: string
   fetchImpl: typeof fetch
   retryCount: number
+  signal?: AbortSignal
+  headers?: Record<string, string>
 }): Promise<Response> {
   const maxAttempts = Math.max(1, options.retryCount + 1)
   let lastError: unknown
@@ -192,12 +197,19 @@ async function fetchWithRetry(options: {
   // 对网络抖动类错误做有限重试；命中非重试错误时立即返回。
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      const response = await options.fetchImpl(options.url)
-      if (!response.ok) {
+      options.signal?.throwIfAborted()
+      const response = await (options.signal || options.headers
+        ? options.fetchImpl(options.url, {
+            signal: options.signal,
+            ...(options.headers ? { headers: options.headers } : {}),
+          })
+        : options.fetchImpl(options.url))
+      if (!response.ok && !(response.status === 416 && options.headers?.Range)) {
         throw makeError('DOWNLOAD_FAILED', `Download failed (${response.status}): ${options.url}`)
       }
       return response
     } catch (error) {
+      options.signal?.throwIfAborted()
       lastError = error
       const code =
         typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
@@ -234,6 +246,7 @@ async function loadChecksumText(options: {
   cacheDir: string
   fetchImpl: typeof fetch
   retryCount: number
+  signal?: AbortSignal
 }): Promise<string> {
   if (!options.download.checksumUrl) {
     return ''
@@ -257,6 +270,7 @@ async function loadChecksumText(options: {
       url: options.download.checksumUrl!,
       fetchImpl: options.fetchImpl,
       retryCount: options.retryCount,
+      signal: options.signal,
     })
     const checksumText = await response.text()
     await mkdir(join(options.cacheDir, 'checksums'), { recursive: true })
@@ -284,7 +298,10 @@ async function downloadArtifact(options: {
   cacheFile: string
   fetchImpl: typeof fetch
   retryCount: number
+  signal?: AbortSignal
+  onProgress?: DownloadArtifactsOptions['onProgress']
 }): Promise<DownloadResolvedArtifact> {
+  options.signal?.throwIfAborted()
   try {
     const cacheStat = await stat(options.cacheFile)
     if (cacheStat.isFile()) {
@@ -295,7 +312,16 @@ async function downloadArtifact(options: {
         options.cacheDir,
         options.fetchImpl,
         options.retryCount,
+        options.signal,
       )
+      options.onProgress?.({
+        fileName: inferFileName(options.download),
+        receivedBytes: cacheStat.size,
+        totalBytes: cacheStat.size,
+        bytesPerSecond: 0,
+        cacheHit: true,
+        complete: true,
+      })
       return {
         artifact: options.download,
         localPath: options.cacheFile,
@@ -308,23 +334,123 @@ async function downloadArtifact(options: {
     }
   }
 
+  const partial = `${options.cacheFile}.part`
+  const metadata = `${partial}.json`
+  let offset = 0
+  let validator: string | undefined
+  try {
+    const saved = JSON.parse(await readFile(metadata, 'utf8')) as { validator?: string }
+    validator = saved.validator
+    if (validator) offset = (await stat(partial)).size
+  } catch {
+    /* A partial without a validator is restarted. */
+  }
   const response = await fetchDownloadPayload({
     download: options.download,
     fetchImpl: options.fetchImpl,
     retryCount: options.retryCount,
+    signal: options.signal,
+    headers: offset ? { Range: `bytes=${offset}-`, 'If-Range': validator! } : undefined,
   })
-  const bytes = Buffer.from(await response.arrayBuffer())
-  // 下载完成后先完整写入缓存，再由统一校验函数决定是否可用；
-  // 校验失败时外层会删除该文件，不会把半可信内容留给下一次安装。
-  await writeFile(options.cacheFile, bytes)
-
-  await verifyChecksumIfNeeded(
-    options.download,
-    options.cacheFile,
-    options.cacheDir,
-    options.fetchImpl,
-    options.retryCount,
-  )
+  if (response.status === 416) {
+    await response.body?.cancel()
+    await rm(partial, { force: true })
+    await rm(metadata, { force: true })
+    return downloadArtifact(options)
+  }
+  const range = response.headers.get('content-range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/)
+  if (response.status === 206 && (!range || Number(range[1]) !== offset)) {
+    await response.body?.cancel()
+    await rm(partial, { force: true })
+    await rm(metadata, { force: true })
+    throw makeError(
+      'DOWNLOAD_FAILED',
+      'Server returned an invalid resume range; retry the download.',
+    )
+  }
+  if (response.status !== 206) offset = 0
+  const length = Number(response.headers.get('content-length')) || undefined
+  const total = range ? Number(range[3]) : length
+  const started = Date.now()
+  let received = offset
+  let lastReported = 0
+  const report = (complete = false) => {
+    const now = Date.now()
+    if (!complete && lastReported && now - lastReported < 150) return
+    lastReported = now
+    options.onProgress?.({
+      fileName: inferFileName(options.download),
+      receivedBytes: received,
+      totalBytes: total,
+      bytesPerSecond: (received - offset) / Math.max((now - started) / 1000, 0.001),
+      complete,
+    })
+  }
+  const etag = response.headers.get('etag')
+  const nextValidator =
+    etag && !etag.startsWith('W/') ? etag : response.headers.get('last-modified')
+  if (offset && nextValidator && nextValidator !== validator) {
+    await response.body?.cancel()
+    await rm(partial, { force: true })
+    await rm(metadata, { force: true })
+    return downloadArtifact(options)
+  }
+  await writeFile(metadata, JSON.stringify({ validator: nextValidator ?? validator }), {
+    mode: 0o600,
+  })
+  const file = await open(partial, offset ? 'a' : 'w', 0o600)
+  report()
+  const reader = response.body?.getReader()
+  const cancelRead = () => {
+    void reader?.cancel().catch(() => undefined)
+  }
+  options.signal?.addEventListener('abort', cancelRead, { once: true })
+  try {
+    if (reader) {
+      while (true) {
+        options.signal?.throwIfAborted()
+        const { done, value } = await reader.read()
+        if (done) break
+        await file.writeFile(value)
+        received += value.byteLength
+        report()
+      }
+    } else {
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      await file.writeFile(bytes)
+      received += bytes.byteLength
+    }
+    options.signal?.throwIfAborted()
+  } catch (error) {
+    await reader?.cancel().catch(() => undefined)
+    throw error
+  } finally {
+    options.signal?.removeEventListener('abort', cancelRead)
+    reader?.releaseLock()
+    await file.close()
+  }
+  if (total !== undefined && received !== total)
+    throw makeError(
+      'DOWNLOAD_FAILED',
+      'Download interrupted before all bytes arrived; retry to resume.',
+    )
+  try {
+    await verifyChecksumIfNeeded(
+      options.download,
+      partial,
+      options.cacheDir,
+      options.fetchImpl,
+      options.retryCount,
+      options.signal,
+    )
+  } catch (error) {
+    await rm(partial, { force: true })
+    await rm(metadata, { force: true })
+    throw error
+  }
+  await rename(partial, options.cacheFile)
+  await rm(metadata, { force: true })
+  report(true)
 
   return {
     artifact: options.download,
@@ -343,12 +469,16 @@ async function fetchDownloadPayload(options: {
   download: DownloadArtifact
   fetchImpl: typeof fetch
   retryCount: number
+  signal?: AbortSignal
+  headers?: Record<string, string>
 }): Promise<Response> {
   // 第一步只请求规划器给出的 URL；内容类型不是 JSON 时它就是最终文件响应。
   const initialResponse = await fetchWithRetry({
     url: options.download.url,
     fetchImpl: options.fetchImpl,
     retryCount: options.retryCount,
+    signal: options.signal,
+    headers: options.headers,
   })
 
   const contentType = initialResponse.headers.get('content-type') ?? ''
@@ -379,6 +509,8 @@ async function fetchDownloadPayload(options: {
     url: resolvedUrl,
     fetchImpl: options.fetchImpl,
     retryCount: options.retryCount,
+    signal: options.signal,
+    headers: options.headers,
   })
 }
 
@@ -394,6 +526,7 @@ async function verifyChecksumIfNeeded(
   cacheDir: string,
   fetchImpl: typeof fetch,
   retryCount: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!download.checksumUrl || download.checksumAlgorithm !== 'sha256') {
     return
@@ -405,6 +538,7 @@ async function verifyChecksumIfNeeded(
     cacheDir,
     fetchImpl,
     retryCount,
+    signal,
   })
   const targetName = inferChecksumTargetName(download)
   const expectedHash = parseExpectedChecksum(checksumText, targetName)
@@ -416,9 +550,10 @@ async function verifyChecksumIfNeeded(
     )
   }
 
-  const fileContent = await readFile(localPath)
   // 对完整文件计算 sha256；不匹配的错误会触发外层删除缓存并重下一次。
-  const actualHash = createHash('sha256').update(fileContent).digest('hex')
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(localPath, { signal })) hash.update(chunk)
+  const actualHash = hash.digest('hex')
 
   if (actualHash !== expectedHash) {
     throw makeError(
@@ -483,6 +618,8 @@ export async function downloadArtifacts(
             cacheFile,
             fetchImpl,
             retryCount,
+            signal: options.signal,
+            onProgress: options.onProgress,
           })
         } catch (error) {
           if ((error as { code?: ErrorCode }).code === 'DOWNLOAD_CHECKSUM_FAILED') {
@@ -494,6 +631,8 @@ export async function downloadArtifacts(
               cacheFile,
               fetchImpl,
               retryCount,
+              signal: options.signal,
+              onProgress: options.onProgress,
             })
           }
           throw error

@@ -15,6 +15,22 @@ let taskProgressListener: ((event: TaskProgressEvent) => void) | undefined
 let taskProgressBridgeRegistered = false
 
 const api: EnvSetupApi = {
+  pauseTask: (id) => ipcRenderer.invoke('task:pause', id),
+  refreshTaskEnvironment: (id) => ipcRenderer.invoke('workbench:refresh', id),
+  listBundles: () => ipcRenderer.invoke('bundle:list'),
+  saveBundle: (bundle) => ipcRenderer.invoke('bundle:save', bundle),
+  deleteBundle: (id) => ipcRenderer.invoke('bundle:delete', id),
+  exportBundle: (id) => ipcRenderer.invoke('bundle:export', id),
+  importBundle: () => ipcRenderer.invoke('bundle:import'),
+  listInstallations: () => ipcRenderer.invoke('installation:list'),
+  activateInstallation: (target) => ipcRenderer.invoke('installation:activate', target),
+  upgradeInstallation: (target) => ipcRenderer.invoke('installation:upgrade', target),
+  uninstallInstallation: (target) => ipcRenderer.invoke('installation:uninstall', target),
+  listTasks: () => ipcRenderer.invoke('task:list'),
+  openInstalledPath: (payload) => ipcRenderer.invoke('workbench:open-path', payload),
+  openTerminal: (taskId) => ipcRenderer.invoke('workbench:terminal', taskId),
+  copyText: (text) => ipcRenderer.invoke('workbench:copy', text),
+  verifyInstalledTool: (payload) => ipcRenderer.invoke('workbench:verify', payload),
   getDatabaseStatus: (payload) => ipcRenderer.invoke('database:status', payload),
   controlDatabase: (payload) => ipcRenderer.invoke('database:control', payload),
   loadBootstrap: () => ipcRenderer.invoke('bootstrap:load'),
@@ -48,7 +64,8 @@ const api: EnvSetupApi = {
   suggestRollback: (payload) => ipcRenderer.invoke('rollback:suggest', payload),
   executeRollback: (payload) => ipcRenderer.invoke('rollback:execute', payload),
   // 增强预检
-  runEnhancedPrecheck: (pluginResults) => ipcRenderer.invoke('precheck:enhanced', pluginResults),
+  runEnhancedPrecheck: (pluginResults) =>
+    ipcRenderer.invoke('precheck:enhanced', { pluginResults }),
   // 日志
   writeLog: (entry) => ipcRenderer.invoke('log:write', entry),
   exportLogs: (format) => ipcRenderer.invoke('log:export', format),
