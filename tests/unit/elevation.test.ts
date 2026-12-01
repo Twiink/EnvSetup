@@ -48,6 +48,16 @@ describe('elevation', () => {
     ])
   })
 
+  it('passes an explicit maxBuffer through to the child process', async () => {
+    await executePlatformCommand('base64 < /tmp/large.pkg', 'darwin', {
+      elevated: true,
+      maxBuffer: 64 * 1024 * 1024,
+    })
+
+    const [, , maybeOptions] = execFileMock.mock.calls[0]
+    expect(maybeOptions).toMatchObject({ maxBuffer: 64 * 1024 * 1024 })
+  })
+
   it('detects permission-style errors', () => {
     expect(isPermissionError(Object.assign(new Error('blocked'), { code: 'EPERM' }))).toBe(true)
     expect(isPermissionError(new Error('Access is denied'))).toBe(true)

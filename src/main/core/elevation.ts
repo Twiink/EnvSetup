@@ -74,11 +74,18 @@ export function isPermissionError(error: unknown): boolean {
 export async function executePlatformCommand(
   command: string,
   platform: AppPlatform,
-  options: { elevated?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+  options: {
+    elevated?: boolean
+    timeoutMs?: number
+    signal?: AbortSignal
+    /** 子进程 stdout/stderr 缓冲上限；回传大文件内容时必须显式放宽。 */
+    maxBuffer?: number
+  } = {},
 ): Promise<{ stdout: string; stderr: string }> {
   const execOptions = {
     ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.maxBuffer ? { maxBuffer: options.maxBuffer } : {}),
   }
 
   if (platform === 'win32') {

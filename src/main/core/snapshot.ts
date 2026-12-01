@@ -393,7 +393,7 @@ export async function createSnapshot(options: {
           throw error
         }
         // 系统拥有的文件可能只能通过授权账号读取；内容进入对象存储后不再提权。
-        content = await readFileWithElevation(targetPath, currentPlatform)
+        content = await readFileWithElevation(targetPath, currentPlatform, targetStat.size)
       }
       const hash = await storeObject(objectsDir, content)
       files[targetPath] = { hash, mode: targetStat.mode, size: targetStat.size }
@@ -703,11 +703,20 @@ async function loadWindowsUserEnvironment(): Promise<{
 }
 
 /** 通过一次提权命令读取目标文件内容，用于普通权限无法访问的系统文件。 */
-async function readFileWithElevation(targetPath: string, platform: AppPlatform): Promise<Buffer> {
+async function readFileWithElevation(
+  targetPath: string,
+  platform: AppPlatform,
+  size: number,
+): Promise<Buffer> {
   const { stdout } = await executePlatformCommand(
     buildReadFileBase64Command(targetPath, platform),
     platform,
-    { elevated: true, timeoutMs: 60_000 },
+    {
+      elevated: true,
+      timeoutMs: 60_000,
+      // 内容经 base64 回传，体积约为原文件的 4/3；再留一倍余量，避免大安装包触发默认 1MB 上限。
+      maxBuffer: Math.ceil((size * 4 * 2) / 3) + 1024,
+    },
   )
 
   return Buffer.from(stdout.trim(), 'base64')
