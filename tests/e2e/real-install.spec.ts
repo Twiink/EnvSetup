@@ -66,6 +66,67 @@ async function configureTestPaths(page: Page, tool: string): Promise<void> {
   }
 }
 
+/**
+ * 打开组合安装视图并展开折叠的工具列表。
+ *
+ * 重设计后的首页只展示开发套装，单工具模板按钮位于 `details.more-tools` 内；
+ * 未选中任何工具时该区域默认折叠，需要先展开才能点击到目标模板。
+ */
+async function openBundleSetup(page: Page): Promise<void> {
+  await page.getByRole('button', { name: '组合安装', exact: true }).click()
+  await page.locator('.bundle-presets').waitFor({ timeout: 60_000 })
+  await page.locator('details.more-tools').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
+}
+
+/** 选中单个工具模板并确保其安装设置区域展开，便于填写隔离路径。 */
+async function selectToolTemplate(page: Page, templateName: string): Promise<void> {
+  await openBundleSetup(page)
+  await expect(page.getByRole('button', { name: templateName })).toBeVisible({ timeout: 15_000 })
+  await page.getByRole('button', { name: templateName }).click()
+  await page.locator('details.tool-settings').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
+}
+
+/** 展开“高级操作”区域，露出运行预检、创建任务与开始执行按钮。 */
+async function openAdvancedControls(page: Page): Promise<void> {
+  await page.locator('details.technical-details').evaluateAll((details) =>
+    details.forEach((element) => {
+      ;(element as HTMLDetailsElement).open = true
+    }),
+  )
+}
+
+/**
+ * 通过高级操作区执行“预检 -> 创建任务 -> 开始执行”并等待终态。
+ *
+ * 这是分步执行的旧路径，与首页“检查并开始安装”一键流程并存；
+ * 它不自动跳转视图，因此可以在同一页面继续断言任务状态。
+ */
+async function runPrecheckCreateAndStart(page: Page, timeout: number): Promise<void> {
+  await openAdvancedControls(page)
+  await page.getByRole('button', { name: '运行预检' }).click()
+  await expect(page.getByTestId('precheck-level-badge')).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId('precheck-level-badge')).toContainText(/通过|警告|阻塞/, {
+    timeout: 30_000,
+  })
+  await page.getByRole('button', { name: '创建任务' }).click()
+  await expect(page.getByTestId('task-status-badge')).toBeVisible({ timeout: 10_000 })
+  await expect(page.getByTestId('task-status-badge')).toContainText(/草稿|就绪|执行中/, {
+    timeout: 10_000,
+  })
+  await page.getByRole('button', { name: '开始执行' }).click()
+  await expect(page.getByTestId('task-status-badge')).toContainText(/成功|失败|部分成功|已取消/, {
+    timeout,
+  })
+}
+
 async function closeRealRunApp(app: ElectronApplication): Promise<void> {
   const root = appInstallRoots.get(app)
   try {
@@ -482,79 +543,42 @@ async function isScoopPackageInstalled(packageName: string): Promise<boolean> {
 }
 
 async function runNodeInstallFlow(page: Page, managerLabel: string) {
-  await expect(page.getByRole('button', { name: 'Node.js 开发环境' })).toBeVisible({
-    timeout: 15_000,
-  })
-  await page.getByRole('button', { name: 'Node.js 开发环境' }).click()
+  await selectToolTemplate(page, 'Node.js 开发环境')
   await page.locator('select[id="node.nodeManager"]').selectOption({ label: managerLabel })
   await page.locator('select[id="node.nodeVersion"]').selectOption({ index: 0 })
   await configureTestPaths(page, 'node')
-  await page.getByRole('button', { name: '运行预检' }).click()
-  await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
-  await page.getByRole('button', { name: '创建任务' }).click()
-  await expect(page.getByText(/草稿|就绪|执行中/).first()).toBeVisible({ timeout: 10_000 })
-  await page.getByRole('button', { name: '开始执行' }).click()
-  await expect(page.getByText(/成功|失败|部分成功|校验成功/).first()).toBeVisible({
-    timeout: 150_000,
-  })
+  await runPrecheckCreateAndStart(page, 150_000)
 }
 
 async function runJavaInstallFlow(page: Page, managerLabel: string) {
-  await expect(page.getByRole('button', { name: 'Java 开发环境' })).toBeVisible({ timeout: 15_000 })
-  await page.getByRole('button', { name: 'Java 开发环境' }).click()
+  await selectToolTemplate(page, 'Java 开发环境')
   await page.locator('select[id="java.javaManager"]').selectOption({ label: managerLabel })
   await page.locator('select[id="java.javaVersion"]').selectOption({ index: 0 })
   await configureTestPaths(page, 'java')
-  await page.getByRole('button', { name: '运行预检' }).click()
-  await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
-  await page.getByRole('button', { name: '创建任务' }).click()
-  await expect(page.getByText(/草稿|就绪|执行中/).first()).toBeVisible({ timeout: 10_000 })
-  await page.getByRole('button', { name: '开始执行' }).click()
-  await expect(page.getByText(/成功|失败|部分成功|校验成功/).first()).toBeVisible({
-    timeout: 300_000,
-  })
+  await runPrecheckCreateAndStart(page, 300_000)
 }
 
 async function runPythonInstallFlow(page: Page, managerLabel: string, timeout = 300_000) {
-  await expect(page.getByRole('button', { name: 'Python 开发环境' })).toBeVisible({
-    timeout: 15_000,
-  })
-  await page.getByRole('button', { name: 'Python 开发环境' }).click()
+  await selectToolTemplate(page, 'Python 开发环境')
   await page.locator('select[id="python.pythonManager"]').selectOption({ label: managerLabel })
   await page.locator('select[id="python.pythonVersion"]').selectOption({ index: 0 })
   await configureTestPaths(page, 'python')
-  await page.getByRole('button', { name: '运行预检' }).click()
-  await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
-  await page.getByRole('button', { name: '创建任务' }).click()
-  await expect(page.getByText(/草稿|就绪|执行中/).first()).toBeVisible({ timeout: 10_000 })
-  await page.getByRole('button', { name: '开始执行' }).click()
-  await expect(page.getByText(/成功|失败|部分成功|校验成功/).first()).toBeVisible({ timeout })
+  await runPrecheckCreateAndStart(page, timeout)
 }
 
 async function runGitInstallFlow(page: Page, managerLabel: string) {
-  await expect(page.getByRole('button', { name: 'Git 版本控制' })).toBeVisible({ timeout: 15_000 })
-  await page.getByRole('button', { name: 'Git 版本控制' }).click()
+  await selectToolTemplate(page, 'Git 版本控制')
   await page.locator('select[id="git.gitManager"]').selectOption({ label: managerLabel })
   const gitVersionSelect = page.locator('select[id="git.gitVersion"]')
   if (await gitVersionSelect.isVisible().catch(() => false)) {
     await gitVersionSelect.selectOption({ index: 0 })
   }
   await configureTestPaths(page, 'git')
-  await page.getByRole('button', { name: '运行预检' }).click()
-  await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
-  await page.getByRole('button', { name: '创建任务' }).click()
-  await expect(page.getByText(/草稿|就绪|执行中/).first()).toBeVisible({ timeout: 10_000 })
-  await page.getByRole('button', { name: '开始执行' }).click()
-  await expect(page.getByText(/成功|失败|部分成功|校验成功/).first()).toBeVisible({
-    timeout: 300_000,
-  })
+  await runPrecheckCreateAndStart(page, 300_000)
 }
 
 async function runMysqlInstallFlow(page: Page, managerLabel?: string) {
-  await expect(page.getByRole('button', { name: 'MySQL 数据库环境' })).toBeVisible({
-    timeout: 15_000,
-  })
-  await page.getByRole('button', { name: 'MySQL 数据库环境' }).click()
+  await selectToolTemplate(page, 'MySQL 数据库环境')
   if (managerLabel) {
     await page.locator('select[id="mysql.mysqlManager"]').selectOption({ label: managerLabel })
   }
@@ -563,21 +587,11 @@ async function runMysqlInstallFlow(page: Page, managerLabel?: string) {
     await mysqlVersionSelect.selectOption({ index: 0 })
   }
   await configureTestPaths(page, 'mysql')
-  await page.getByRole('button', { name: '运行预检' }).click()
-  await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
-  await page.getByRole('button', { name: '创建任务' }).click()
-  await expect(page.getByText(/草稿|就绪|执行中/).first()).toBeVisible({ timeout: 10_000 })
-  await page.getByRole('button', { name: '开始执行' }).click()
-  await expect(page.getByText(/成功|失败|部分成功|校验成功/).first()).toBeVisible({
-    timeout: 300_000,
-  })
+  await runPrecheckCreateAndStart(page, 300_000)
 }
 
 async function runRedisInstallFlow(page: Page, managerLabel?: string) {
-  await expect(page.getByRole('button', { name: 'Redis 缓存环境' })).toBeVisible({
-    timeout: 15_000,
-  })
-  await page.getByRole('button', { name: 'Redis 缓存环境' }).click()
+  await selectToolTemplate(page, 'Redis 缓存环境')
   if (managerLabel) {
     await page.locator('select[id="redis.redisManager"]').selectOption({ label: managerLabel })
   }
@@ -586,21 +600,11 @@ async function runRedisInstallFlow(page: Page, managerLabel?: string) {
     await redisVersionSelect.selectOption({ index: 0 })
   }
   await configureTestPaths(page, 'redis')
-  await page.getByRole('button', { name: '运行预检' }).click()
-  await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
-  await page.getByRole('button', { name: '创建任务' }).click()
-  await expect(page.getByText(/草稿|就绪|执行中/).first()).toBeVisible({ timeout: 10_000 })
-  await page.getByRole('button', { name: '开始执行' }).click()
-  await expect(page.getByText(/成功|失败|部分成功|校验成功/).first()).toBeVisible({
-    timeout: 300_000,
-  })
+  await runPrecheckCreateAndStart(page, 300_000)
 }
 
 async function runMavenInstallFlow(page: Page, managerLabel?: string, selectVersion = true) {
-  await expect(page.getByRole('button', { name: 'Maven 构建环境' })).toBeVisible({
-    timeout: 15_000,
-  })
-  await page.getByRole('button', { name: 'Maven 构建环境' }).click()
+  await selectToolTemplate(page, 'Maven 构建环境')
   if (managerLabel) {
     await page.locator('select[id="maven.mavenManager"]').selectOption({ label: managerLabel })
   }
@@ -609,14 +613,7 @@ async function runMavenInstallFlow(page: Page, managerLabel?: string, selectVers
     await versionSelect.selectOption({ index: 0 })
   }
   await configureTestPaths(page, 'maven')
-  await page.getByRole('button', { name: '运行预检' }).click()
-  await expect(page.getByText(/通过|警告|阻塞/).first()).toBeVisible({ timeout: 30_000 })
-  await page.getByRole('button', { name: '创建任务' }).click()
-  await expect(page.getByText(/草稿|就绪|执行中/).first()).toBeVisible({ timeout: 10_000 })
-  await page.getByRole('button', { name: '开始执行' }).click()
-  await expect(page.getByText(/成功|失败|部分成功|校验成功/).first()).toBeVisible({
-    timeout: 300_000,
-  })
+  await runPrecheckCreateAndStart(page, 300_000)
 }
 
 type RealRollbackCase = {
