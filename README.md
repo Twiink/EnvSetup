@@ -2,7 +2,7 @@
 
 macOS 与 Windows 上的开发环境配置桌面应用。内置 Node.js、Java、Python、Git、MySQL、Redis、Maven 七套模板，负责版本选择、下载安装、环境变量持久化、环境检测与清理，并用内容寻址快照支撑失败回滚。
 
-界面名称“开工吧”，包名与仓库名为 `EnvSetup`，当前版本 `0.2.4`。仅支持 macOS（x64 / arm64）与 Windows（x64）；Linux 不是受支持的安装平台，预检会直接阻断。
+界面名称“开工吧”，包名与仓库名为 `EnvSetup`，当前版本 `0.3.0`。仅支持 macOS（x64 / arm64）与 Windows（x64）；Linux 不是受支持的安装平台，预检会直接阻断。
 
 ## 能力概览
 
@@ -200,7 +200,7 @@ acme-env/
   "id": "acme-env",
   "name": { "zh-CN": "Acme 工具环境", "en": "Acme Environment" },
   "version": "0.1.0",
-  "mainAppVersion": "^0.2.4",
+  "mainAppVersion": "^0.3.0",
   "platforms": ["darwin", "win32"],
   "permissions": ["download", "write_path", "modify_env"],
   "parameters": {
