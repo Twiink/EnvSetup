@@ -18,7 +18,8 @@ import { createSnapshot, loadSnapshotMeta, updateSnapshotMeta } from '../../src/
 import { createTask, executeTask, loadTask, prepareTaskPluginRetry } from '../../src/main/core/task'
 
 const originalEnv = { ...process.env }
-const platform = process.platform === 'win32' ? 'win32' : 'darwin'
+const platform =
+  process.platform === 'linux' ? 'linux' : process.platform === 'win32' ? 'win32' : 'darwin'
 let tmpDir: string
 let tasksDir: string
 let snapshotsDir: string

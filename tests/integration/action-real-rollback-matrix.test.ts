@@ -40,6 +40,7 @@ const isRealRun = process.env.ENVSETUP_REAL_RUN === '1'
 const isCi = process.env.CI === 'true'
 const isMac = process.platform === 'darwin'
 const isWindows = process.platform === 'win32'
+const isLinux = process.platform === 'linux'
 const platform = process.platform as AppPlatform
 
 type RealRollbackTool = 'node' | 'java' | 'python' | 'git' | 'mysql' | 'redis' | 'maven'
@@ -69,7 +70,7 @@ function resolveMavenHomebrewFormula(): string {
 const nodeTestVersion = selectCiVersion('node', '20.20.1')
 const javaTestVersion = selectCiVersion('java', '21.0.6+7')
 const pythonTestVersion = selectCiVersion('python', '3.12.10')
-const gitTestVersion = selectCiVersion('git', isMac ? '2.33.0' : '2.49.1')
+const gitTestVersion = selectCiVersion('git', isMac ? '2.33.0' : isLinux ? '2.51.1' : '2.49.1')
 const mysqlTestVersion = selectCiVersion('mysql', '8.4.8')
 const redisTestVersion = selectCiVersion('redis', '7.4.7')
 const mavenTestVersion = selectCiVersion('maven', '3.9.11')
@@ -307,7 +308,7 @@ const allRealRollbackCases: RealRollbackCase[] = [
     pluginId: 'python-env',
     plugin: pythonEnvPlugin,
     templateId: 'python-template',
-    timeout: 300_000,
+    timeout: isLinux ? 900_000 : 300_000,
     buildParams: (installRootDir, cacheDir) => ({
       installRootDir,
       pythonManager: 'python',
@@ -354,7 +355,7 @@ const allRealRollbackCases: RealRollbackCase[] = [
     plugin: gitEnvPlugin,
     templateId: 'git-template',
     // macOS 需要挂载 DMG 并展开 pkg，与完整安装矩阵采用相同的时间预算。
-    timeout: isMac ? 900_000 : 300_000,
+    timeout: !isWindows ? 900_000 : 300_000,
     buildParams: (installRootDir, cacheDir) => ({
       installRootDir,
       gitManager: 'git',
@@ -403,6 +404,7 @@ const allRealRollbackCases: RealRollbackCase[] = [
       if (isWindows) {
         expect(await isScoopPackageInstalled('maven')).toBe(true)
       }
+      if (isLinux) expect(await inspectInstalledPackage('maven', { platform })).toBeDefined()
     },
     verifyRolledBackState: async () => {
       if (isMac) {
@@ -411,6 +413,7 @@ const allRealRollbackCases: RealRollbackCase[] = [
       if (isWindows) {
         expect(await isScoopPackageInstalled('maven')).toBe(false)
       }
+      if (isLinux) expect(await inspectInstalledPackage('maven', { platform })).toBeUndefined()
     },
   },
   {
@@ -444,7 +447,7 @@ const allRealRollbackCases: RealRollbackCase[] = [
       downloadCacheDir: cacheDir,
     }),
     verifyInstalledState: async (installRootDir) => {
-      if (isMac) {
+      if (!isWindows) {
         expect(await pathExists(join(installRootDir, 'redis', 'src', 'redis-server'))).toBe(true)
       }
       if (isWindows) {
@@ -588,6 +591,36 @@ const allRealRollbackCases: RealRollbackCase[] = [
       ]
     : []),
 ]
+
+if (isLinux) {
+  for (const tool of ['git', 'mysql', 'redis'] as const) {
+    const plugin = { git: gitEnvPlugin, mysql: mysqlEnvPlugin, redis: redisEnvPlugin }[tool]
+    allRealRollbackCases.push({
+      name: `${tool} apt`,
+      tool,
+      pluginId: `${tool}-env`,
+      plugin,
+      templateId: `${tool}-template`,
+      timeout: 600_000,
+      buildParams: (installRootDir, cacheDir) => ({
+        installRootDir,
+        [`${tool}Manager`]: 'package',
+        [`${tool}Version`]: {
+          git: gitTestVersion,
+          mysql: mysqlTestVersion,
+          redis: redisTestVersion,
+        }[tool],
+        downloadCacheDir: cacheDir,
+      }),
+      verifyInstalledState: async () => {
+        expect(await inspectInstalledPackage(tool, { platform })).toBeDefined()
+      },
+      verifyRolledBackState: async () => {
+        expect(await inspectInstalledPackage(tool, { platform })).toBeUndefined()
+      },
+    })
+  }
+}
 
 const realRollbackCases = allRealRollbackCases.filter(shouldRunCaseInCi)
 

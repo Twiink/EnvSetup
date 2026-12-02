@@ -65,6 +65,28 @@ afterEach(() => {
 })
 
 describe('installDatabaseService', () => {
+  it('locates the Linux apt MySQL server in sbin and its client in bin', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' })
+    vi.mocked(execFileAsync).mockResolvedValue({
+      stdout: 'ENVSETUP_PACKAGE\t8.0.43-0ubuntu0.22.04.1\t/usr\n',
+      stderr: '',
+    })
+    existingFiles = new Set(['/usr/sbin/mysqld', '/usr/bin/mysql'])
+    await installDatabaseService(
+      {
+        platform: 'linux',
+        mysqlManager: 'package',
+        installRootDir: '/usr',
+        dataDir: '/home/demo/mysql',
+        port: 13306,
+        autoStart: false,
+      },
+      'mysql',
+    )
+    expect(provisionDatabaseService).toHaveBeenCalledWith(
+      expect.objectContaining({ serverPath: '/usr/sbin/mysqld', clientPath: '/usr/bin/mysql' }),
+    )
+  })
   it('skips provisioning during dry-run or without a data directory', async () => {
     await expect(
       installDatabaseService(

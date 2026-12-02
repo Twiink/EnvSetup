@@ -65,6 +65,27 @@ function toBase64(value: string): string {
   return Buffer.from(value, 'utf8').toString('base64')
 }
 
+describe('Linux environment persistence', () => {
+  it('writes and removes only the selected plugin block in Linux shell profiles', async () => {
+    await writeFile(join(sandboxHome, '.bashrc'), '# existing user configuration\n')
+    const changes: EnvChange[] = [
+      { kind: 'env', key: 'JAVA_HOME', value: '/home/demo/jdk', scope: 'user', description: 'JDK' },
+    ]
+    const result = await applyEnvChanges({ changes, platform: 'linux', blockId: 'java-env' })
+    expect(result.executionMode).toBe('real_run')
+    for (const name of ['.bashrc', '.profile', '.zshrc']) {
+      expect(await readFile(join(sandboxHome, name), 'utf8')).toContain('JAVA_HOME')
+    }
+    await expect(readFile(join(sandboxHome, '.bash_profile'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+    await removeManagedEnvironment('java-env', changes, 'linux')
+    expect((await readFile(join(sandboxHome, '.bashrc'), 'utf8')).trimEnd()).toBe(
+      '# existing user configuration',
+    )
+  })
+})
+
 describe('previewEnvChanges', () => {
   it('counts env, path, and profile changes correctly', () => {
     const changes: EnvChange[] = [

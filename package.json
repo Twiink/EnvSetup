@@ -1,7 +1,9 @@
 {
   "name": "envsetup",
   "version": "0.3.0",
+  "description": "Desktop developer environment setup and management.",
   "private": true,
+  "homepage": "https://github.com/Twiink/EnvSetup",
   "type": "module",
   "main": "out/main/index.js",
   "scripts": {
@@ -21,7 +23,7 @@
     "test:e2e": "npm run build && playwright test",
     "test:e2e:dev": "npm run build && playwright test tests/e2e/app.spec.ts tests/e2e/bundle.spec.ts",
     "test:e2e:real": "npm run build && playwright test tests/e2e/real-install.spec.ts",
-    "test:e2e:packaged": "playwright test tests/e2e/real-install.spec.ts"
+    "test:e2e:packaged": "playwright test tests/e2e/packaged.spec.ts tests/e2e/real-install.spec.ts"
   },
   "dependencies": {
     "react": "^19.1.1",

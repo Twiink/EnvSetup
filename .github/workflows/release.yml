@@ -121,6 +121,62 @@ jobs:
             tool: maven
             tool_version: 3.9.10
             version_id: 3-9-10
+          - os: ubuntu-22.04
+            tool: node
+            tool_version: 24.13.1
+            version_id: 24-13-1
+          - os: ubuntu-22.04
+            tool: node
+            tool_version: 22.22.1
+            version_id: 22-22-1
+          - os: ubuntu-22.04
+            tool: java
+            tool_version: 21.0.6+7
+            version_id: 21-0-6-7
+          - os: ubuntu-22.04
+            tool: java
+            tool_version: 17.0.14+7
+            version_id: 17-0-14-7
+          - os: ubuntu-22.04
+            tool: python
+            tool_version: 3.13.5
+            version_id: 3-13-5
+          - os: ubuntu-22.04
+            tool: python
+            tool_version: 3.12.10
+            version_id: 3-12-10
+          - os: ubuntu-22.04
+            tool: git
+            tool_version: 2.51.1
+            version_id: 2-51-1
+          - os: ubuntu-22.04
+            tool: git
+            tool_version: 2.50.1
+            version_id: 2-50-1
+          - os: ubuntu-22.04
+            tool: mysql
+            tool_version: 8.4.8
+            version_id: 8-4-8
+          - os: ubuntu-22.04
+            tool: mysql
+            tool_version: 8.4.7
+            version_id: 8-4-7
+          - os: ubuntu-22.04
+            tool: redis
+            tool_version: 7.4.7
+            version_id: 7-4-7
+          - os: ubuntu-22.04
+            tool: redis
+            tool_version: 7.4.6
+            version_id: 7-4-6
+          - os: ubuntu-22.04
+            tool: maven
+            tool_version: 3.9.11
+            version_id: 3-9-11
+          - os: ubuntu-22.04
+            tool: maven
+            tool_version: 3.9.10
+            version_id: 3-9-10
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
@@ -128,6 +184,10 @@ jobs:
       ENVSETUP_EXTRACTED_CACHE_DIR: ${{ github.workspace }}/.envsetup-cache/extracted/${{ matrix.os }}-${{ matrix.tool }}-${{ matrix.version_id }}
     steps:
       - uses: actions/checkout@v6
+
+      - name: Prepare Linux dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/prepare-linux
 
       - uses: actions/setup-node@v6
         with:
@@ -169,6 +229,12 @@ jobs:
           PYTHON_TEST_VERSION: ${{ matrix.tool_version }}
         run: ./.github/scripts/prepare-native-python.ps1 -Version $env:PYTHON_TEST_VERSION
 
+      - name: Prepare Linux package baseline
+        if: runner.os == 'Linux'
+        env:
+          ENVSETUP_CI_TOOL: ${{ matrix.tool }}
+        run: bash .github/scripts/prepare-linux-packages.sh
+
       - name: Run real integration matrix
         env:
           ENVSETUP_REAL_RUN: '1'
@@ -176,13 +242,16 @@ jobs:
           ENVSETUP_CI_VERSION: ${{ matrix.tool_version }}
         run: npm run test:integration:real -- --reporter=verbose
         timeout-minutes: 80
+      - name: Restore Git on Linux
+        if: always() && runner.os == 'Linux'
+        run: sudo apt-get install --yes git
 
   build:
     needs: real-install
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, ubuntu-22.04]
 
     runs-on: ${{ matrix.os }}
     env:
@@ -192,6 +261,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+
+      - name: Prepare Linux dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/prepare-linux
 
       - uses: actions/setup-node@v6
         with:
@@ -222,15 +295,48 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
+      - name: Run desktop E2E on Linux
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum npm run test:e2e:dev
+
+      - name: Run desktop E2E on macOS and Windows
+        if: runner.os != 'Linux'
+        run: npm run test:e2e:dev
+
       - name: Build unpacked packaged app
         run: npm run pack
 
+      - name: Prepare Linux package baseline for packaged E2E
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/prepare-linux-packages.sh
+
+      - name: Run packaged E2E on Linux
+        if: runner.os == 'Linux'
+        env:
+          ENVSETUP_REAL_RUN: '1'
+          ENVSETUP_PACKAGED_RUN: '1'
+        run: xvfb-run --auto-servernum npm run test:e2e:packaged
+        timeout-minutes: 120
+
       - name: Run E2E real install + rollback against packaged app
+        if: runner.os != 'Linux'
         env:
           ENVSETUP_REAL_RUN: '1'
           ENVSETUP_PACKAGED_RUN: '1'
         run: npm run test:e2e:packaged
         timeout-minutes: 45
+
+      - name: Restore Git on Linux
+        if: always() && runner.os == 'Linux'
+        run: sudo apt-get install --yes git
+
+      - name: Upload Playwright diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-test-results-${{ matrix.os }}
+          path: test-results/
+          retention-days: 7
 
       - name: Build and package (without publish)
         run: npx electron-builder --publish never
@@ -245,8 +351,10 @@ jobs:
             dist/*.dmg
             dist/*.zip
             dist/*.exe
+            dist/*.AppImage
+            dist/*.deb
             dist/*.blockmap
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   publish:
     needs: build

@@ -1,3 +1,4 @@
+import { currentAppPlatform } from './contracts'
 /**
  * 拉取并规范化当前平台可安装的 Git 版本列表。
  */
@@ -9,6 +10,7 @@ const GIT_FOR_WINDOWS_RELEASES_URL =
 export const DEFAULT_GIT_WINDOWS_VERSIONS = ['2.51.1', '2.50.1'] as const
 /** macOS 直装依赖历史归档，仅暴露已验证且与归档文件名匹配的版本。 */
 export const DEFAULT_GIT_MACOS_VERSIONS = ['2.33.0', '2.32.0'] as const
+export const DEFAULT_GIT_LINUX_VERSIONS = ['2.51.1', '2.50.1'] as const
 
 /** GitHub Releases 响应中本模块实际读取的字段。 */
 type GitReleasePayload = {
@@ -17,12 +19,12 @@ type GitReleasePayload = {
   tag_name?: unknown
 }
 
-/** 应用支持获取 Git 版本的两个平台。 */
-type GitPlatform = 'darwin' | 'win32'
+/** 应用支持获取 Git 版本的平台。 */
+type GitPlatform = 'darwin' | 'win32' | 'linux'
 
-/** 把当前进程平台收敛为支持列表，非 Windows 一律按 macOS 分支处理。 */
+/** 获取当前宿主对应的应用平台。 */
 function currentPlatform(): GitPlatform {
-  return process.platform === 'win32' ? 'win32' : 'darwin'
+  return currentAppPlatform()
 }
 
 /** 判断字符串是否为严格的三段式 `x.y.z`。 */
@@ -117,6 +119,7 @@ export async function listGitVersions(
   platform: GitPlatform = currentPlatform(),
   fetchImpl: typeof fetch = fetch,
 ): Promise<string[]> {
+  if (platform === 'linux') return [...DEFAULT_GIT_LINUX_VERSIONS]
   if (platform === 'darwin') {
     // macOS 直装仍依赖 git-osx-installer 的官方历史包，这里只暴露经过验证的两个稳定版本。
     return [...DEFAULT_GIT_MACOS_VERSIONS]

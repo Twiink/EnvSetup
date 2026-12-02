@@ -5,7 +5,7 @@
     "en": "MySQL Database Environment"
   },
   "version": "0.1.0",
-  "platforms": ["darwin", "win32"],
+  "platforms": ["darwin", "win32", "linux"],
   "description": {
     "zh-CN": "支持 MySQL 官方归档直装，或通过平台包管理器安装：macOS 使用 Homebrew，Windows 使用 Scoop。",
     "en": "Install MySQL from the official archive directly, or use the platform package manager: Homebrew on macOS and Scoop on Windows."

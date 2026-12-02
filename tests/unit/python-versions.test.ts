@@ -86,5 +86,24 @@ describe('pythonVersions', () => {
       expect(result).not.toContain('3.12.12')
       expect(result).toContain('3.12.10')
     })
+
+    it('checks source archives rather than macOS installers on Linux', async () => {
+      const originalPlatform = process.platform
+      Object.defineProperty(process, 'platform', { value: 'linux' })
+      try {
+        const fakeFetch = vi.fn(async (_url: string, options?: RequestInit) =>
+          options?.method === 'HEAD'
+            ? { ok: true }
+            : { ok: true, json: async () => [{ cycle: '3.12', latest: '3.12.12', eol: false }] },
+        )
+        const versions = await listPythonVersions(fakeFetch as unknown as typeof fetch)
+        expect(versions).toContain('3.12.12')
+        const requests = fakeFetch.mock.calls.filter(([, options]) => options?.method === 'HEAD')
+        expect(requests.length).toBeGreaterThan(0)
+        expect(requests.every(([url]) => /\/Python-\d+\.\d+\.\d+\.tgz$/.test(url))).toBe(true)
+      } finally {
+        Object.defineProperty(process, 'platform', { value: originalPlatform })
+      }
+    })
   })
 })

@@ -112,6 +112,29 @@ export async function inspectRuntimeRequirements(
           )
       }
     }
+  } else if (platform === 'linux') {
+    for (const command of ['sh', 'bash', 'tar', 'curl', 'unzip', 'xz']) {
+      await requireCommand(command, 'Linux 安装依赖 / Linux installation requires')
+    }
+    const sourceTools = [
+      has('git') && values['git.gitManager'] === 'git',
+      has('redis') && values['redis.redisManager'] === 'redis',
+      has('python') && values['python.pythonManager'] === 'python',
+    ]
+    if (sourceTools.some(Boolean)) {
+      await requireCommand('make', '源码编译依赖 / Source builds require')
+      await requireCommand('cc', '源码编译依赖 / Source builds require')
+    }
+    if (
+      Object.entries(values).some(([key, value]) => key.endsWith('Manager') && value === 'package')
+    ) {
+      await requireCommand(
+        'apt-get',
+        '包管理器安装需要 Debian/Ubuntu / Package installation requires Debian/Ubuntu',
+      )
+      await requireCommand('dpkg-query', '包基线检测需要 / Package baseline detection requires')
+      elevationRequired = true
+    }
   } else {
     // Windows 的安装脚本和权限检查全部依赖 PowerShell。
     await requireCommand('powershell', '需要 Windows PowerShell / Windows PowerShell is required')

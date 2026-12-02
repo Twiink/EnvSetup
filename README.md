@@ -1,8 +1,8 @@
 # 开工吧（EnvSetup）
 
-macOS 与 Windows 上的开发环境配置桌面应用。内置 Node.js、Java、Python、Git、MySQL、Redis、Maven 七套模板，负责版本选择、下载安装、环境变量持久化、环境检测与清理，并用内容寻址快照支撑失败回滚。
+macOS、Windows 与 Linux 上的开发环境配置桌面应用。内置 Node.js、Java、Python、Git、MySQL、Redis、Maven 七套模板，负责版本选择、下载安装、环境变量持久化、环境检测与清理，并用内容寻址快照支撑失败回滚。
 
-界面名称“开工吧”，包名与仓库名为 `EnvSetup`，当前版本 `0.3.0`。仅支持 macOS（x64 / arm64）与 Windows（x64）；Linux 不是受支持的安装平台，预检会直接阻断。
+界面名称“开工吧”，包名与仓库名为 `EnvSetup`，当前版本 `0.3.0`。支持 macOS（x64 / arm64）、Windows（x64）与 Linux（x64）。Linux 首批构建与真实安装 CI 使用 Ubuntu 22.04；Linux arm64 会在预检阶段阻断。
 
 ## 能力概览
 
@@ -41,7 +41,43 @@ ENVSETUP_REAL_RUN=1 npm run dev   # 强制 real-run
 ENVSETUP_REAL_RUN=0 npm run dev   # 显式 dry-run
 ```
 
-`npm run dist` 产出 DMG / ZIP（macOS）与 NSIS / Portable（Windows），版本号、平台和架构都会写进产物名。
+`npm run dist` 产出 DMG / ZIP（macOS）、NSIS / Portable（Windows）与 AppImage / DEB（Linux x64），版本号、平台和架构都会写进产物名。
+
+Linux AppImage 添加可执行权限后运行；DEB 通过发行版的安装器或 `sudo apt install ./EnvSetup-<version>-linux-x64.deb` 安装。包格式安装的是桌面应用，工具安装方式和数据库数据目录在应用内分别选择。
+
+### Linux 安装方式与依赖
+
+| 工具    | Linux 直接安装                          | Linux 管理器安装                                         |
+| ------- | --------------------------------------- | -------------------------------------------------------- |
+| Node.js | nodejs.org Linux 归档，含 SHA-256 校验  | nvm                                                      |
+| Java    | Temurin Linux JDK，按选定版本下载       | SDKMAN                                                   |
+| Python  | python.org CPython 源码，编译到用户目录 | Miniconda Linux 安装器                                   |
+| Git     | kernel.org 上游源码，编译到用户目录     | apt                                                      |
+| MySQL   | MySQL Linux glibc 2.28 归档             | Ubuntu `mysql-server-core-8.0` / `mysql-client-core-8.0` |
+| Redis   | 上游源码编译                            | apt `redis-server`                                       |
+| Maven   | Apache 官方归档                         | apt `maven`                                              |
+
+apt 流使用发行版仓库版本，界面隐藏不生效的补丁版本字段。MySQL core 包提供二进制，由应用以当前用户、独立数据目录启动实例；已有包会记录基线，任务回滚保留安装前就存在的包。其他发行版可使用对应的官方归档或源码安装流；apt 流需要相应仓库提供所列包。
+
+普通安装需要 `bash`、`sh`、`curl`、`tar`、`unzip`、`xz`。Git / Redis / Python 源码安装还需要编译器与开发库，Ubuntu 可准备：
+
+```bash
+sudo apt install build-essential pkg-config curl unzip xz-utils gettext \
+  libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev \
+  libffi-dev liblzma-dev libgdbm-dev libncurses-dev uuid-dev tk-dev \
+  libcurl4-openssl-dev libexpat1-dev libaio1 libnuma1
+```
+
+Node、Java、Python 等直装目录位于 `~/.local/share` 的工具子目录，nvm / SDKMAN / Conda 分别使用 `~/.nvm`、`~/.sdkman`、`~/miniconda3`；数据库数据默认使用 `$XDG_DATA_HOME` 或 `~/.local/share` 下的 `MySQL` / `Redis`。环境变量写入 `~/.bashrc`、`~/.profile`、`~/.zshrc` 的插件托管块。提权通过桌面 `pkexec` 授权，数据库登录自启使用用户级 systemd。
+
+### CI 与测试
+
+- `Checks` 在 Ubuntu 22.04、macOS、Windows 执行单元/集成测试、类型检查、lint、桌面 E2E 和打包应用启动测试；Ubuntu 同时生成 AppImage / DEB 作为 Actions 产物。
+- `E2E Real Install` 与标签发布流程增加 Ubuntu 的七工具双版本矩阵，验证真实安装、环境清理、重装与回滚；包管理器安装按发行版版本断言。
+- 打包 E2E 强制使用打包后的可执行文件并检查 `app.isPackaged`，Linux 通过 Xvfb 提供显示器。新增测试覆盖 Linux 下载源、路径、shell 配置、平台/架构预检、apt 基线与 systemd 自启。
+- 推送 `v*` 标签后，发布流程等待安装和打包 E2E 完成，再将三个平台的包上传到 GitHub Releases。
+
+本次 Linux 适配的构建、真实安装和测试仅安排在 CI 执行；本机只做静态校验，运行结果以对应 Actions 记录为准。
 
 ## 使用流程
 

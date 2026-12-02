@@ -1,13 +1,14 @@
+import { currentAppPlatform } from './contracts'
 /**
  * 返回当前平台可用的 Redis 版本列表。
  */
 
-/** 应用支持获取 Redis/Memurai 版本的两个平台。 */
-type RedisPlatform = 'darwin' | 'win32'
+/** 应用支持获取 Redis/Memurai 版本的平台。 */
+type RedisPlatform = 'darwin' | 'win32' | 'linux'
 
-/** 把当前进程平台收敛为支持列表，非 Windows 一律按 macOS 分支处理。 */
+/** 获取当前宿主对应的应用平台。 */
 function currentPlatform(): RedisPlatform {
-  return process.platform === 'win32' ? 'win32' : 'darwin'
+  return currentAppPlatform()
 }
 
 /** macOS 使用 Redis 官方源码构建，列表来自已验证的稳定补丁版本。 */

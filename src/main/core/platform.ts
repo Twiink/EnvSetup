@@ -44,6 +44,14 @@ export type NodeInstallPaths = {
 
 /** macOS 使用 zsh/bash 双 profile；Windows 使用 PowerShell 用户环境变量。 */
 export function buildPlatformStrategy(platform: AppPlatform): PlatformStrategy {
+  if (platform === 'linux') {
+    return {
+      platform,
+      shellTargets: ['bash', 'zsh'],
+      profileTargets: ['~/.bashrc', '~/.profile', '~/.zshrc'],
+      pathSeparator: ':',
+    }
+  }
   if (platform === 'darwin') {
     return {
       platform,
@@ -185,7 +193,7 @@ export function buildNodeEnvChanges(input: NodePluginParams): EnvChange[] {
     })
   }
 
-  if (input.platform === 'darwin' && input.nodeManager === 'nvm') {
+  if (input.platform !== 'win32' && input.nodeManager === 'nvm') {
     // macOS nvm 通过 shell 初始化脚本进入新的终端会话，不能只写进程级 env。
     envChanges.push(
       {
@@ -304,6 +312,18 @@ export function buildGitEnvChanges(input: GitPluginParams): EnvChange[] {
     ]
   }
 
+  if (input.platform === 'linux') {
+    return [
+      {
+        kind: 'path',
+        key: 'PATH',
+        value: '/usr/bin',
+        scope: 'user',
+        description: 'Expose the system Git package.',
+      },
+    ]
+  }
+
   if (input.gitManager === 'homebrew') {
     return [
       {
@@ -395,7 +415,7 @@ export function buildJavaEnvChanges(input: JavaPluginParams): EnvChange[] {
   }
 
   if (input.javaManager === 'sdkman') {
-    if (input.platform === 'darwin') {
+    if (input.platform !== 'win32') {
       envChanges.push(
         {
           kind: 'env',
@@ -478,7 +498,10 @@ export function resolvePythonInstallPaths(input: PythonPluginParams): PythonInst
   const standalonePythonDir =
     input.platform === 'darwin'
       ? `/Library/Frameworks/Python.framework/Versions/${series.join('.')}`
-      : pathApi.join(input.installRootDir, `Python${series.join('')}`)
+      : pathApi.join(
+          input.installRootDir,
+          input.platform === 'linux' ? `python-${input.pythonVersion}` : `Python${series.join('')}`,
+        )
   const condaDir = pathApi.normalize(input.installRootDir)
   const condaEnvName = input.condaEnvName ?? 'base'
 
@@ -523,7 +546,7 @@ export function buildPythonEnvChanges(input: PythonPluginParams): EnvChange[] {
   }
 
   if (input.pythonManager === 'conda') {
-    if (input.platform === 'darwin') {
+    if (input.platform !== 'win32') {
       envChanges.push(
         ...strategy.profileTargets.map(
           (target): EnvChange => ({
@@ -623,12 +646,19 @@ export function buildMysqlEnvChanges(input: MysqlPluginParams): EnvChange[] {
     {
       kind: 'path',
       key: 'PATH',
-      value: input.platform === 'darwin' ? installPaths.homebrewDir : installPaths.scoopDir,
+      value:
+        input.platform === 'linux'
+          ? '/usr/bin'
+          : input.platform === 'darwin'
+            ? installPaths.homebrewDir
+            : installPaths.scoopDir,
       scope: 'user',
       description:
-        input.platform === 'darwin'
-          ? 'Expose the Homebrew bin directory for MySQL in PATH.'
-          : 'Expose the Scoop shims directory for MySQL in PATH.',
+        input.platform === 'linux'
+          ? 'Expose the system MySQL package.'
+          : input.platform === 'darwin'
+            ? 'Expose the Homebrew bin directory for MySQL in PATH.'
+            : 'Expose the Scoop shims directory for MySQL in PATH.',
     },
   ]
 }
@@ -689,12 +719,19 @@ export function buildRedisEnvChanges(input: RedisPluginParams): EnvChange[] {
     {
       kind: 'path',
       key: 'PATH',
-      value: input.platform === 'darwin' ? installPaths.homebrewDir : installPaths.scoopDir,
+      value:
+        input.platform === 'linux'
+          ? '/usr/bin'
+          : input.platform === 'darwin'
+            ? installPaths.homebrewDir
+            : installPaths.scoopDir,
       scope: 'user',
       description:
-        input.platform === 'darwin'
-          ? 'Expose the Homebrew bin directory for Redis in PATH.'
-          : 'Expose the Scoop shims directory for Redis in PATH.',
+        input.platform === 'linux'
+          ? 'Expose the system Redis package.'
+          : input.platform === 'darwin'
+            ? 'Expose the Homebrew bin directory for Redis in PATH.'
+            : 'Expose the Scoop shims directory for Redis in PATH.',
     },
   ]
 }
@@ -740,12 +777,19 @@ export function buildMavenEnvChanges(input: MavenPluginParams): EnvChange[] {
       {
         kind: 'path',
         key: 'PATH',
-        value: input.platform === 'darwin' ? installPaths.homebrewDir : installPaths.scoopDir,
+        value:
+          input.platform === 'linux'
+            ? '/usr/share/maven/bin'
+            : input.platform === 'darwin'
+              ? installPaths.homebrewDir
+              : installPaths.scoopDir,
         scope: 'user',
         description:
-          input.platform === 'darwin'
-            ? 'Expose the Homebrew bin directory for Maven in PATH.'
-            : 'Expose the Scoop shims directory for Maven in PATH.',
+          input.platform === 'linux'
+            ? 'Expose the system Maven package.'
+            : input.platform === 'darwin'
+              ? 'Expose the Homebrew bin directory for Maven in PATH.'
+              : 'Expose the Scoop shims directory for Maven in PATH.',
       },
     ]
   }

@@ -1,3 +1,4 @@
+import { currentAppPlatform } from './contracts'
 /**
  * 已安装开发环境的检测、清理计划生成与执行。
  *
@@ -52,6 +53,7 @@ import {
 } from './databaseService'
 import { nativePythonCleanup } from './nativePython'
 import { mapTemplateValuesToPluginParams } from './template'
+import { linuxPackageCommand, type LinuxPackageTool } from './linuxPackages'
 
 export { isCleanupAllowedPath, isProtectedSystemPath } from './protectedPaths'
 
@@ -694,7 +696,7 @@ async function runCleanupCommands(
   commands: string[],
 ): Promise<Array<{ path: string; error: string }>> {
   const errors: Array<{ path: string; error: string }> = []
-  const platform = (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin'
+  const platform = currentAppPlatform()
 
   for (const [index, command] of commands.entries()) {
     try {
@@ -760,6 +762,18 @@ async function buildCleanupPlan(detection: DetectedEnvironment): Promise<Cleanup
     profileSubstrings: uniqueStrings(profileSubstrings),
     condaInitRoots: uniqueStrings(condaInitRoots),
   })
+
+  if (process.platform === 'linux' && detection.source === 'apt') {
+    if (!['git', 'mysql', 'redis', 'maven'].includes(detection.tool))
+      throw new Error('Unsupported apt cleanup target.')
+    // 系统包由 apt 维护；禁止快照或手工删除共享 /usr 根目录。
+    addCommands(linuxPackageCommand(detection.tool as LinuxPackageTool, 'uninstall'))
+    if (detection.serviceDataDir) {
+      addTrackedPaths(detection.serviceDataDir)
+      addRemovePaths(detection.serviceDataDir)
+    }
+    return buildPlan()
+  }
 
   addTrackedPaths(resolvedCleanupPath)
   if (detection.serviceDataDir) {
@@ -1356,8 +1370,8 @@ function canCleanupDetection(cleanupPath?: string, cleanupEnvKey?: string): bool
 /** 生成稳定检测 ID；渲染层用它关联清理结果与确认对话框。 */
 function buildDetection(input: Omit<DetectedEnvironment, 'id'>): DetectedEnvironment {
   return {
-    id: `${input.tool}:${input.kind}:${input.source}:${input.path}`,
     ...input,
+    id: `${input.tool}:${input.kind}:${input.source}:${input.path}`,
   }
 }
 
@@ -1942,11 +1956,7 @@ export async function detectTemplateEnvironments(
     // 把模板字段映射为插件参数，并通过安装路径解析器得到“本次会使用的”根目录，
     // 使“已存在环境”检测能识别模板自定义安装目录。
     const params = mapTemplateValuesToPluginParams(pluginId, values)
-    const installPath = collectPluginInstallPaths(
-      pluginId,
-      params,
-      process.platform === 'win32' ? 'win32' : 'darwin',
-    )[0]
+    const installPath = collectPluginInstallPaths(pluginId, params, currentAppPlatform())[0]
     return { ...params, installRootDir: installPath ?? null }
   }
 
@@ -1991,6 +2001,31 @@ export async function detectTemplateEnvironments(
       return []
     }),
   )
+
+  if (process.platform === 'linux') {
+    const binaries: Partial<Record<EnvironmentTool, string[]>> = {
+      git: ['/usr/bin/git'],
+      mysql: ['/usr/bin/mysql'],
+      redis: ['/usr/bin/redis-server', '/usr/bin/redis-cli'],
+      maven: ['/usr/bin/mvn', '/usr/share/maven/bin/mvn'],
+    }
+    for (const group of detections)
+      for (let index = 0; index < group.length; index++) {
+        const detection = group[index]
+        if (
+          values[`${detection.tool}.${detection.tool}Manager`] === 'package' &&
+          detection.kind === 'runtime_executable' &&
+          binaries[detection.tool]?.includes(detection.path)
+        ) {
+          group[index] = buildDetection({
+            ...detection,
+            source: 'apt',
+            cleanupSupported: true,
+            cleanupPath: detection.path,
+          })
+        }
+      }
+  }
 
   for (const tool of ['mysql', 'redis'] as const) {
     // 数据库数据目录中的服务状态会提供真实 server/client 路径；
@@ -2093,7 +2128,7 @@ export async function cleanupDetectedEnvironment(
   const commandErrors = await runCleanupCommands(plan.commands)
   const removedPaths: string[] = []
   const removalErrors: Array<{ path: string; error: string }> = []
-  const platform = (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin'
+  const platform = currentAppPlatform()
 
   for (const removePath of plan.removePaths) {
     // 记录清理前是否存在，避免把“本来不存在”报告为已删除。
@@ -2133,7 +2168,7 @@ export async function cleanupDetectedEnvironment(
     // 当前会话也不会继续误用待清理的路径。
     await clearPersistedEnvKey({
       key: envKey,
-      platform: (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin',
+      platform: currentAppPlatform(),
     })
     delete process.env[envKey]
   }

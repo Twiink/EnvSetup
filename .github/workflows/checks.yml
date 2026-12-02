@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -22,4 +26,43 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
-      - run: npm run build
+      - name: Prepare Linux dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/prepare-linux
+      - run: npx playwright install --with-deps chromium
+      - name: Run desktop E2E on Linux
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum npm run test:e2e:dev
+      - name: Run desktop E2E on macOS and Windows
+        if: runner.os != 'Linux'
+        run: npm run test:e2e:dev
+      - run: npm run pack
+      - name: Run packaged smoke on Linux
+        if: runner.os == 'Linux'
+        env:
+          ENVSETUP_PACKAGED_RUN: '1'
+        run: xvfb-run --auto-servernum npx playwright test tests/e2e/packaged.spec.ts
+      - name: Run packaged smoke on macOS and Windows
+        if: runner.os != 'Linux'
+        env:
+          ENVSETUP_PACKAGED_RUN: '1'
+        run: npx playwright test tests/e2e/packaged.spec.ts
+      - name: Build Linux distributables
+        if: runner.os == 'Linux'
+        run: npx electron-builder --linux --publish never
+      - name: Upload Linux packages
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-packages
+          path: |
+            dist/*.AppImage
+            dist/*.deb
+          if-no-files-found: error
+      - name: Upload test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: checks-test-results-${{ matrix.os }}
+          path: test-results/
+          retention-days: 7

@@ -34,8 +34,14 @@ describe('runTemplateNetworkChecks', () => {
     })
 
     const values: Record<string, Primitive> = {
-      'git.gitManager': process.platform === 'win32' ? 'scoop' : 'homebrew',
-      'git.gitVersion': process.platform === 'win32' ? '2.49.1' : '2.33.0',
+      'git.gitManager':
+        process.platform === 'linux' ? 'git' : process.platform === 'win32' ? 'scoop' : 'homebrew',
+      'git.gitVersion':
+        process.platform === 'linux'
+          ? '2.51.1'
+          : process.platform === 'win32'
+            ? '2.49.1'
+            : '2.33.0',
       'git.installRootDir': '/tmp/toolchain',
     }
 

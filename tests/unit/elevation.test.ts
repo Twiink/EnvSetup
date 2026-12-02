@@ -37,6 +37,23 @@ describe('elevation', () => {
 
   afterEach(() => vi.unstubAllEnvs())
 
+  it('uses the Linux desktop authorization agent for elevated commands', async () => {
+    await executePlatformCommand('install-tool', 'linux', { elevated: true })
+    expect(execFileMock.mock.calls[0]?.slice(0, 2)).toEqual([
+      'pkexec',
+      ['sh', '-c', 'install-tool'],
+    ])
+  })
+
+  it('uses noninteractive sudo for elevated Linux commands on GitHub runners', async () => {
+    vi.stubEnv('GITHUB_ACTIONS', 'true')
+    await executePlatformCommand('install-tool', 'linux', { elevated: true })
+    expect(execFileMock.mock.calls[0]?.slice(0, 2)).toEqual([
+      'sudo',
+      ['-n', '-H', 'sh', '-c', 'install-tool'],
+    ])
+  })
+
   it('uses noninteractive sudo for elevated commands on GitHub runners', async () => {
     vi.stubEnv('GITHUB_ACTIONS', 'true')
     await executePlatformCommand('/usr/sbin/installer -pkg python.pkg -target /', 'darwin', {

@@ -1,3 +1,4 @@
+import { currentAppPlatform } from './contracts'
 /**
  * 安装前的网络可达性与离线缓存检查。
  *
@@ -47,9 +48,9 @@ type TemplateNetworkCheckOptions = {
   downloadCacheDir?: string
 }
 
-/** 把运行平台收敛到应用支持的两个目标平台。 */
+/** 取得当前应用平台，保持网络预检与执行时使用相同下载计划。 */
 function resolveCurrentPlatform(): AppPlatform {
-  return process.platform === 'win32' ? 'win32' : 'darwin'
+  return currentAppPlatform()
 }
 
 /**

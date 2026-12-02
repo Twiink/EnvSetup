@@ -1,3 +1,4 @@
+import { linuxPackageCommand } from '../core/linuxPackages'
 import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * Redis 安装插件（macOS 源码构建 + Windows Memurai + 包管理器）。
@@ -220,6 +221,7 @@ function buildMemuraiCleanupCommand(installDir?: string): string {
  * 直装流：macOS 源码包或 Windows Memurai MSI；包管理器流下载 bootstrap 脚本。
  */
 function buildDownloadPlan(input: RedisPluginParams): DownloadArtifact[] {
+  if (input.platform === 'linux' && input.redisManager === 'package') return []
   if (input.redisManager === 'redis') {
     const selectedVersion = resolveSelectedRedisVersion(input)
 
@@ -294,11 +296,11 @@ function toRedisParams(input: PluginExecutionInput): RedisPluginParams {
     )
   }
 
-  if (input.platform !== 'darwin' && input.platform !== 'win32') {
+  if (input.platform !== 'darwin' && input.platform !== 'win32' && input.platform !== 'linux') {
     throw new Error(
       translate(locale, {
-        'zh-CN': 'redis-env 仅支持 darwin 和 win32',
-        en: 'redis-env supports only darwin and win32',
+        'zh-CN': 'redis-env 仅支持 darwin、win32 和 linux',
+        en: 'redis-env supports only darwin, win32 and linux',
       }),
     )
   }
@@ -405,6 +407,8 @@ function buildInstallCommands(
   input: RedisPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
 ): string[] {
+  if (input.platform === 'linux' && input.redisManager === 'package')
+    return [linuxPackageCommand('redis', 'install')]
   if (input.redisManager === 'redis') {
     return input.platform === 'win32'
       ? buildWin32DirectCommands(input, resolvedDownloads)
@@ -449,6 +453,8 @@ function buildWin32VerifyCommands(input: RedisPluginParams): string[] {
 
 /** 按平台选择 Redis 版本验证命令。 */
 function buildVerifyCommands(input: RedisPluginParams): string[] {
+  if (input.platform === 'linux' && input.redisManager === 'package')
+    return ['/usr/bin/redis-server --version']
   return input.platform === 'win32'
     ? buildWin32VerifyCommands(input)
     : buildDarwinVerifyCommands(input)
@@ -460,6 +466,8 @@ function buildVerifyCommands(input: RedisPluginParams): string[] {
  * Windows Memurai 必须走 MSI 卸载；macOS 直装依赖快照；包管理器流卸载公式/包。
  */
 function buildRollbackCommands(input: RedisPluginParams): string[] {
+  if (input.platform === 'linux' && input.redisManager === 'package')
+    return [linuxPackageCommand('redis', 'uninstall')]
   if (input.redisManager === 'redis') {
     return input.platform === 'win32'
       ? [buildMemuraiCleanupCommand(resolveRedisInstallPaths(input).standaloneRedisDir)]

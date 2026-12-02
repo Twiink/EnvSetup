@@ -148,6 +148,11 @@ async function extractArchive(
     return
   }
 
+  if (process.platform === 'linux') {
+    await execFileAsync('unzip', ['-q', archivePath, '-d', destinationDir])
+    return
+  }
+
   await execFileAsync('ditto', ['-x', '-k', archivePath, destinationDir])
 }
 

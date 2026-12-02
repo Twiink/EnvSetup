@@ -1,3 +1,4 @@
+import { currentAppPlatform } from './contracts'
 import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
 
@@ -23,7 +24,7 @@ export function applyInstallDefaults(
     arch?: string
   } = {},
 ): ResolvedTemplate {
-  const platform = options.platform ?? (process.platform === 'win32' ? 'win32' : 'darwin')
+  const platform = options.platform ?? currentAppPlatform()
   const home = options.homeDir ?? homedir()
   const env = options.env ?? process.env
   // 使用目标平台的 path 实现而不是宿主平台，使测试可以在任意系统验证另一平台布局。
@@ -32,7 +33,12 @@ export function applyInstallDefaults(
   const roaming = env.APPDATA || path.join(home, 'AppData', 'Roaming')
   const programs =
     platform === 'win32' ? path.join(local, 'Programs') : path.join(home, '.local', 'share')
-  const data = platform === 'win32' ? local : path.join(home, 'Library', 'Application Support')
+  const data =
+    platform === 'win32'
+      ? local
+      : platform === 'linux'
+        ? env.XDG_DATA_HOME || path.join(home, '.local', 'share')
+        : path.join(home, 'Library', 'Application Support')
   const brew = (options.arch ?? process.arch) === 'x64' ? '/usr/local' : '/opt/homebrew'
   const scoop = env.SCOOP || path.join(home, 'scoop')
   const tool = template.id.replace(/-template$/, '')
@@ -45,7 +51,7 @@ export function applyInstallDefaults(
   const rootKey = `${tool}.installRootDir`
   const root = (value: string): Record<string, Primitive> => ({ [rootKey]: value })
   // Homebrew/Scoop 不消费自定义安装根目录，但仍保留用于展示管理器自身位置。
-  const packageRoot = platform === 'win32' ? scoop : brew
+  const packageRoot = platform === 'win32' ? scoop : platform === 'linux' ? '/usr' : brew
   // 安装方式 -> 根目录默认值的映射，最终暴露给渲染层用于联动切换。
   const allChoices: Record<string, Record<string, Record<string, Primitive>>> = {
     node: {
@@ -56,7 +62,9 @@ export function applyInstallDefaults(
       jdk: root(
         platform === 'win32'
           ? path.join(programs, 'Java')
-          : path.join(home, 'Library', 'Java', 'JavaVirtualMachines'),
+          : platform === 'linux'
+            ? path.join(programs, 'java')
+            : path.join(home, 'Library', 'Java', 'JavaVirtualMachines'),
       ),
       sdkman: root(path.join(home, '.sdkman')),
     },
@@ -64,17 +72,26 @@ export function applyInstallDefaults(
       python: root(
         platform === 'win32'
           ? path.join(programs, 'Python')
-          : '/Library/Frameworks/Python.framework/Versions',
+          : platform === 'linux'
+            ? path.join(programs, 'python')
+            : '/Library/Frameworks/Python.framework/Versions',
       ),
-      pkg: root('/Library/Frameworks/Python.framework/Versions'),
+      ...(platform === 'darwin'
+        ? { pkg: root('/Library/Frameworks/Python.framework/Versions') }
+        : {}),
       conda: root(path.join(home, 'miniconda3')),
     },
-    git: { git: root(programs), homebrew: root(brew), scoop: root(scoop) },
+    git: { git: root(programs), homebrew: root(brew), scoop: root(scoop), package: root('/usr') },
     mysql: { mysql: root(programs), package: root(packageRoot) },
     redis: { redis: root(programs), package: root(packageRoot) },
     maven: { maven: root(programs), package: root(packageRoot) },
   }
   const choices = allChoices[tool]
+  if (platform === 'linux' && (tool === 'mysql' || tool === 'redis')) {
+    // apt 的系统服务可能使用标准端口；应用管理的独立实例使用另一个默认端口。
+    choices.package[`${tool}.port`] = tool === 'mysql' ? '13306' : '16379'
+    choices[tool][`${tool}.port`] = tool === 'mysql' ? '3306' : '6379'
+  }
   const managerField = `${tool}.${tool}Manager`
   // 先合并模板原默认值，再用当前安装方式覆盖根目录。
   const defaults = { ...template.defaults, ...choices[String(template.defaults[managerField])] }
@@ -95,8 +112,13 @@ export function applyInstallDefaults(
     ]),
   )
   if (tool === 'git')
-    // Git 只有 macOS 的 Homebrew 和 Windows 的 Scoop 两个管理器流。
-    fields[managerField].enum = platform === 'darwin' ? ['git', 'homebrew'] : ['git', 'scoop']
+    // Git 的包管理器随平台切换为 Homebrew、apt 或 Scoop。
+    fields[managerField].enum =
+      platform === 'darwin'
+        ? ['git', 'homebrew']
+        : platform === 'linux'
+          ? ['git', 'package']
+          : ['git', 'scoop']
   if (tool === 'python') {
     // macOS 官方 .pkg 固定安装到系统框架目录；只有 Conda 允许选择独立根目录。
     fields[managerField].enum = ['python', 'conda']
@@ -106,7 +128,7 @@ export function applyInstallDefaults(
   if (
     tool === 'git' ||
     tool === 'maven' ||
-    (platform === 'darwin' && ['mysql', 'redis'].includes(tool))
+    (platform !== 'win32' && ['mysql', 'redis'].includes(tool))
   ) {
     const versionField = fields[`${tool}.${tool}Version`]
     // 包管理器公式决定实际补丁版本，因此这些安装流隐藏“补丁版本”字段；

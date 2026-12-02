@@ -118,6 +118,11 @@ export async function executePlatformCommand(
   }
 
   if (options.elevated) {
+    if (platform === 'linux') {
+      return process.env.GITHUB_ACTIONS === 'true'
+        ? execFileAsync('sudo', ['-n', '-H', 'sh', '-c', command], execOptions)
+        : execFileAsync('pkexec', ['sh', '-c', command], execOptions)
+    }
     if (process.env.GITHUB_ACTIONS === 'true') {
       // GitHub 托管 macOS runner 提供免密 sudo，没有可响应 osascript 的桌面会话。
       // 提权后的工具使用 root 的 HOME，避免在用户/测试主目录留下 root 所有的缓存。

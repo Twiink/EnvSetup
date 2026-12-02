@@ -26,7 +26,7 @@ const OFFICIAL_DOWNLOAD_HOSTS: Record<DownloadArtifact['tool'], Set<string>> = {
   'sdkman-native': new Set(['api.sdkman.io']),
   python: new Set(['www.python.org', 'bootstrap.pypa.io']),
   miniconda: new Set(['repo.anaconda.com']),
-  git: new Set(['sourceforge.net', 'git-scm.com']),
+  git: new Set(['sourceforge.net', 'git-scm.com', 'www.kernel.org', 'mirrors.edge.kernel.org']),
   'git-for-windows': new Set(['github.com', 'gitforwindows.org']),
   mysql: new Set(['dev.mysql.com', 'cdn.mysql.com']),
   redis: new Set(['download.redis.io', 'download.memurai.com', 'www.memurai.com']),

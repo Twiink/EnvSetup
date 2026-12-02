@@ -1,3 +1,4 @@
+import { currentAppPlatform } from './contracts'
 /**
  * 快照回滚的推荐与执行编排。
  *
@@ -167,7 +168,7 @@ export async function executeRollback(
 ): Promise<RollbackResult> {
   try {
     const rollbackCommands = options.rollbackCommands ?? []
-    const currentPlatform = (process.platform === 'win32' ? 'win32' : 'darwin') as AppPlatform
+    const currentPlatform = currentAppPlatform()
     const snapshot = await loadSnapshot(baseDir, snapshotId)
 
     if (options.dryRun) {

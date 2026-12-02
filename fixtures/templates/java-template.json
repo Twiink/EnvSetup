@@ -5,7 +5,7 @@
     "en": "Java Environment"
   },
   "version": "0.1.0",
-  "platforms": ["darwin", "win32"],
+  "platforms": ["darwin", "win32", "linux"],
   "description": {
     "zh-CN": "面向团队标准化交付的 Java 环境模板，支持 Eclipse Temurin JDK 直接安装或 SDKMAN 版本管理。",
     "en": "A team-managed Java environment template supporting Eclipse Temurin JDK direct install or SDKMAN version management."

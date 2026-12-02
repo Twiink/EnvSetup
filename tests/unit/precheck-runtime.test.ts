@@ -51,6 +51,33 @@ describe('buildRuntimePrecheckInput', () => {
     vi.mocked(networkCheckMod.runTemplateNetworkChecks).mockReset()
   })
 
+  it('accepts Linux x64 and blocks Linux arm64 while retaining the actual platform', async () => {
+    const originalPlatform = process.platform
+    const originalArch = process.arch
+    const network = await import('../../src/main/core/networkCheck')
+    try {
+      Object.defineProperty(process, 'platform', { value: 'linux' })
+      Object.defineProperty(process, 'arch', { value: 'x64' })
+      vi.mocked(network.runTemplateNetworkChecks).mockResolvedValue([])
+      const template = { ...makeNodeTemplate(), platforms: ['linux' as const] }
+      const supported = await buildRuntimePrecheckInput(template, {})
+      expect(supported).toMatchObject({ platformSupported: true, archSupported: true })
+      expect(network.collectTemplateDownloadArtifacts).toHaveBeenCalledWith(
+        template,
+        {},
+        expect.objectContaining({ platform: 'linux' }),
+      )
+      Object.defineProperty(process, 'arch', { value: 'arm64' })
+      expect(await buildRuntimePrecheckInput(template, {})).toMatchObject({
+        platformSupported: true,
+        archSupported: false,
+      })
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform })
+      Object.defineProperty(process, 'arch', { value: originalArch })
+    }
+  })
+
   it('carries network probe details into precheck input and blocks when one site is unreachable', async () => {
     const checks: NetworkCheckResult[] = [
       {

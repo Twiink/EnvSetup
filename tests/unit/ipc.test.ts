@@ -44,7 +44,8 @@ const getVersion = vi.fn(() => '0.2.4')
 const writeClipboard = vi.fn()
 const openPath = vi.fn(async () => '')
 const isPackaged = false
-const runtimePlatform = process.platform === 'win32' ? 'win32' : 'darwin'
+const runtimePlatform =
+  process.platform === 'linux' ? 'linux' : process.platform === 'win32' ? 'win32' : 'darwin'
 
 vi.mock('../../src/main/core/appLogger', async (original) => ({
   ...(await original<typeof import('../../src/main/core/appLogger')>()),

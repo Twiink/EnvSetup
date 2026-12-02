@@ -13,6 +13,7 @@ import { psQuote, shQuote, nativePythonCleanup } from './nativePython'
 import { buildRemovePathCommand } from './elevation'
 import { isCleanupAllowedPath } from './protectedPaths'
 import { packageFormula } from './packageInstall'
+import { linuxPackageCommand, linuxPackagePrefix, type LinuxPackageTool } from './linuxPackages'
 
 const prefixOf = (plugin: TaskPluginSnapshot) => plugin.pluginId.replace(/-env$/, '')
 export const managerOf = (plugin: TaskPluginSnapshot) =>
@@ -26,7 +27,10 @@ export const versionOf = (plugin: TaskPluginSnapshot) =>
       '',
   )
 const isPackage = (manager: string) => ['package', 'homebrew', 'scoop'].includes(manager)
-const safeSegment = (value: string) => value.replace(/[^a-zA-Z0-9._-]/g, '_')
+const safeSegment = (value: string, platform: AppPlatform) =>
+  platform === 'linux'
+    ? value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
+    : value.replace(/[^a-zA-Z0-9._-]/g, '_')
 export function installationPaths(plugin: TaskPluginSnapshot, platform: AppPlatform): string[] {
   const paths = plugin.lastResult?.paths ?? {}
   const manager = managerOf(plugin)
@@ -35,12 +39,14 @@ export function installationPaths(plugin: TaskPluginSnapshot, platform: AppPlatf
   const path = platform === 'win32' ? win32 : posix
   if (manager === 'nvm')
     return [path.join(root, platform === 'win32' ? `v${version}` : `versions/node/v${version}`)]
-  if (manager === 'sdkman') return [path.join(root, 'local', `java-${safeSegment(version)}`)]
+  if (manager === 'sdkman')
+    return [path.join(root, 'local', `java-${safeSegment(version, platform)}`)]
   if (manager === 'conda') return paths.condaEnvDir ? [paths.condaEnvDir] : []
   if (isPackage(manager)) {
     const recorded = paths.packagePrefix || plugin.context.packagePrefixBefore
     if (typeof recorded === 'string' && recorded) return [recorded]
-    if (platform === 'darwin') {
+    if (platform === 'linux') return [linuxPackagePrefix(prefixOf(plugin) as LinuxPackageTool)]
+    if (platform !== 'win32') {
       const bin = plugin.lastResult?.envChanges.find(
         (change) => change.kind === 'path' && change.value.includes('/opt/'),
       )?.value
@@ -101,7 +107,7 @@ export function activationCommands(plugin: TaskPluginSnapshot, platform: AppPlat
   const root = String(plugin.params.installRootDir)
   const version = String(plugin.params[`${prefixOf(plugin)}Version`] ?? versionOf(plugin))
   if (managerOf(plugin) === 'nvm') {
-    return platform === 'darwin'
+    return platform !== 'win32'
       ? [
           `export NVM_DIR=${shQuote(root)}; . ${shQuote(posix.join(root, 'nvm.sh'))}; nvm use ${shQuote(version)} && nvm alias default ${shQuote(version)}`,
         ]
@@ -111,11 +117,11 @@ export function activationCommands(plugin: TaskPluginSnapshot, platform: AppPlat
   }
   if (managerOf(plugin) === 'sdkman') {
     const path = platform === 'win32' ? win32 : posix
-    const target = path.join(root, 'local', `java-${safeSegment(version)}`)
+    const target = path.join(root, 'local', `java-${safeSegment(version, platform)}`)
     const alias = `${version.split('.')[0].split('+')[0]}-local`
     return [alias, 'current'].map((name) => {
       const link = path.join(root, 'candidates', 'java', name)
-      return platform === 'darwin'
+      return platform !== 'win32'
         ? `test -d ${shQuote(target)}; if [ -e ${shQuote(link)} ] && [ ! -L ${shQuote(link)} ]; then echo 'SDKMAN candidate is not a managed link' >&2; exit 1; fi; ln -sfn ${shQuote(target)} ${shQuote(link)}`
         : `$ErrorActionPreference='Stop'; $link=${psQuote(link)}; if (Test-Path -LiteralPath $link) { if (-not (Get-Item -LiteralPath $link).LinkType) { throw 'SDKMAN candidate is not a managed link' }; Remove-Item -LiteralPath $link -Force }; New-Item -ItemType Junction -Path $link -Target ${psQuote(target)} | Out-Null`
     })
@@ -130,7 +136,7 @@ export function activationTrackedPaths(
   const path = platform === 'win32' ? win32 : posix
   const root = String(plugin.params.installRootDir)
   if (managerOf(plugin) === 'nvm')
-    return platform === 'darwin'
+    return platform !== 'win32'
       ? [path.join(root, 'alias/default')]
       : [path.join(root, 'node-current'), path.join(root, 'settings.txt')]
   if (managerOf(plugin) === 'sdkman') {
@@ -166,7 +172,7 @@ export function activationEnvironment(
         description: 'Use the selected JDK commands.',
       },
     ]
-  if (managerOf(plugin) === 'nvm' && platform === 'darwin')
+  if (managerOf(plugin) === 'nvm' && platform !== 'win32')
     changes.push({
       kind: 'path',
       key: 'PATH',
@@ -193,20 +199,20 @@ export async function uninstallPlan(
     // 显式卸载只调用所选包的官方命令，保留共享管理器。
     commands.push(packageActionCommand(plugin, platform, 'uninstall'))
   } else if (manager === 'nvm') {
-    if (platform === 'darwin') metadataPaths.push(path.join(root, 'alias', 'default'))
+    if (platform !== 'win32') metadataPaths.push(path.join(root, 'alias', 'default'))
     else metadataPaths.push(path.join(root, 'node-current'), path.join(root, 'settings.txt'))
     commands.push(
-      platform === 'darwin'
+      platform !== 'win32'
         ? `export NVM_DIR=${shQuote(root)}; . ${shQuote(path.join(root, 'nvm.sh'))}; if [ "$(nvm version default)" = ${shQuote(`v${version}`)} ]; then nvm unalias default; fi; nvm deactivate; nvm uninstall ${shQuote(version)}`
         : `$nvm=${psQuote(path.join(root, 'nvm.exe'))}; $current=(& $nvm current | Out-String).Trim(); if ($current -eq ${psQuote(version)} -or $current -eq ${psQuote(`v${version}`)}) { & $nvm off; if ($LASTEXITCODE -ne 0) { throw 'Cannot deactivate the current Node version' } }; & $nvm uninstall ${psQuote(version)}; if ($LASTEXITCODE -ne 0) { throw 'Node uninstall failed' }`,
     )
   } else if (manager === 'conda' && targets[0] !== root) {
     commands.push(
-      platform === 'darwin'
+      platform !== 'win32'
         ? `${shQuote(path.join(root, 'bin/conda'))} env remove -y --prefix ${shQuote(targets[0])}`
         : `& ${psQuote(path.join(root, 'Scripts/conda.exe'))} env remove -y --prefix ${psQuote(targets[0])}; if ($LASTEXITCODE -ne 0) { throw 'Conda environment removal failed' }`,
     )
-  } else if (plugin.pluginId === 'python-env' && manager !== 'conda') {
+  } else if (plugin.pluginId === 'python-env' && manager !== 'conda' && platform !== 'linux') {
     const native = await nativePythonCleanup(targets[0])
     if (!native)
       throw new Error(
@@ -227,7 +233,7 @@ export async function uninstallPlan(
         (await realpath(targets[0]).catch(() => 'missing'))
       )
         commands.push(
-          platform === 'darwin'
+          platform !== 'win32'
             ? `rm -f ${shQuote(link)}`
             : `Remove-Item -LiteralPath ${psQuote(link)} -Force`,
         )
@@ -267,7 +273,8 @@ export function packageActionCommand(
     ...plugin.params,
     platform,
   })
-  return platform === 'darwin'
+  if (platform === 'linux') return linuxPackageCommand(tool as LinuxPackageTool, action)
+  return platform !== 'win32'
     ? `set -eu; BREW_BIN="$(command -v brew || true)"; if [ -z "$BREW_BIN" ]; then for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do if [ -x "$p" ]; then BREW_BIN="$p"; break; fi; done; fi; test -n "$BREW_BIN"; HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$BREW_BIN" ${action} --formula ${shQuote(formula)}`
     : `$ErrorActionPreference='Stop'; $root = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }; $scoop = Join-Path $root 'shims/scoop.ps1'; if (-not (Test-Path -LiteralPath $scoop)) { throw 'Scoop not found' }; & $scoop ${action === 'upgrade' ? 'update' : 'uninstall'} ${psQuote(tool)}; if ($LASTEXITCODE -ne 0) { throw 'Package ${action} failed' }`
 }

@@ -1,14 +1,20 @@
 import type { PluginExecutionInput, Primitive } from './contracts'
 import { executePlatformCommand } from './elevation'
+import {
+  inspectLinuxPackage,
+  isLinuxMysqlClientInstalled,
+  linuxMysqlRollbackCommands,
+  LINUX_PACKAGES,
+} from './linuxPackages'
 
 /**
- * Homebrew/Scoop 包管理器的共享安装辅助。
+ * Homebrew/Scoop/apt 包管理器的共享安装辅助。
  *
  * 包管理器流有一个与直装流不同的关键语义：包可能“安装前就已经存在”。
  * 初始安装需要记录基线，避免任务回滚时卸载属于用户的旧包；重试时则要
  * 沿用第一次记录的基线，并检测旧包在任务外被删除的情况。
  *
- * 两种管理器的查询都通过官方 CLI 完成，不直接解析包目录结构；输出使用
+ * 管理器查询都通过官方 CLI 完成，不直接解析包目录结构；输出使用
  * 固定前缀 `ENVSETUP_PACKAGE`，避免把警告或本地化提示误当成结果。
  */
 
@@ -18,6 +24,7 @@ export type InstalledPackage = { version: string; prefix: string }
 
 /** MySQL 在 macOS 上使用按主次版本命名的公式，其余工具直接使用工具名。 */
 export function packageFormula(tool: PackageTool, input: PluginExecutionInput): string {
+  if (input.platform === 'linux') return LINUX_PACKAGES[tool]
   return tool === 'mysql' && input.platform === 'darwin'
     ? `mysql@${String(input.mysqlVersion ?? '8.4')
         .split('.')
@@ -44,10 +51,13 @@ export async function inspectInstalledPackage(
     input.platform === 'darwin'
       ? `set -eu; BREW_BIN="$(command -v brew || true)"; if [ -z "$BREW_BIN" ]; then for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do if [ -x "$p" ]; then BREW_BIN="$p"; break; fi; done; fi; if [ -z "$BREW_BIN" ]; then printf 'ENVSETUP_PACKAGE_ABSENT\\n'; exit 0; fi; all_versions="$("$BREW_BIN" list --versions --formula)"; versions="$(printf '%s\\n' "$all_versions" | awk -v target=${sh(formula)} '$1 == target {print}')"; if [ -z "$versions" ]; then printf 'ENVSETUP_PACKAGE_ABSENT\\n'; else prefix="$("$BREW_BIN" --prefix ${sh(formula)})"; printf 'ENVSETUP_PACKAGE\\t%s\\t%s\\n' "$versions" "$prefix"; fi`
       : `$ErrorActionPreference='Stop'; $root = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }; $prefix = Join-Path $root ${ps(`apps\\${tool}\\current`)}; if (-not (Test-Path -LiteralPath $prefix)) { Write-Output 'ENVSETUP_PACKAGE_ABSENT' } else { $manifestPath = @('scoop-manifest.json', 'manifest.json') | ForEach-Object { Join-Path $prefix $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1; if (-not $manifestPath) { throw 'Cannot find installed package manifest' }; $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json; if (-not $manifest.version) { throw 'Cannot read installed package version' }; Write-Output ("ENVSETUP_PACKAGE" + [char]9 + $manifest.version + [char]9 + $prefix) }`
-  const { stdout } = await executePlatformCommand(command, input.platform, {
-    signal: input.signal,
-    timeoutMs: 30_000,
-  })
+  const { stdout } =
+    input.platform === 'linux'
+      ? { stdout: await inspectLinuxPackage(tool, input) }
+      : await executePlatformCommand(command, input.platform, {
+          signal: input.signal,
+          timeoutMs: 30_000,
+        })
   if (stdout.trim() === 'ENVSETUP_PACKAGE_ABSENT') return undefined
   const line = stdout.split(/\r?\n/).find((entry) => entry.startsWith('ENVSETUP_PACKAGE\t'))
   if (!line)
@@ -55,7 +65,10 @@ export async function inspectInstalledPackage(
       `Cannot determine whether ${tool} was already installed; installation has not started.`,
     )
   const [, rawVersion, prefix] = line.split('\t')
-  const version = rawVersion?.match(/\d+\.\d+(?:\.\d+)?(?:[_-]\d+)?/g)?.at(-1)
+  const version =
+    input.platform === 'linux'
+      ? rawVersion?.replace(/^\d+:/, '').match(/^\d+\.\d+(?:\.\d+)?/)?.[0]
+      : rawVersion?.match(/\d+\.\d+(?:\.\d+)?(?:[_-]\d+)?/g)?.at(-1)
   if (!version || !prefix) throw new Error(`Invalid installed ${tool} package information.`)
   return { version, prefix }
 }
@@ -101,10 +114,24 @@ export async function preparePackageInstall(
         `Existing ${tool} ${installed.version} is preserved. Select that version or remove it explicitly before installing ${requested}.`,
       )
   }
+  const linuxMysql = input.platform === 'linux' && tool === 'mysql'
+  const clientInstalled = linuxMysql ? await isLinuxMysqlClientInstalled(input) : false
+  const clientExistedBefore =
+    previous?.packageBaselineRecorded === true
+      ? previous.packageClientExistedBefore === true
+      : clientInstalled
+  if (linuxMysql && clientExistedBefore && !clientInstalled)
+    throw new Error(
+      'The pre-existing MySQL client package was removed outside this task. Refresh the environment before creating another installation task.',
+    )
   return {
-    reuseExisting: Boolean(installed),
+    reuseExisting: Boolean(installed) && (!linuxMysql || clientInstalled),
     // 复用安装前已存在的包时，任务不得生成卸载命令，否则回滚会破坏用户环境。
-    rollbackCommands: existedBefore ? [] : rollbackCommands,
+    rollbackCommands: linuxMysql
+      ? linuxMysqlRollbackCommands(existedBefore, clientExistedBefore)
+      : existedBefore
+        ? []
+        : rollbackCommands,
     context: {
       // 记录完整基线供重试与回滚判断，取值在首次检查后不再变化。
       packageBaselineRecorded: true,
@@ -112,6 +139,7 @@ export async function preparePackageInstall(
       packageVersionBefore: previous?.packageVersionBefore ?? installed?.version ?? '',
       packagePrefixBefore: previous?.packagePrefixBefore ?? installed?.prefix ?? '',
       packageFormula: packageFormula(tool, input),
+      ...(linuxMysql ? { packageClientExistedBefore: clientExistedBefore } : {}),
     },
   }
 }

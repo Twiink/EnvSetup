@@ -1,3 +1,4 @@
+import { currentAppPlatform } from '../core/contracts'
 /**
  * 主进程 IPC 注册层：渲染层能力的唯一安全入口。
  *
@@ -332,7 +333,7 @@ async function listPythonVersionsCached(): Promise<string[]> {
 /** 按当前平台缓存 Git 版本列表。 */
 async function listGitVersionsCached(): Promise<string[]> {
   return versionsCache.getOrLoad('git', VERSION_CACHE_TTL_MS, () =>
-    fetchGitVersions(process.platform === 'win32' ? 'win32' : 'darwin'),
+    fetchGitVersions(currentAppPlatform()),
   )
 }
 
@@ -344,7 +345,7 @@ async function listMysqlVersionsCached(): Promise<string[]> {
 /** 按当前平台缓存 Redis/Memurai 版本列表。 */
 async function listRedisVersionsCached(): Promise<string[]> {
   return versionsCache.getOrLoad('redis', VERSION_CACHE_TTL_MS, () =>
-    fetchRedisVersions(process.platform === 'win32' ? 'win32' : 'darwin'),
+    fetchRedisVersions(currentAppPlatform()),
   )
 }
 
@@ -515,13 +516,14 @@ async function getExecutionOptions(paths: {
   if (
     !resolveDryRun(app.isPackaged) &&
     process.platform !== 'darwin' &&
-    process.platform !== 'win32'
+    process.platform !== 'win32' &&
+    process.platform !== 'linux'
   ) {
-    throw new Error('Real installation supports macOS and Windows only.')
+    throw new Error('Real installation supports macOS, Windows and Linux only.')
   }
   return {
     registry: await buildPluginRegistry(paths),
-    platform: (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin',
+    platform: currentAppPlatform(),
     tasksDir: paths.tasksDir,
     dryRun: resolveDryRun(app.isPackaged),
     runtimeContext: {
@@ -558,7 +560,7 @@ function collectTaskTrackedPaths(task: InstallTask): string[] {
         const candidates = collectPluginInstallPaths(
           plugin.pluginId,
           plugin.params,
-          process.platform === 'win32' ? 'win32' : 'darwin',
+          currentAppPlatform(),
         )
         if (typeof plugin.params.dataDir === 'string') candidates.push(plugin.params.dataDir)
         return candidates
@@ -732,7 +734,7 @@ async function beginTaskExecution(options: {
       if (result.executionMode === 'real_run') {
         await applyEnvChanges({
           changes: result.envChanges,
-          platform: process.platform === 'win32' ? 'win32' : 'darwin',
+          platform: currentAppPlatform(),
           blockId: pluginId,
           dryRun: false,
         })
@@ -853,7 +855,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('installation:list', async () => {
     const paths = await ensureAppPaths()
     const tasks = (await listTasks(paths.tasksDir)).map((task) => taskCache.get(task.id) ?? task)
-    const platform = process.platform === 'win32' ? 'win32' : 'darwin'
+    const platform = currentAppPlatform()
     const entries = collectInstallations(tasks, platform, await readActiveInstallations())
     for (const entry of entries) {
       if (
@@ -1096,7 +1098,7 @@ export function registerIpcHandlers(): void {
       const installed = await inspectInstalledPackage(tool, input)
       if (!installed) throw new Error('Package is no longer installed')
       const trackedPaths = [
-        installed.prefix,
+        ...(options.platform === 'linux' ? [] : [installed.prefix]),
         join(paths.rootDir, 'active-installations.json'),
         ...(typeof plugin.params.dataDir === 'string' ? [plugin.params.dataDir] : []),
       ]
@@ -1282,7 +1284,7 @@ export function registerIpcHandlers(): void {
         const commands: Record<string, string> = {
           'node-env': 'node --version',
           'java-env': 'java -version',
-          'python-env': options.platform === 'darwin' ? 'python3 --version' : 'python --version',
+          'python-env': options.platform !== 'win32' ? 'python3 --version' : 'python --version',
           'git-env': 'git --version',
           'mysql-env': 'mysql --version',
           'redis-env':
@@ -1316,9 +1318,16 @@ export function registerIpcHandlers(): void {
         ? '/usr/bin/open'
         : process.platform === 'win32'
           ? 'powershell.exe'
-          : undefined
-    if (!command) throw new Error('Terminal integration supports macOS and Windows.')
-    const args = process.platform === 'darwin' ? ['-a', 'Terminal'] : ['-NoExit']
+          : process.platform === 'linux'
+            ? 'x-terminal-emulator'
+            : undefined
+    if (!command) throw new Error('Terminal integration supports macOS, Windows and Linux.')
+    const args =
+      process.platform === 'darwin'
+        ? ['-a', 'Terminal']
+        : process.platform === 'linux'
+          ? []
+          : ['-NoExit']
     await new Promise<void>((resolve, reject) => {
       const child = spawn(command, args, {
         cwd: homedir(),
@@ -1428,7 +1437,7 @@ export function registerIpcHandlers(): void {
         })
         const result = await applyEnvChanges({
           changes: payload.changes,
-          platform: (process.platform === 'win32' ? 'win32' : 'darwin') as 'win32' | 'darwin',
+          platform: currentAppPlatform(),
           blockId: payload.blockId,
           dryRun,
         })
@@ -1473,7 +1482,7 @@ export function registerIpcHandlers(): void {
             template,
             values,
             normalizedLocale,
-            process.platform === 'win32' ? 'win32' : 'darwin',
+            currentAppPlatform(),
             await buildPluginRegistry(paths),
           )
           checked.enhanced = preview
@@ -1825,9 +1834,7 @@ export function registerIpcHandlers(): void {
             if (
               current.id !== restoredSnapshot.taskId &&
               !current.plugins.some((plugin) =>
-                installationPaths(plugin, process.platform === 'win32' ? 'win32' : 'darwin').some(
-                  affected,
-                ),
+                installationPaths(plugin, currentAppPlatform()).some(affected),
               )
             )
               continue

@@ -5,6 +5,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  DEFAULT_GIT_LINUX_VERSIONS,
   DEFAULT_GIT_MACOS_VERSIONS,
   DEFAULT_GIT_WINDOWS_VERSIONS,
   fetchOfficialGitVersions,
@@ -14,6 +15,13 @@ import {
 } from '../../src/main/core/gitVersions'
 
 describe('gitVersions', () => {
+  it('returns Linux source versions without requesting Windows releases', async () => {
+    const fetchImpl = vi.fn()
+    await expect(listGitVersions('linux', fetchImpl)).resolves.toEqual([
+      ...DEFAULT_GIT_LINUX_VERSIONS,
+    ])
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
   it('normalizes Git for Windows release tags', () => {
     expect(normalizeGitVersion('v2.48.2.windows.1')).toBe('2.48.2')
   })

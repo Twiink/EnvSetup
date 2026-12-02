@@ -445,7 +445,7 @@ export async function removeManagedEnvironment(
   platform: AppPlatform,
 ): Promise<void> {
   for (const change of changes) assertValidChange(change, platform)
-  if (platform === 'darwin') {
+  if (platform !== 'win32') {
     for (const target of UNIX_PROFILE_FILE_NAMES.map((name) => join(homedir(), name))) {
       const previous = await readProfileFile(target)
       if (previous === undefined) continue
@@ -498,7 +498,11 @@ export async function applyEnvChanges(options: {
     // 没有指定 target 的变更按插件默认写入 zsh 与 bash 登录配置；
     // 同一个 profile 的多条变更共享一个托管块，避免重复标记。
     for (const change of scopedChanges) {
-      const targets = change.target ? [change.target] : DEFAULT_DARWIN_WRITE_TARGETS
+      const targets = change.target
+        ? [change.target]
+        : options.platform === 'linux'
+          ? ['~/.bashrc', '~/.profile', '~/.zshrc']
+          : DEFAULT_DARWIN_WRITE_TARGETS
       for (const target of new Set(targets.map(mapProfileTarget))) {
         const bucket = grouped.get(target) ?? []
         bucket.push(change)

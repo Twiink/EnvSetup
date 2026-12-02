@@ -1,3 +1,4 @@
+import { linuxPackageCommand } from '../core/linuxPackages'
 import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * Maven 安装插件。
@@ -134,6 +135,7 @@ function buildArchiveUrl(input: MavenPluginParams): string {
  * 直装流需要 Maven 归档；包管理器流只下载对应平台官方 bootstrap 脚本。
  */
 function buildDownloadPlan(input: MavenPluginParams): DownloadArtifact[] {
+  if (input.platform === 'linux' && input.mavenManager === 'package') return []
   if (input.mavenManager === 'package') {
     return [
       input.platform === 'darwin'
@@ -222,11 +224,11 @@ function toMavenParams(input: PluginExecutionInput): MavenPluginParams {
     )
   }
 
-  if (input.platform !== 'darwin' && input.platform !== 'win32') {
+  if (input.platform !== 'darwin' && input.platform !== 'win32' && input.platform !== 'linux') {
     throw new Error(
       translate(locale, {
-        'zh-CN': 'maven-env 仅支持 darwin 和 win32',
-        en: 'maven-env supports only darwin and win32',
+        'zh-CN': 'maven-env 仅支持 darwin、win32 和 linux',
+        en: 'maven-env supports only darwin, win32 and linux',
       }),
     )
   }
@@ -336,6 +338,8 @@ function buildInstallCommands(
   input: MavenPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
 ): string[] {
+  if (input.platform === 'linux' && input.mavenManager === 'package')
+    return [linuxPackageCommand('maven', 'install')]
   if (input.mavenManager === 'package') {
     return input.platform === 'win32'
       ? buildWin32PackageCommands(input, resolvedDownloads)
@@ -354,6 +358,8 @@ function buildInstallCommands(
  * 其他 Maven；直装流直接指向本次安装的 bin 目录。
  */
 function buildVerifyCommands(input: MavenPluginParams): string[] {
+  if (input.platform === 'linux' && input.mavenManager === 'package')
+    return ['/usr/share/maven/bin/mvn -version']
   const installPaths = resolveMavenInstallPaths(input)
 
   if (input.mavenManager === 'package') {
@@ -386,6 +392,8 @@ function buildVerifyCommands(input: MavenPluginParams): string[] {
  * 直装流不返回命令，依赖快照文件恢复；包管理器流卸载对应公式/包并移除 shim。
  */
 function buildRollbackCommands(input: MavenPluginParams): string[] {
+  if (input.platform === 'linux' && input.mavenManager === 'package')
+    return [linuxPackageCommand('maven', 'uninstall')]
   if (input.mavenManager !== 'package') {
     return []
   }
@@ -541,15 +549,19 @@ const mavenEnvPlugin = {
         mavenDir:
           params.mavenManager === 'maven'
             ? installPaths.standaloneMavenDir
-            : params.platform === 'darwin'
-              ? installPaths.homebrewDir
-              : installPaths.scoopDir,
+            : params.platform === 'linux'
+              ? '/usr/share/maven'
+              : params.platform === 'darwin'
+                ? installPaths.homebrewDir
+                : installPaths.scoopDir,
         mavenBinDir:
           params.mavenManager === 'maven'
             ? installPaths.standaloneMavenBinDir
-            : params.platform === 'darwin'
-              ? installPaths.homebrewDir
-              : installPaths.scoopDir,
+            : params.platform === 'linux'
+              ? '/usr/share/maven/bin'
+              : params.platform === 'darwin'
+                ? installPaths.homebrewDir
+                : installPaths.scoopDir,
       },
       envChanges,
       downloads,

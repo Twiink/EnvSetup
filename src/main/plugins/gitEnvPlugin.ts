@@ -12,7 +12,12 @@ import { createDownloadReporter, reportInstallationPhase } from '../core/progres
 import { buildGitEnvChanges, resolveGitInstallPaths } from '../core/platform'
 import { downloadArtifacts, validateOfficialDownloads } from '../core/download'
 import { execFileAsync } from '../core/exec'
-import { DEFAULT_GIT_MACOS_VERSIONS, DEFAULT_GIT_WINDOWS_VERSIONS } from '../core/gitVersions'
+import {
+  DEFAULT_GIT_LINUX_VERSIONS,
+  DEFAULT_GIT_MACOS_VERSIONS,
+  DEFAULT_GIT_WINDOWS_VERSIONS,
+} from '../core/gitVersions'
+import { linuxPackageCommand } from '../core/linuxPackages'
 import type {
   AppLocale,
   DownloadArtifact,
@@ -62,6 +67,7 @@ function appendPhaseLog(logs: string[], phase: string, startedAt: number, detail
 
 /** 未显式选择版本时使用构建时验证过的平台默认版本。 */
 function resolveDefaultGitVersion(platform: GitPluginParams['platform']): string {
+  if (platform === 'linux') return DEFAULT_GIT_LINUX_VERSIONS[0]
   return platform === 'win32' ? DEFAULT_GIT_WINDOWS_VERSIONS[0] : DEFAULT_GIT_MACOS_VERSIONS[0]
 }
 
@@ -238,6 +244,20 @@ function buildVerifyScoopGitCommand(): string {
  * 之后由包管理器自行下载 Git 及其依赖。
  */
 function buildDownloadPlan(input: GitPluginParams): DownloadArtifact[] {
+  if (input.platform === 'linux') {
+    if (input.gitManager === 'package') return []
+    const version = resolveSelectedGitVersion(input)
+    return [
+      {
+        kind: 'archive',
+        tool: 'git',
+        url: `https://www.kernel.org/pub/software/scm/git/git-${version}.tar.gz`,
+        fileName: `git-${version}.tar.gz`,
+        official: true,
+        note: 'Build the upstream Git source for Linux.',
+      },
+    ]
+  }
   if (input.gitManager === 'git') {
     const selectedVersion = resolveSelectedGitVersion(input)
 
@@ -306,12 +326,13 @@ function toGitParams(input: PluginExecutionInput): GitPluginParams {
   if (
     input.gitManager !== 'git' &&
     input.gitManager !== 'homebrew' &&
-    input.gitManager !== 'scoop'
+    input.gitManager !== 'scoop' &&
+    input.gitManager !== 'package'
   ) {
     throw new Error(
       translate(locale, {
-        'zh-CN': 'git-env 需要 gitManager=git|homebrew|scoop',
-        en: 'git-env requires gitManager=git|homebrew|scoop',
+        'zh-CN': 'git-env 需要 gitManager=git|homebrew|scoop|package',
+        en: 'git-env requires gitManager=git|homebrew|scoop|package',
       }),
     )
   }
@@ -330,11 +351,11 @@ function toGitParams(input: PluginExecutionInput): GitPluginParams {
     )
   }
 
-  if (input.platform !== 'darwin' && input.platform !== 'win32') {
+  if (input.platform !== 'darwin' && input.platform !== 'win32' && input.platform !== 'linux') {
     throw new Error(
       translate(locale, {
-        'zh-CN': 'git-env 仅支持 darwin 和 win32',
-        en: 'git-env supports only darwin and win32',
+        'zh-CN': 'git-env 仅支持 darwin、win32 和 linux',
+        en: 'git-env supports only darwin, win32 and linux',
       }),
     )
   }
@@ -356,6 +377,9 @@ function toGitParams(input: PluginExecutionInput): GitPluginParams {
       }),
     )
   }
+
+  if (input.gitManager === 'package' && input.platform !== 'linux')
+    throw new Error('apt package installation requires Linux.')
 
   return {
     gitManager: input.gitManager,
@@ -579,6 +603,24 @@ function buildInstallCommands(
   resolvedDownloads?: DownloadResolvedArtifact[],
   options: { allowScoopBootstrapReset?: boolean } = {},
 ): string[] {
+  if (input.platform === 'linux') {
+    if (input.gitManager === 'package') return [linuxPackageCommand('git', 'install')]
+    const paths = resolveGitInstallPaths(input)
+    const version = resolveSelectedGitVersion(input)
+    const archive =
+      resolveDownloadedArtifactPath(resolvedDownloads, 'git') ??
+      `${input.installRootDir}/git-${version}.tar.gz`
+    const source = `${input.installRootDir}/.git-build-${version}`
+    return [
+      `mkdir -p ${quoteShell(input.installRootDir)}`,
+      ...(resolvedDownloads
+        ? []
+        : [
+            `curl -fsSL ${quoteShell(`https://www.kernel.org/pub/software/scm/git/git-${version}.tar.gz`)} -o ${quoteShell(archive)}`,
+          ]),
+      `mkdir -p ${quoteShell(source)} && tar -xzf ${quoteShell(archive)} -C ${quoteShell(source)} --strip-components=1 && cd ${quoteShell(source)} && make -j2 prefix=${quoteShell(paths.gitDir)} NO_TCLTK=YesPlease all && make prefix=${quoteShell(paths.gitDir)} NO_TCLTK=YesPlease install; result=$?; rm -rf -- ${quoteShell(source)}; exit "$result"`,
+    ]
+  }
   if (input.gitManager === 'git') {
     return input.platform === 'darwin'
       ? buildDarwinDirectCommands(input, resolvedDownloads)
@@ -625,6 +667,8 @@ function resolveExecutionDownloads(
 
 /** 生成插件级回滚命令；官方包管理器流卸载对应公式/包，直装流由快照文件恢复。 */
 function buildRollbackCommands(input: GitPluginParams): string[] {
+  if (input.platform === 'linux' && input.gitManager === 'package')
+    return [linuxPackageCommand('git', 'uninstall')]
   if (input.gitManager === 'homebrew') {
     const formula = resolveGitHomebrewFormula(input)
     return [
@@ -664,6 +708,11 @@ async function detectExistingScoopRoot(): Promise<string | undefined> {
  */
 function buildVerifyCommands(input: GitPluginParams): string[] {
   const paths = resolveGitInstallPaths(input)
+
+  if (input.platform === 'linux')
+    return [
+      `${quoteShell(input.gitManager === 'package' ? '/usr/bin/git' : `${paths.gitBinDir}/git`)} --version`,
+    ]
 
   if (input.gitManager === 'git') {
     if (input.platform === 'darwin') {
@@ -714,7 +763,10 @@ async function runCommands(
               ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
               { signal },
             )
-          : await execFileAsync('/bin/sh', ['-c', command], { signal })
+          : await execFileAsync('/bin/sh', ['-c', command], {
+              signal,
+              ...(platform === 'linux' ? { maxBuffer: 32 * 1024 * 1024 } : {}),
+            })
       if (result.stdout.trim()) output.push(result.stdout.trim())
       if (result.stderr.trim()) output.push(`stderr: ${result.stderr.trim()}`)
       onProgress?.({

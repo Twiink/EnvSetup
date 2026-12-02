@@ -121,7 +121,7 @@ async function prepareInstallSources(
     return preparedSources
   }
 
-  if (input.platform === 'darwin') {
+  if (input.platform !== 'win32') {
     const archivePath = resolveDownloadedArtifactPath(resolvedDownloads, 'nvm')
     if (!archivePath) {
       return preparedSources
@@ -168,7 +168,7 @@ function resolveNodeArchiveBasename(input: NodePluginParams): string {
 
   return input.platform === 'win32'
     ? `node-v${input.nodeVersion}-win-${architecture}.zip`
-    : `node-v${input.nodeVersion}-darwin-${architecture}.tar.gz`
+    : `node-v${input.nodeVersion}-${input.platform}-${architecture}.tar.gz`
 }
 
 /** 生成已选 Node 版本的官方归档地址；平台与架构由参数确定。 */
@@ -204,7 +204,7 @@ function buildDownloadPlan(input: NodePluginParams): DownloadArtifact[] {
     ]
   }
 
-  if (input.platform === 'darwin') {
+  if (input.platform !== 'win32') {
     return [
       {
         kind: 'archive',
@@ -308,11 +308,11 @@ function toNodeParams(input: PluginExecutionInput): NodePluginParams {
     )
   }
 
-  if (input.platform !== 'darwin' && input.platform !== 'win32') {
+  if (input.platform !== 'darwin' && input.platform !== 'win32' && input.platform !== 'linux') {
     throw new Error(
       translate(locale, {
-        'zh-CN': 'node-env 仅支持 darwin 和 win32',
-        en: 'node-env supports only darwin and win32',
+        'zh-CN': 'node-env 仅支持 darwin、win32 和 linux',
+        en: 'node-env supports only darwin, win32 and linux',
       }),
     )
   }
@@ -552,7 +552,7 @@ export function buildInstallCommands(
   resolvedDownloads?: DownloadResolvedArtifact[],
   preparedSources?: PreparedNodeInstallSources,
 ): string[] {
-  if (input.platform === 'darwin') {
+  if (input.platform !== 'win32') {
     return input.nodeManager === 'nvm'
       ? buildDarwinNvmCommands(input, resolvedDownloads, preparedSources?.nvmArchiveDir)
       : buildDarwinStandaloneCommands(input, resolvedDownloads, preparedSources?.nodeArchiveDir)
@@ -572,14 +572,14 @@ export function buildInstallCommands(
 function buildVerifyCommands(input: NodePluginParams): string[] {
   const installPaths = resolveNodeInstallPaths(input)
 
-  if (input.platform === 'darwin' && input.nodeManager === 'nvm') {
+  if (input.platform !== 'win32' && input.nodeManager === 'nvm') {
     return [
       `unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG PREFIX; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && nvm exec ${input.nodeVersion} node --version && nvm which ${input.nodeVersion}`,
       `unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG PREFIX; export NVM_DIR=${quoteShell(installPaths.nvmDir)} NVM_NODEJS_ORG_MIRROR=${quoteShell(installPaths.nvmNodeMirror)} && . ${quoteShell(`${installPaths.nvmDir}/nvm.sh`)} && nvm exec ${input.nodeVersion} npm config get cache && nvm exec ${input.nodeVersion} npm config get prefix`,
     ]
   }
 
-  if (input.platform === 'darwin') {
+  if (input.platform !== 'win32') {
     return [
       `export PATH=${quoteShellDouble(`${installPaths.standaloneNodeBinDir}:$PATH`)} && node --version`,
       `export PATH=${quoteShellDouble(`${installPaths.standaloneNodeBinDir}:$PATH`)} && npm config get cache`,

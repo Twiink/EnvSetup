@@ -28,6 +28,16 @@ let cacheDir: string
 let archivePath: string
 let extractionCounter = 0
 
+it('extracts Linux zip archives with unzip instead of macOS ditto', async () => {
+  Object.defineProperty(process, 'platform', { value: 'linux' })
+  await prepareExtractedArchive({ ...options(), format: 'zip' })
+  expect(execFileMock).toHaveBeenCalledWith(
+    'unzip',
+    ['-q', archivePath, '-d', expect.any(String)],
+    expect.any(Function),
+  )
+})
+
 /** 模拟系统解包工具：根据调用参数在目标目录写入文件。 */
 function mockExtraction(writeFileFn: (destinationDir: string) => Promise<void>): void {
   execFileMock.mockImplementation((_file, args, callback) => {

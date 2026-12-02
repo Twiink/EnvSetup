@@ -91,6 +91,7 @@ function buildPythonWindowsInstallerUrl(input: PythonPluginParams): string {
 
 /** Miniconda 的“latest”安装器按平台/架构选择，版本由安装器自身决定。 */
 function buildMinicondaUrl(input: PythonPluginParams): string {
+  if (input.platform === 'linux') return `${MINICONDA_BASE_URL}/Miniconda3-latest-Linux-x86_64.sh`
   if (input.platform === 'darwin') {
     const arch = resolvePythonArch()
     return `${MINICONDA_BASE_URL}/Miniconda3-latest-MacOSX-${arch}.sh`
@@ -106,6 +107,18 @@ function buildMinicondaUrl(input: PythonPluginParams): string {
  * 下载主机仍受统一白名单保护。
  */
 function buildDownloadPlan(input: PythonPluginParams): DownloadArtifact[] {
+  if (input.platform === 'linux' && input.pythonManager === 'python') {
+    return [
+      {
+        kind: 'archive',
+        tool: 'python',
+        url: `${PYTHON_FTP_BASE_URL}/${input.pythonVersion}/Python-${input.pythonVersion}.tgz`,
+        fileName: `Python-${input.pythonVersion}.tgz`,
+        official: true,
+        note: 'Build the official CPython source in a user-owned directory.',
+      },
+    ]
+  }
   if (input.pythonManager === 'python') {
     if (input.platform === 'darwin') {
       // macOS 直接安装优先走官方 .pkg，避免源码编译过慢。
@@ -154,9 +167,11 @@ function buildDownloadPlan(input: PythonPluginParams): DownloadArtifact[] {
       official: true,
       note: 'Download the Miniconda installer from repo.anaconda.com.',
       fileName:
-        input.platform === 'darwin'
-          ? `Miniconda3-latest-MacOSX-${resolvePythonArch()}.sh`
-          : 'Miniconda3-latest-Windows-x86_64.exe',
+        input.platform === 'linux'
+          ? 'Miniconda3-latest-Linux-x86_64.sh'
+          : input.platform === 'darwin'
+            ? `Miniconda3-latest-MacOSX-${resolvePythonArch()}.sh`
+            : 'Miniconda3-latest-Windows-x86_64.exe',
     },
   ]
 }
@@ -214,11 +229,11 @@ function toPythonParams(input: PluginExecutionInput): PythonPluginParams {
     )
   }
 
-  if (input.platform !== 'darwin' && input.platform !== 'win32') {
+  if (input.platform !== 'darwin' && input.platform !== 'win32' && input.platform !== 'linux') {
     throw new Error(
       translate(locale, {
-        'zh-CN': 'python-env 仅支持 darwin 和 win32',
-        en: 'python-env supports only darwin and win32',
+        'zh-CN': 'python-env 仅支持 darwin、win32 和 linux',
+        en: 'python-env supports only darwin, win32 and linux',
       }),
     )
   }
@@ -293,7 +308,9 @@ function buildDarwinCondaCommands(
     resolveDownloadedArtifactPath(
       resolvedDownloads,
       'miniconda',
-      `Miniconda3-latest-MacOSX-${resolvePythonArch()}.sh`,
+      input.platform === 'linux'
+        ? 'Miniconda3-latest-Linux-x86_64.sh'
+        : `Miniconda3-latest-MacOSX-${resolvePythonArch()}.sh`,
     ) ?? `${installPaths.installRootDir}-installer.sh`
   const condaEnvName = input.condaEnvName ?? 'base'
 
@@ -416,6 +433,24 @@ export function buildInstallCommands(
   resolvedDownloads?: DownloadResolvedArtifact[],
   choicesPath?: string,
 ): string[] {
+  if (input.platform === 'linux') {
+    if (input.pythonManager === 'conda') return buildDarwinCondaCommands(input, resolvedDownloads)
+    const paths = resolvePythonInstallPaths(input)
+    const archive =
+      resolveDownloadedArtifactPath(resolvedDownloads, 'python') ??
+      `${input.installRootDir}/Python-${input.pythonVersion}.tgz`
+    // 编译目录在安装前删除，避免把大量对象文件纳入日后的快照。
+    const source = `${input.installRootDir}/.python-build-${input.pythonVersion}`
+    return [
+      `mkdir -p ${quoteShell(input.installRootDir)}`,
+      ...(resolvedDownloads
+        ? []
+        : [
+            `curl -fsSL ${quoteShell(`${PYTHON_FTP_BASE_URL}/${input.pythonVersion}/Python-${input.pythonVersion}.tgz`)} -o ${quoteShell(archive)}`,
+          ]),
+      `mkdir -p ${quoteShell(source)} && tar -xzf ${quoteShell(archive)} -C ${quoteShell(source)} --strip-components=1 && cd ${quoteShell(source)} && ./configure --prefix=${quoteShell(paths.standalonePythonDir)} --with-ensurepip=install && make -j2 && make install; result=$?; rm -rf -- ${quoteShell(source)}; exit "$result"`,
+    ]
+  }
   if (input.platform === 'darwin') {
     if (input.pythonManager === 'conda') return buildDarwinCondaCommands(input, resolvedDownloads)
     // macOS 使用官方原生安装器，保持框架的标准安装位置。
@@ -487,6 +522,7 @@ async function runCommands(
             )
           : await executePlatformCommand(command, platform, {
               signal,
+              ...(platform === 'linux' ? { maxBuffer: 32 * 1024 * 1024 } : {}),
               elevated:
                 command.startsWith('/usr/sbin/installer ') ||
                 command.includes('import os, ssl, subprocess, sys'),
@@ -545,7 +581,7 @@ const pythonEnvPlugin = {
       `mode=${params.dryRun ? 'dry-run' : 'real-run'}`,
     ]
 
-    const native = params.pythonManager !== 'conda'
+    const native = params.pythonManager !== 'conda' && params.platform !== 'linux'
     const previous = input.previousInstallResult?.context
     const ownedRetry =
       previous?.nativePythonBaselineRecorded === true &&
@@ -604,9 +640,12 @@ const pythonEnvPlugin = {
           rollbackCommands,
           context,
           paths: Object.fromEntries(
-            (native ? nativePythonTrackedPaths(params) : [installPaths.condaDir]).map(
-              (path, index) => [`owned${index}`, path],
-            ),
+            (native
+              ? nativePythonTrackedPaths(params)
+              : params.pythonManager === 'conda'
+                ? [installPaths.condaDir]
+                : [installPaths.standalonePythonDir]
+            ).map((path, index) => [`owned${index}`, path]),
           ),
         })
         const commandStartedAt = Date.now()

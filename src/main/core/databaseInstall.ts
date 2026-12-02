@@ -10,6 +10,7 @@ import {
 } from './databaseService'
 import { execFileAsync } from './exec'
 import { resolveMysqlInstallPaths, resolveRedisInstallPaths } from './platform'
+import { inspectInstalledPackage } from './packageInstall'
 
 /**
  * 数据库插件与数据库服务层之间的适配器。
@@ -53,7 +54,11 @@ export async function installDatabaseService(
   if (packageManager) {
     // 包管理器安装位置由公式/清单决定，必须向 CLI 查询，不能假定 installRootDir。
     let prefix: string
-    if (input.platform === 'win32') {
+    if (input.platform === 'linux') {
+      const installed = await inspectInstalledPackage(tool, input)
+      if (!installed) throw new Error(`Linux package is not installed: ${tool}`)
+      prefix = installed.prefix
+    } else if (input.platform === 'win32') {
       // Scoop 可能不在 PATH；先查命令，再回退到默认 shims 目录中的 scoop.ps1。
       const result = await execFileAsync(
         'powershell',
@@ -87,7 +92,12 @@ export async function installDatabaseService(
     // 防止 CLI 输出警告或多行内容被当作路径，后续会在该路径下执行服务端程序。
     if (!path.isAbsolute(prefix) || /[\r\n]/.test(prefix))
       throw new Error('Package manager returned an invalid database path.')
-    binDir = tool === 'mysql' || input.platform === 'darwin' ? path.join(prefix, 'bin') : prefix
+    binDir =
+      input.platform === 'linux'
+        ? '/usr/bin'
+        : tool === 'mysql' || input.platform === 'darwin'
+          ? path.join(prefix, 'bin')
+          : prefix
   } else {
     // 直装流使用插件解析出的固定 bin 目录；Windows Memurai 的 CLI 名称不同，
     // 由 findBinary 按候选顺序兼容。
@@ -100,7 +110,10 @@ export async function installDatabaseService(
   const serverPath = await findBinary(
     binDir,
     tool === 'mysql'
-      ? [windows ? 'mysqld.exe' : 'mysqld']
+      ? [
+          windows ? 'mysqld.exe' : 'mysqld',
+          ...(input.platform === 'linux' && packageManager ? ['../sbin/mysqld'] : []),
+        ]
       : windows
         ? ['memurai.exe', 'redis-server.exe']
         : ['redis-server'],

@@ -51,8 +51,8 @@ export async function controlManagedDatabase(
     !['start', 'stop', 'restart', 'enable_autostart', 'disable_autostart'].includes(payload.action)
   )
     throw new Error('Invalid database action.')
-  if (process.platform !== 'darwin' && process.platform !== 'win32')
-    throw new Error('Database controls support macOS and Windows only.')
+  if (!['darwin', 'win32', 'linux'].includes(process.platform))
+    throw new Error('Database controls support macOS, Windows and Linux only.')
   const key = process.platform === 'win32' ? dataDir.toLowerCase() : dataDir
   if (active.has(key)) throw new Error('A database operation is already running.')
   active.add(key)

@@ -90,7 +90,7 @@ export async function fetchOfficialPythonVersions(
 }
 
 /**
- * 合并远程版本与内置快照，并通过 HEAD 验证每个版本是否提供官方安装器。
+ * 合并远程版本与内置快照，并通过 HEAD 验证每个版本是否提供对应的官方产物。
  *
  * 部分安全维护版本只有源码包，不能用于本应用的一键直装；过滤后若没有
  * 可用版本，仍回退到内置快照，避免版本源异常导致首屏为空。
@@ -100,14 +100,15 @@ export async function listPythonVersions(fetchImpl: typeof fetch = fetch): Promi
     const versions = [
       ...new Set([...(await fetchOfficialPythonVersions(fetchImpl)), ...DEFAULT_PYTHON_VERSIONS]),
     ]
-    // 安全维护版本可能只有源码；列表只提供有官方完整安装器的版本。
+    // Linux 从官方源码编译，Windows/macOS 则需要完整的原生安装器。
     const available = await Promise.all(
       versions.map(async (version) => {
-        // 官方 Windows/macOS 安装器文件名固定；只有 HEAD 成功的版本才能真正直装。
         const suffix = process.platform === 'win32' ? 'amd64.exe' : 'macos11.pkg'
+        const fileName =
+          process.platform === 'linux' ? `Python-${version}.tgz` : `python-${version}-${suffix}`
         try {
           const response = await fetchImpl(
-            `https://www.python.org/ftp/python/${version}/python-${version}-${suffix}`,
+            `https://www.python.org/ftp/python/${version}/${fileName}`,
             { method: 'HEAD', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) },
           )
           return response.ok ? version : undefined

@@ -13,7 +13,7 @@ import {
   type Page,
 } from '@playwright/test'
 
-const nativePlatform = process.platform === 'darwin' || process.platform === 'win32'
+const nativePlatform = ['darwin', 'win32', 'linux'].includes(process.platform)
 
 test.describe.configure({ timeout: 120_000 })
 
@@ -47,7 +47,7 @@ async function launchZhApp(
   )
   const app = await electron.launch({
     executablePath: resolveDevElectronExecutable(),
-    args: ['.'],
+    args: ['.', ...(process.platform === 'linux' ? ['--no-sandbox'] : [])],
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '',
@@ -253,8 +253,13 @@ async function selectGitTemplate(page: Page) {
   await page.getByRole('button', { name: 'Git 版本控制' }).click()
   await page
     .locator('select[id="git.gitManager"]')
-    .selectOption(process.platform === 'win32' ? 'scoop' : 'homebrew')
-  await page.locator('select[id="git.gitVersion"]').selectOption({ index: 0 })
+    .selectOption(
+      process.platform === 'linux'
+        ? 'package'
+        : process.platform === 'win32'
+          ? 'scoop'
+          : 'homebrew',
+    )
 }
 
 async function selectMysqlTemplate(page: Page) {
@@ -688,7 +693,7 @@ test.describe('ui shell (platform independent)', () => {
         expect(versions.every((version: string) => typeof version === 'string')).toBe(true)
       }
       for (const template of bootstrap.templates) {
-        expect(template.platforms).toContain(process.platform === 'win32' ? 'win32' : 'darwin')
+        expect(template.platforms).toContain(process.platform)
       }
     } finally {
       await app.close()

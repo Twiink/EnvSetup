@@ -52,7 +52,9 @@ export function collectPluginInstallPaths(
       const p = resolvePythonInstallPaths(input as PythonPluginParams)
       return params.pythonManager === 'conda'
         ? [p.condaDir]
-        : nativePythonTrackedPaths(input as PythonPluginParams)
+        : platform === 'linux'
+          ? [p.standalonePythonDir]
+          : nativePythonTrackedPaths(input as PythonPluginParams)
     }
     case 'git-env':
       return params.gitManager === 'git'

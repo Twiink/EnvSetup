@@ -1,0 +1,22 @@
+name: Prepare Linux
+description: Install Linux build, runtime and display dependencies on Ubuntu runners
+runs:
+  using: composite
+  steps:
+    - name: Install Linux dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends \
+          build-essential pkg-config curl unzip xz-utils gettext \
+          libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev \
+          libffi-dev liblzma-dev libgdbm-dev libncurses-dev uuid-dev tk-dev \
+          libcurl4-openssl-dev libexpat1-dev libaio1 libnuma1 libfuse2 \
+          xvfb dbus-x11
+    - name: Prepare user service manager
+      shell: bash
+      run: |
+        sudo loginctl enable-linger "$USER"
+        sudo systemctl start "user@$(id -u).service"
+        echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+        echo "XDG_CONFIG_HOME=$HOME/.config" >> "$GITHUB_ENV"

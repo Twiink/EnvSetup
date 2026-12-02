@@ -42,7 +42,8 @@ const mockApplySnapshot = vi.mocked(applySnapshot)
 const mockLoadSnapshot = vi.mocked(loadSnapshot)
 const mockReconcileSnapshotState = vi.mocked(reconcileSnapshotState)
 const mockRestoreShellConfigs = vi.mocked(restoreShellConfigs)
-const runtimePlatform = process.platform === 'win32' ? 'win32' : 'darwin'
+const runtimePlatform =
+  process.platform === 'linux' ? 'linux' : process.platform === 'win32' ? 'win32' : 'darwin'
 
 vi.mock('../../src/main/core/environment', () => ({
   isCleanupAllowedPath: vi.fn().mockReturnValue(true),
@@ -106,6 +107,16 @@ function expectElevatedRollbackCommandInvocation(callIndex: number) {
       expect.stringContaining("Start-Process -FilePath 'powershell.exe' -Verb RunAs"),
     ])
     expect(typeof call[call.length - 1]).toBe('function')
+    return
+  }
+
+  if (runtimePlatform === 'linux') {
+    expect(call[0]).toBe(process.env.GITHUB_ACTIONS === 'true' ? 'sudo' : 'pkexec')
+    expect(call[1]).toEqual(
+      process.env.GITHUB_ACTIONS === 'true'
+        ? ['-n', '-H', 'sh', '-c', 'brew uninstall git']
+        : ['sh', '-c', 'brew uninstall git'],
+    )
     return
   }
 

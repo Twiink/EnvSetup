@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   databaseLaunchAgent,
+  databaseSystemdUnit,
   databaseStartupId,
   databaseStartupArguments,
   configureDatabaseAutostart,
@@ -46,6 +47,45 @@ afterEach(async () => {
 })
 
 describe('database login startup adapters', () => {
+  it('escapes literal systemd specifiers, variables, quotes and spaces in Linux paths', () => {
+    const unit = databaseSystemdUnit({
+      ...service,
+      tool: 'mysql',
+      dataDir: '/home/demo/MySQL $data %name',
+      serverPath: '/home/demo/bin/$mysqld%"',
+      configPath: '/home/demo/MySQL $data %name/my.cnf',
+    })
+    expect(unit).toContain('WorkingDirectory="/home/demo/MySQL $data %%name"')
+    expect(unit).toContain('ExecStart="/home/demo/bin/$$mysqld%%\\""')
+    expect(unit).toContain('"--defaults-file=/home/demo/MySQL $$data %%name/my.cnf"')
+  })
+  it('registers and removes a user systemd unit on Linux', async () => {
+    vi.stubGlobal('process', {
+      ...process,
+      platform: 'linux',
+      env: { ...process.env, XDG_CONFIG_HOME: join(root, '.config') },
+    })
+    vi.mocked(execFileAsync).mockResolvedValue({ stdout: 'enabled\n', stderr: '' })
+    await configureDatabaseAutostart(service, true)
+    const file = join(root, '.config', 'systemd', 'user', `${databaseStartupId(service)}.service`)
+    const content = await readFile(file, 'utf8')
+    expect(content).toContain('WorkingDirectory=')
+    expect(content).toContain('ExecStart=')
+    expect(content).toContain('Restart=no')
+    expect(execFileAsync).toHaveBeenCalledWith(
+      'systemctl',
+      ['--user', 'enable', file],
+      expect.any(Object),
+    )
+    expect(await isDatabaseAutostartRegistered(service)).toBe(true)
+    await configureDatabaseAutostart(service, false)
+    expect(await isDatabaseAutostartRegistered(service)).toBe(false)
+    expect(execFileAsync).toHaveBeenCalledWith(
+      'systemctl',
+      ['--user', 'disable', `${databaseStartupId(service)}.service`],
+      expect.any(Object),
+    )
+  })
   it.each(['D:/Redis data/redis.conf', 'D:\\Redis data\\redis.conf'])(
     'starts Redis with a relative config from its data directory: %s',
     (configPath) => {

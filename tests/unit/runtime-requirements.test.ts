@@ -20,6 +20,26 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs())
 
 describe('runtime dependency precheck', () => {
+  it('requires Linux build tools without probing PowerShell or Xcode', async () => {
+    const result = await inspectRuntimeRequirements(
+      template('python'),
+      { 'python.pythonManager': 'python' },
+      'linux',
+    )
+    expect(result.dependencyErrors.join('\n')).toContain('make')
+    expect(result.dependencyErrors.join('\n')).toContain('cc')
+    expect(findExecutable).not.toHaveBeenCalledWith(['powershell'])
+    expect(execFileAsync).not.toHaveBeenCalled()
+  })
+  it('blocks apt installation when the distribution has no apt tools', async () => {
+    const result = await inspectRuntimeRequirements(
+      template('redis'),
+      { 'redis.redisManager': 'package' },
+      'linux',
+    )
+    expect(result.dependencyErrors.join('\n')).toContain('apt-get')
+    expect(result.elevationRequired).toBe(true)
+  })
   it('blocks Maven when no Java can be found', async () => {
     const result = await inspectRuntimeRequirements(
       template('maven'),

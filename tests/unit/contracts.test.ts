@@ -27,7 +27,7 @@ describe('contracts', () => {
   })
 
   it('defines supported platforms', () => {
-    expect(SUPPORTED_PLATFORMS).toEqual(['darwin', 'win32'])
+    expect(SUPPORTED_PLATFORMS).toEqual(['darwin', 'win32', 'linux'])
   })
 
   it('defines all plugin states', () => {

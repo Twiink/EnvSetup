@@ -115,6 +115,40 @@ it.skipIf(originalPlatform !== 'win32')(
 )
 
 describe('environment detection', () => {
+  it.skipIf(originalPlatform !== 'linux')(
+    'only marks the system Git executable for apt cleanup when the package method is selected',
+    async () => {
+      process.env.PATH = '/usr/bin'
+      const template = resolveTemplate({
+        id: 'git-template',
+        name: { 'zh-CN': 'Git', en: 'Git' },
+        version: '0.1.0',
+        platforms: ['linux'],
+        description: { 'zh-CN': 'Git', en: 'Git' },
+        plugins: [{ pluginId: 'git-env', version: '0.1.0' }],
+        defaults: {},
+        overrides: {},
+        checks: ['git'],
+      })
+      const direct = await detectTemplateEnvironments(template, { 'git.gitManager': 'git' })
+      expect(direct.find((item) => item.path === '/usr/bin/git')).toMatchObject({
+        source: 'PATH',
+        cleanupSupported: false,
+      })
+      const packaged = await detectTemplateEnvironments(template, {
+        'git.gitManager': 'package',
+      })
+      const detection = packaged.find((item) => item.path === '/usr/bin/git')!
+      expect(detection).toMatchObject({ source: 'apt', cleanupSupported: true })
+      expect(detection.id).toContain(':apt:')
+      expect(await collectCleanupTrackedPaths([detection])).toEqual([])
+      const plan = await cleanupDetectedEnvironment(detection, { dryRun: true })
+      expect(plan.plannedRemovePaths).toEqual([])
+      expect(plan.plannedCommands?.join('\n')).toContain("remove 'git'")
+      expect(executePlatformCommandWithElevationFallback).not.toHaveBeenCalled()
+    },
+  )
+
   it('detects node-managed roots from template values and current env vars', async () => {
     const installRootDir = await mkdtemp(join(tmpdir(), 'envsetup-node-'))
     process.env.NVM_DIR = await mkdtemp(join(tmpdir(), 'envsetup-nvm-'))

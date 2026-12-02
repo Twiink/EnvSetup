@@ -5,7 +5,7 @@
     "en": "Python Environment"
   },
   "version": "0.1.0",
-  "platforms": ["darwin", "win32"],
+  "platforms": ["darwin", "win32", "linux"],
   "description": {
     "zh-CN": "面向团队标准化交付的 Python 环境模板，支持 python.org 官方直接安装或 Miniconda 版本管理。",
     "en": "A team-managed Python environment template supporting python.org direct install or Miniconda version management."

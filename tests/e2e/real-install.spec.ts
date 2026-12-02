@@ -17,12 +17,14 @@ import {
 } from '@playwright/test'
 import { stopDatabasesInPaths } from '../../src/main/core/databaseService'
 import { inspectInstalledPackage } from '../../src/main/core/packageInstall'
+import { resolvePackagedExecutable } from '../helpers/electron'
 
 const isRealRun = process.env.ENVSETUP_REAL_RUN === '1'
 const isMac = process.platform === 'darwin'
 const isWindows = process.platform === 'win32'
+const isLinux = process.platform === 'linux'
 const execFileAsync = promisify(execFile)
-const gitPackageVersion = isMac ? '2.33.0' : '2.49.1'
+const gitPackageVersion = isMac ? '2.33.0' : isLinux ? '2.51.1' : '2.49.1'
 const mysqlPackageVersion = '8.4.8'
 const redisPackageVersion = '7.4.7'
 const mavenPackageVersion = '3.9.11'
@@ -110,6 +112,7 @@ async function openAdvancedControls(page: Page): Promise<void> {
  * 它不自动跳转视图，因此可以在同一页面继续断言任务状态。
  */
 async function runPrecheckCreateAndStart(page: Page, timeout: number): Promise<void> {
+  if (isLinux) timeout = Math.max(timeout, 900_000)
   await openAdvancedControls(page)
   await page.getByRole('button', { name: '运行预检' }).click()
   await expect(page.getByTestId('precheck-level-badge')).toBeVisible({ timeout: 30_000 })
@@ -125,6 +128,7 @@ async function runPrecheckCreateAndStart(page: Page, timeout: number): Promise<v
   await expect(page.getByTestId('task-status-badge')).toContainText(/成功|失败|部分成功|已取消/, {
     timeout,
   })
+  await expect(page.getByTestId('task-status-badge')).toHaveText('成功')
 }
 
 async function closeRealRunApp(app: ElectronApplication): Promise<void> {
@@ -150,64 +154,6 @@ function resolveRedisHomebrewFormula(): string {
 
 function resolveMavenHomebrewFormula(): string {
   return 'maven'
-}
-
-async function walkFiles(rootDir: string, maxDepth = 5): Promise<string[]> {
-  async function visit(currentDir: string, depth: number, acc: string[]) {
-    if (depth > maxDepth) {
-      return
-    }
-    const entries = await fs.readdir(currentDir, { withFileTypes: true })
-    for (const entry of entries) {
-      const entryPath = path.join(currentDir, entry.name)
-      acc.push(entryPath)
-      if (entry.isDirectory()) {
-        await visit(entryPath, depth + 1, acc)
-      }
-    }
-  }
-
-  const files: string[] = []
-  await visit(rootDir, 0, files)
-  return files
-}
-
-async function resolvePackagedExecutable(): Promise<string | undefined> {
-  if (process.env.ENVSETUP_ELECTRON_EXECUTABLE) {
-    return process.env.ENVSETUP_ELECTRON_EXECUTABLE
-  }
-
-  if (process.env.ENVSETUP_PACKAGED_RUN !== '1') {
-    return undefined
-  }
-
-  const distDir = path.join(process.cwd(), 'dist')
-  const files = await walkFiles(distDir, 6)
-
-  if (isMac) {
-    const appBundle = files.find((entry) => entry.endsWith('.app'))
-    if (!appBundle) {
-      throw new Error(`Packaged macOS app not found under ${distDir}`)
-    }
-    const macOsDir = path.join(appBundle, 'Contents', 'MacOS')
-    const binaries = await fs.readdir(macOsDir)
-    if (!binaries[0]) {
-      throw new Error(`Packaged macOS binary not found in ${macOsDir}`)
-    }
-    return path.join(macOsDir, binaries[0])
-  }
-
-  if (isWindows) {
-    const executable = files.find(
-      (entry) => entry.toLowerCase().includes('unpacked') && entry.toLowerCase().endsWith('.exe'),
-    )
-    if (!executable) {
-      throw new Error(`Packaged Windows executable not found under ${distDir}`)
-    }
-    return executable
-  }
-
-  return undefined
 }
 
 async function dumpTaskLogs(dataDir: string): Promise<void> {
@@ -352,19 +298,26 @@ async function launchRealRunApp(
 ): Promise<{ app: ElectronApplication; page: Page; dataDir: string }> {
   const dataDir = makeDataDir(path.basename(installRoot))
   await fs.rm(dataDir, { recursive: true, force: true })
+  if (isLinux) await fs.mkdir(path.join(dataDir, 'home'), { recursive: true })
   const executablePath = await resolvePackagedExecutable()
   const app = await electron.launch({
-    args: executablePath ? [] : ['.'],
+    args: [...(executablePath ? [] : ['.']), ...(isLinux ? ['--no-sandbox'] : [])],
     cwd: process.cwd(),
     executablePath,
     env: {
       ...process.env,
+      ELECTRON_RUN_AS_NODE: '',
       ENVSETUP_REAL_RUN: '1',
-      ENVSETUP_PACKAGED_RUN: process.env.ENVSETUP_PACKAGED_RUN,
+      ...(process.env.ENVSETUP_PACKAGED_RUN
+        ? { ENVSETUP_PACKAGED_RUN: process.env.ENVSETUP_PACKAGED_RUN }
+        : {}),
+      ...(isLinux ? { HOME: path.join(dataDir, 'home') } : {}),
       ENVSETUP_INSTALL_ROOT: installRoot,
       ENVSETUP_DATA_DIR: dataDir,
     },
   })
+  if (process.env.ENVSETUP_PACKAGED_RUN === '1')
+    expect(await app.evaluate(({ app }) => app.isPackaged)).toBe(true)
   const page = await app.firstWindow()
   pageInstallRoots.set(page, installRoot)
   appInstallRoots.set(app, installRoot)
@@ -445,7 +398,7 @@ async function createAndStartTask(
             settled = true
             window.envSetup.removeTaskProgressListener()
             reject(new Error(`Timed out waiting for task_done: ${task.id}`))
-          }, 600_000)
+          }, 1_200_000)
 
           const settle = (nextTask: Awaited<ReturnType<typeof window.envSetup.startTask>>) => {
             if (settled) {
@@ -626,6 +579,25 @@ type RealRollbackCase = {
 }
 
 const realRollbackCases: RealRollbackCase[] = [
+  ...(isLinux
+    ? [
+        {
+          name: 'git apt',
+          templateId: 'git-template',
+          buildOverrides: (installRoot: string) => ({
+            'git.gitManager': 'package',
+            'git.installRootDir': installRoot,
+          }),
+          expectInstallRootAfterInstall: false,
+          verifyInstalledState: async () => {
+            expect(await inspectInstalledPackage('git', { platform: 'linux' })).toBeDefined()
+          },
+          verifyRolledBackState: async () => {
+            expect(await inspectInstalledPackage('git', { platform: 'linux' })).toBeUndefined()
+          },
+        },
+      ]
+    : []),
   {
     name: 'node direct',
     templateId: 'node-template',
@@ -724,6 +696,8 @@ const realRollbackCases: RealRollbackCase[] = [
       if (isMac) {
         expect(await isHomebrewFormulaInstalled(resolveMavenHomebrewFormula())).toBe(true)
       }
+      if (isLinux)
+        expect(await inspectInstalledPackage('maven', { platform: 'linux' })).toBeDefined()
       if (isWindows) {
         expect(await isScoopPackageInstalled('maven')).toBe(true)
       }
@@ -732,12 +706,14 @@ const realRollbackCases: RealRollbackCase[] = [
       if (isMac) {
         expect(await isHomebrewFormulaInstalled(resolveMavenHomebrewFormula())).toBe(false)
       }
+      if (isLinux)
+        expect(await inspectInstalledPackage('maven', { platform: 'linux' })).toBeUndefined()
       if (isWindows) {
         expect(await isScoopPackageInstalled('maven')).toBe(false)
       }
     },
   },
-  ...(isMac
+  ...(isMac || isLinux
     ? [
         {
           name: 'redis direct',
@@ -762,14 +738,20 @@ const realRollbackCases: RealRollbackCase[] = [
           }),
           expectInstallRootAfterInstall: false,
           verifyInstalledState: async () => {
-            expect(
-              await isHomebrewFormulaInstalled(resolveMysqlHomebrewFormula(mysqlPackageVersion)),
-            ).toBe(true)
+            if (isLinux)
+              expect(await inspectInstalledPackage('mysql', { platform: 'linux' })).toBeDefined()
+            else
+              expect(
+                await isHomebrewFormulaInstalled(resolveMysqlHomebrewFormula(mysqlPackageVersion)),
+              ).toBe(true)
           },
           verifyRolledBackState: async () => {
-            expect(
-              await isHomebrewFormulaInstalled(resolveMysqlHomebrewFormula(mysqlPackageVersion)),
-            ).toBe(false)
+            if (isLinux)
+              expect(await inspectInstalledPackage('mysql', { platform: 'linux' })).toBeUndefined()
+            else
+              expect(
+                await isHomebrewFormulaInstalled(resolveMysqlHomebrewFormula(mysqlPackageVersion)),
+              ).toBe(false)
           },
         },
         {
@@ -782,10 +764,14 @@ const realRollbackCases: RealRollbackCase[] = [
           }),
           expectInstallRootAfterInstall: false,
           verifyInstalledState: async () => {
-            expect(await isHomebrewFormulaInstalled(resolveRedisHomebrewFormula())).toBe(true)
+            if (isLinux)
+              expect(await inspectInstalledPackage('redis', { platform: 'linux' })).toBeDefined()
+            else expect(await isHomebrewFormulaInstalled(resolveRedisHomebrewFormula())).toBe(true)
           },
           verifyRolledBackState: async () => {
-            expect(await isHomebrewFormulaInstalled(resolveRedisHomebrewFormula())).toBe(false)
+            if (isLinux)
+              expect(await inspectInstalledPackage('redis', { platform: 'linux' })).toBeUndefined()
+            else expect(await isHomebrewFormulaInstalled(resolveRedisHomebrewFormula())).toBe(false)
           },
         },
       ]
@@ -875,16 +861,16 @@ const realRollbackCases: RealRollbackCase[] = [
 
 test.describe('real install', () => {
   test.skip(!isRealRun, 'Only runs when ENVSETUP_REAL_RUN=1')
-  // Packaged E2E stays as a smoke suite. The manager/platform matrix is covered by
-  // tests/integration/action-real-cycle-matrix.test.ts and
-  // tests/integration/action-real-rollback-matrix.test.ts, while this suite verifies a
-  // small representative set of real-run flows against the packaged Electron binary.
+  // Linux covers every supported manager against the packaged binary; macOS/Windows
+  // keep their representative smoke cases. Integration tests also cover the complete
+  // version matrix, cleanup and reinstallation.
 
   // ============================================================
   // Node.js
   // ============================================================
 
-  test.skip('node direct install reaches terminal success path', async () => {
+  test('node direct install reaches terminal success path', async () => {
+    test.skip(!isLinux, 'Full Linux packaged installation coverage')
     test.setTimeout(180_000)
     const { app, page, dataDir } = await launchRealRunApp(makeInstallRoot('node-direct'))
     try {
@@ -914,7 +900,8 @@ test.describe('real install', () => {
   // Java
   // ============================================================
 
-  test.skip('java jdk install reaches terminal success path', async () => {
+  test('java jdk install reaches terminal success path', async () => {
+    test.skip(!isLinux, 'Full Linux packaged installation coverage')
     test.setTimeout(300_000)
     const { app, page, dataDir } = await launchRealRunApp(makeInstallRoot('java-jdk'))
     try {
@@ -927,8 +914,9 @@ test.describe('real install', () => {
     }
   })
 
-  test.skip('java sdkman install reaches terminal success path', async () => {
-    test.setTimeout(600_000)
+  test('java sdkman install reaches terminal success path', async () => {
+    test.skip(!isLinux, 'Full Linux packaged installation coverage')
+    test.setTimeout(isLinux ? 1_200_000 : 600_000)
     const { app, page, dataDir } = await launchRealRunApp(makeInstallRoot('java-sdkman'))
     try {
       await runJavaInstallFlow(page, '使用 SDKMAN 管理 Java')
@@ -944,8 +932,9 @@ test.describe('real install', () => {
   // Python
   // ============================================================
 
-  test.skip('python conda install reaches terminal success path', async () => {
-    test.setTimeout(600_000)
+  test('python conda install reaches terminal success path', async () => {
+    test.skip(!isLinux, 'Full Linux packaged installation coverage')
+    test.setTimeout(isLinux ? 1_200_000 : 600_000)
     const { app, page, dataDir } = await launchRealRunApp(makeInstallRoot('python-conda'))
     try {
       await runPythonInstallFlow(page, '使用 Miniconda 管理 Python', 600_000)
@@ -957,11 +946,12 @@ test.describe('real install', () => {
     }
   })
 
-  test.skip('python direct install reaches terminal success path', async () => {
-    test.setTimeout(600_000)
+  test('python direct install reaches terminal success path', async () => {
+    test.skip(!isLinux, 'Full Linux packaged installation coverage')
+    test.setTimeout(isLinux ? 1_200_000 : 600_000)
     const { app, page, dataDir } = await launchRealRunApp(makeInstallRoot('python-direct'))
     try {
-      await runPythonInstallFlow(page, '直接安装 Python', 600_000)
+      await runPythonInstallFlow(page, '直接安装 Python', isLinux ? 900_000 : 600_000)
       await dumpTaskLogs(dataDir)
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
@@ -974,8 +964,9 @@ test.describe('real install', () => {
   // Git
   // ============================================================
 
-  test.skip('git direct install reaches terminal success path', async () => {
-    test.setTimeout(300_000)
+  test('git direct install reaches terminal success path', async () => {
+    test.skip(!isLinux, 'Full Linux packaged installation coverage')
+    test.setTimeout(isLinux ? 900_000 : 300_000)
     const { app, page, dataDir } = await launchRealRunApp(makeInstallRoot('git-direct'))
     try {
       await runGitInstallFlow(page, '直接安装 Git')
@@ -989,7 +980,7 @@ test.describe('real install', () => {
 
   test.skip('git homebrew install reaches terminal success path', async () => {
     test.skip(!isMac, 'Homebrew macOS only')
-    test.setTimeout(600_000)
+    test.setTimeout(isLinux ? 1_200_000 : 600_000)
     const { app, page, dataDir } = await launchRealRunApp(makeInstallRoot('git-homebrew'))
     try {
       await runGitInstallFlow(page, '使用 Homebrew 安装 Git')
@@ -1020,7 +1011,7 @@ test.describe('real install', () => {
   // ============================================================
 
   test('mysql direct install reaches terminal success path', async () => {
-    test.setTimeout(600_000)
+    test.setTimeout(isLinux ? 1_200_000 : 600_000)
     const installRoot = makeInstallRoot('mysql-direct')
     const { app, page, dataDir } = await launchRealRunApp(installRoot)
     try {
@@ -1045,9 +1036,11 @@ test.describe('real install', () => {
       const selectedVersion =
         (await resolveTaskParamValue(dataDir, 'mysql.mysqlVersion')) ?? mysqlPackageVersion
       expect(
-        await (isMac
-          ? isHomebrewFormulaInstalled(resolveMysqlHomebrewFormula(selectedVersion))
-          : isScoopPackageInstalled('mysql')),
+        await (isLinux
+          ? inspectInstalledPackage('mysql', { platform: 'linux' }).then(Boolean)
+          : isMac
+            ? isHomebrewFormulaInstalled(resolveMysqlHomebrewFormula(selectedVersion))
+            : isScoopPackageInstalled('mysql')),
       ).toBe(true)
     } finally {
       await dumpTaskLogs(dataDir)
@@ -1056,7 +1049,7 @@ test.describe('real install', () => {
   })
 
   test('redis direct install reaches terminal success path', async () => {
-    test.setTimeout(600_000)
+    test.setTimeout(isLinux ? 1_200_000 : 600_000)
     const installRoot = makeInstallRoot('redis-direct')
     const { app, page, dataDir } = await launchRealRunApp(installRoot)
     try {
@@ -1088,9 +1081,11 @@ test.describe('real install', () => {
       await dumpTaskLogs(dataDir)
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
       expect(
-        await (isMac
-          ? isHomebrewFormulaInstalled(resolveRedisHomebrewFormula())
-          : isScoopPackageInstalled('redis')),
+        await (isLinux
+          ? inspectInstalledPackage('redis', { platform: 'linux' }).then(Boolean)
+          : isMac
+            ? isHomebrewFormulaInstalled(resolveRedisHomebrewFormula())
+            : isScoopPackageInstalled('redis')),
       ).toBe(true)
     } finally {
       await dumpTaskLogs(dataDir)
@@ -1106,9 +1101,11 @@ test.describe('real install', () => {
       await dumpTaskLogs(dataDir)
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
       expect(
-        await (isMac
-          ? isHomebrewFormulaInstalled(resolveMavenHomebrewFormula())
-          : isScoopPackageInstalled('maven')),
+        await (isLinux
+          ? inspectInstalledPackage('maven', { platform: 'linux' }).then(Boolean)
+          : isMac
+            ? isHomebrewFormulaInstalled(resolveMavenHomebrewFormula())
+            : isScoopPackageInstalled('maven')),
       ).toBe(true)
     } finally {
       await dumpTaskLogs(dataDir)
@@ -1150,10 +1147,10 @@ test.describe('real rollback via built Electron app IPC', () => {
         'maven direct',
       ])
       test.skip(
-        !packagedRollbackCases.has(testCase.name),
+        !isLinux && !packagedRollbackCases.has(testCase.name),
         'Packaged E2E keeps a small real rollback smoke set; the full manager matrix lives in integration tests.',
       )
-      test.setTimeout(600_000)
+      test.setTimeout(isLinux ? 1_200_000 : 600_000)
       const installRoot = makeInstallRoot(`rollback-${toCaseSlug(testCase.name)}`)
       await cleanupInstallRoot(installRoot)
 
@@ -1189,7 +1186,7 @@ test.describe('real rollback via built Electron app IPC', () => {
             | 'redis'
             | 'maven'
           const current = await inspectInstalledPackage(tool, {
-            platform: isWindows ? 'win32' : 'darwin',
+            platform: isLinux ? 'linux' : isWindows ? 'win32' : 'darwin',
             mysqlVersion: mysqlPackageVersion,
           })
           expect(current?.version).toBe(baseline.packageVersionBefore)

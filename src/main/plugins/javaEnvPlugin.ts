@@ -99,7 +99,8 @@ function buildSdkmanLocalJavaAlias(javaVersion: string): string {
 }
 
 /** SDKMAN 下载 CLI 时使用的平台标识。 */
-function resolveSdkmanPlatform(platform: 'darwin' | 'win32'): string {
+function resolveSdkmanPlatform(platform: JavaPluginParams['platform']): string {
+  if (platform === 'linux') return process.arch === 'arm64' ? 'linuxarm64' : 'linuxx64'
   if (platform === 'darwin') {
     return process.arch === 'x64' ? 'darwinx64' : 'darwinarm64'
   }
@@ -185,8 +186,17 @@ function resolveTemurinArch(): string {
  */
 function buildTemurinBinaryUrl(input: JavaPluginParams): string {
   const featureVersion = extractFeatureVersion(input.javaVersion)
-  const os = input.platform === 'win32' ? 'windows' : 'mac'
+  const os = input.platform === 'win32' ? 'windows' : input.platform === 'linux' ? 'linux' : 'mac'
   const arch = input.platform === 'win32' ? 'x64' : resolveTemurinArch()
+  if (input.platform === 'linux') {
+    // 版本列表可能包含 Adoptium 的 semver 后缀（+7.0.LTS），归档 tag 使用 +7。
+    const release = input.javaVersion
+      .replace(/^jdk-/, '')
+      .replace(/(\+\d+)(?:\.0)?(?:[.-]LTS)?$/i, '$1')
+    if (/^\d+$/.test(release))
+      return `${ADOPTIUM_BINARY_BASE_URL}/${featureVersion}/ga/${os}/${arch}/jdk/hotspot/normal/eclipse`
+    return `https://api.adoptium.net/v3/binary/version/jdk-${encodeURIComponent(release)}/${os}/${arch}/jdk/hotspot/normal/eclipse`
+  }
   return `${ADOPTIUM_BINARY_BASE_URL}/${featureVersion}/ga/${os}/${arch}/jdk/hotspot/normal/eclipse`
 }
 
@@ -235,7 +245,7 @@ function buildDownloadPlan(input: JavaPluginParams): DownloadArtifact[] {
     },
   ]
 
-  if (input.platform === 'darwin') {
+  if (input.platform !== 'win32') {
     return downloads
   }
 
@@ -301,11 +311,11 @@ function toJavaParams(input: PluginExecutionInput): JavaPluginParams {
     )
   }
 
-  if (input.platform !== 'darwin' && input.platform !== 'win32') {
+  if (input.platform !== 'darwin' && input.platform !== 'win32' && input.platform !== 'linux') {
     throw new Error(
       translate(locale, {
-        'zh-CN': 'java-env 仅支持 darwin 和 win32',
-        en: 'java-env supports only darwin and win32',
+        'zh-CN': 'java-env 仅支持 darwin、win32 和 linux',
+        en: 'java-env supports only darwin, win32 and linux',
       }),
     )
   }
@@ -623,7 +633,7 @@ export function buildInstallCommands(
   resolvedDownloads?: DownloadResolvedArtifact[],
   preparedSources?: PreparedJavaInstallSources,
 ): string[] {
-  if (input.platform === 'darwin') {
+  if (input.platform !== 'win32') {
     return input.javaManager === 'sdkman'
       ? buildDarwinSdkmanCommands(input, resolvedDownloads, preparedSources?.temurinArchiveDir)
       : buildDarwinStandaloneCommands(input, resolvedDownloads, preparedSources?.temurinArchiveDir)
@@ -643,7 +653,7 @@ export function buildInstallCommands(
 function buildVerifyCommands(input: JavaPluginParams): string[] {
   const installPaths = resolveJavaInstallPaths(input)
 
-  if (input.platform === 'darwin' && input.javaManager === 'sdkman') {
+  if (input.platform !== 'win32' && input.javaManager === 'sdkman') {
     const versionCheckScript = [
       `export SDKMAN_DIR=${quoteShell(installPaths.sdkmanDir)}`,
       `. ${quoteShell(`${installPaths.sdkmanDir}/bin/sdkman-init.sh`)}`,
@@ -658,7 +668,7 @@ function buildVerifyCommands(input: JavaPluginParams): string[] {
     return [versionCheckScript, whichCheckScript]
   }
 
-  if (input.platform === 'darwin') {
+  if (input.platform !== 'win32') {
     return [`${quoteShell(`${installPaths.standaloneJdkBinDir}/java`)} -version`]
   }
 

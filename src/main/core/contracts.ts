@@ -17,7 +17,12 @@ export type { AppLocale } from '../../shared/locale'
 export type { DownloadResolvedArtifact } from './download'
 
 /** 当前构建明确支持的桌面平台；其他平台在预检阶段阻断真实安装。 */
-export const SUPPORTED_PLATFORMS = ['darwin', 'win32'] as const
+export const SUPPORTED_PLATFORMS = ['darwin', 'win32', 'linux'] as const
+
+/** 将宿主平台映射为应用平台；未知平台仍由预检阻断。 */
+export function currentAppPlatform(): AppPlatform {
+  return process.platform === 'linux' ? 'linux' : process.platform === 'win32' ? 'win32' : 'darwin'
+}
 
 /**
  * 任务级状态机。
@@ -462,7 +467,7 @@ export type PythonPluginParams = PluginExecutionInput & {
 
 /** Git 插件参数；Windows 直装使用 Git for Windows 便携归档。 */
 export type GitPluginParams = PluginExecutionInput & {
-  gitManager: 'git' | 'homebrew' | 'scoop'
+  gitManager: 'git' | 'homebrew' | 'scoop' | 'package'
   gitVersion?: string
   installRootDir: string
   downloadCacheDir?: string

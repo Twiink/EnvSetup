@@ -34,7 +34,7 @@ function ensureObject(value: unknown, message: string): Record<string, unknown> 
 
 /** 收窄 manifest 平台字段，只接受应用真正实现的平台。 */
 function isPlatform(value: unknown): value is AppPlatform {
-  return value === 'darwin' || value === 'win32'
+  return value === 'darwin' || value === 'win32' || value === 'linux'
 }
 
 /** 判断版本字符串是否符合 manifest 使用的宽松 semver 语法。 */

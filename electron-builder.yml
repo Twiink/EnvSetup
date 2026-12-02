@@ -18,6 +18,7 @@ files:
   # 只打包运行必需文件；fixtures/templates 是主进程读取的内置模板。
   - out/**/*
   - fixtures/templates/**/*
+  - build/icon.png
 
 mac:
   # macOS 生成 DMG 与可分发 zip，图标使用 build-icons.sh 产出的 icns。
@@ -33,3 +34,14 @@ win:
   target:
     - nsis
     - portable
+
+linux:
+  executableName: envsetup
+  icon: build/icon.png
+  category: Development
+  maintainer: https://github.com/Twiink/EnvSetup
+  target:
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]

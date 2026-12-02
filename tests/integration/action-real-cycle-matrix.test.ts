@@ -47,6 +47,7 @@ const isRealRun = process.env.ENVSETUP_REAL_RUN === '1'
 const isCi = process.env.CI === 'true'
 const isMac = process.platform === 'darwin'
 const isWindows = process.platform === 'win32'
+const isLinux = process.platform === 'linux'
 const platform: AppPlatform = process.platform as AppPlatform
 const originalEnv = { ...process.env }
 
@@ -93,7 +94,7 @@ const nodeTestVersion = selectCiVersion('node', '20.20.1')
 const javaTestVersion = selectCiVersion('java', '21.0.6+7')
 const normalizedJavaTestVersion = javaTestVersion.replace(/\+.*/u, '')
 const pythonTestVersion = selectCiVersion('python', '3.12.10')
-const gitTestVersion = selectCiVersion('git', isMac ? '2.33.0' : '2.49.1')
+const gitTestVersion = selectCiVersion('git', isMac ? '2.33.0' : isLinux ? '2.51.1' : '2.49.1')
 const mysqlTestVersion = selectCiVersion('mysql', '8.4.8')
 const redisTestVersion = selectCiVersion('redis', '7.4.7')
 const mavenTestVersion = selectCiVersion('maven', '3.9.11')
@@ -261,6 +262,7 @@ const allRealCycleCases: RealCycleCase[] = [
       if (isWindows) {
         expect(await isScoopPackageInstalled('maven')).toBe(true)
       }
+      if (isLinux) expect(await inspectInstalledPackage('maven', { platform })).toBeDefined()
     },
     verifyRolledBackState: async () => {
       if (isMac) {
@@ -269,6 +271,7 @@ const allRealCycleCases: RealCycleCase[] = [
       if (isWindows) {
         expect(await isScoopPackageInstalled('maven')).toBe(false)
       }
+      if (isLinux) expect(await inspectInstalledPackage('maven', { platform })).toBeUndefined()
     },
   },
   {
@@ -312,9 +315,11 @@ const allRealCycleCases: RealCycleCase[] = [
         mysqlManager: 'package',
         mysqlVersion: mysqlTestVersion,
       }),
-    verifyPattern: isMac
-      ? new RegExp(`${escapeRegExp(resolveVersionSeries(mysqlTestVersion))}\\.`, 'i')
-      : new RegExp(escapeRegExp(mysqlTestVersion), 'i'),
+    verifyPattern: isLinux
+      ? /Ver\s+\d+\.\d+/i
+      : isMac
+        ? new RegExp(`${escapeRegExp(resolveVersionSeries(mysqlTestVersion))}\\.`, 'i')
+        : new RegExp(escapeRegExp(mysqlTestVersion), 'i'),
     expectInstallRootAfterInstall: false,
     verifyInstalledState: async () => {
       if (isMac) {
@@ -325,6 +330,7 @@ const allRealCycleCases: RealCycleCase[] = [
       if (isWindows) {
         expect(await isScoopPackageInstalled('mysql')).toBe(true)
       }
+      if (isLinux) expect(await inspectInstalledPackage('mysql', { platform })).toBeDefined()
     },
     verifyRolledBackState: async () => {
       if (isMac) {
@@ -335,6 +341,7 @@ const allRealCycleCases: RealCycleCase[] = [
       if (isWindows) {
         expect(await isScoopPackageInstalled('mysql')).toBe(false)
       }
+      if (isLinux) expect(await inspectInstalledPackage('mysql', { platform })).toBeUndefined()
     },
   },
   {
@@ -364,7 +371,9 @@ const allRealCycleCases: RealCycleCase[] = [
         redisManager: 'package',
         redisVersion: redisTestVersion,
       }),
-    verifyPattern: isMac ? /Redis server\s+v=/i : new RegExp(escapeRegExp(redisTestVersion), 'i'),
+    verifyPattern: !isWindows
+      ? /Redis server\s+v=/i
+      : new RegExp(escapeRegExp(redisTestVersion), 'i'),
     expectInstallRootAfterInstall: false,
     verifyInstalledState: async () => {
       if (isMac) {
@@ -373,6 +382,7 @@ const allRealCycleCases: RealCycleCase[] = [
       if (isWindows) {
         expect(await isScoopPackageInstalled('redis')).toBe(true)
       }
+      if (isLinux) expect(await inspectInstalledPackage('redis', { platform })).toBeDefined()
     },
     verifyRolledBackState: async () => {
       if (isMac) {
@@ -381,8 +391,31 @@ const allRealCycleCases: RealCycleCase[] = [
       if (isWindows) {
         expect(await isScoopPackageInstalled('redis')).toBe(false)
       }
+      if (isLinux) expect(await inspectInstalledPackage('redis', { platform })).toBeUndefined()
     },
   },
+  ...(isLinux
+    ? [
+        {
+          name: 'Git apt',
+          tool: 'git',
+          pluginId: 'git-env',
+          plugin: gitEnvPlugin,
+          templateId: 'git-template',
+          ciVersionGate: '2.51.1',
+          buildParams: (installRootDir: string) =>
+            withSharedCaches({ installRootDir, gitManager: 'package', gitVersion: gitTestVersion }),
+          verifyPattern: /git version\s+\d+\.\d+\.\d+/i,
+          expectInstallRootAfterInstall: false,
+          verifyInstalledState: async () => {
+            expect(await inspectInstalledPackage('git', { platform })).toBeDefined()
+          },
+          verifyRolledBackState: async () => {
+            expect(await inspectInstalledPackage('git', { platform })).toBeUndefined()
+          },
+        } satisfies RealCycleCase,
+      ]
+    : []),
   ...(isMac
     ? [
         {
@@ -731,7 +764,7 @@ async function hydrateDetectionEnvironment(
       dryRun: false,
     } as Parameters<typeof resolvePythonInstallPaths>[0])
     process.env.CONDA_PREFIX = installPaths.condaEnvDir
-    if (platform === 'darwin') {
+    if (platform !== 'win32') {
       prependProcessPath(join(installPaths.condaDir, 'bin'))
     }
   }
@@ -905,6 +938,9 @@ function isRelevantCleanupDetection(
     )
   }
 
+  if (isLinux && detection.source === 'apt')
+    return testCase.name.endsWith('package') || testCase.name === 'Git apt'
+
   if (testCase.tool === 'mysql') {
     return isMac
       ? isHomebrewMysqlPath(detection.path) || isHomebrewMysqlPath(detection.cleanupPath)
@@ -1047,7 +1083,8 @@ describe.skipIf(!isRealRun)('action real cycle matrix', () => {
         expect(cleanupTargets.length).toBeGreaterThan(0)
 
         const cleanupTrackedPaths = await collectCleanupTrackedPaths(cleanupTargets)
-        expect(cleanupTrackedPaths.length).toBeGreaterThan(0)
+        if (!(isLinux && testCase.expectInstallRootAfterInstall === false))
+          expect(cleanupTrackedPaths.length).toBeGreaterThan(0)
 
         logRealCyclePhase(testCase, 'cleanup', 'snapshotting pre-cleanup state')
         await updateSnapshotMeta(

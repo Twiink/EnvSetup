@@ -30,9 +30,10 @@ import { collectTemplateDownloadArtifacts, runTemplateNetworkChecks } from './ne
 import { inspectRuntimeRequirements } from './runtimeRequirements'
 import { mapTemplateValuesToPluginParams } from './template'
 import { resolveUserPath } from './userPaths'
+import { currentAppPlatform, SUPPORTED_PLATFORMS, type AppPlatform } from './contracts'
 
-/** 应用只承诺支持 macOS x64/arm64 与 Windows x64。 */
-function isSupportedArchForPlatform(platform: 'darwin' | 'win32', arch: string): boolean {
+/** 支持 macOS x64/arm64、Windows x64 与 Linux x64。 */
+function isSupportedArchForPlatform(platform: AppPlatform, arch: string): boolean {
   if (platform === 'darwin') {
     return arch === 'x64' || arch === 'arm64'
   }
@@ -88,7 +89,7 @@ export async function buildRuntimePrecheckInput(
 
   // 汇总插件声明的可写路径，预检阶段会逐个验证是否可写。
   const writablePaths: string[] = []
-  const currentPlatform = process.platform === 'win32' ? 'win32' : 'darwin'
+  const currentPlatform = currentAppPlatform()
 
   for (const plugin of template.plugins) {
     const pluginParams = mapTemplateValuesToPluginParams(plugin.pluginId, values)
@@ -150,7 +151,7 @@ export async function buildRuntimePrecheckInput(
 
   return {
     platformSupported:
-      (process.platform === 'darwin' || process.platform === 'win32') &&
+      SUPPORTED_PLATFORMS.some((platform) => platform === process.platform) &&
       template.platforms.includes(currentPlatform),
     archSupported: isSupportedArchForPlatform(currentPlatform, process.arch),
     writable: (

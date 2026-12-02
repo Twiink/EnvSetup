@@ -1,3 +1,4 @@
+import { currentAppPlatform } from './contracts'
 /**
  * 文件系统、环境变量与 shell 配置的内容寻址快照系统。
  *
@@ -285,7 +286,7 @@ export async function createSnapshot(options: {
   const files: Snapshot['files'] = {}
   const directories: NonNullable<Snapshot['directories']> = {}
   const symlinks: NonNullable<Snapshot['symlinks']> = {}
-  const currentPlatform = (process.platform === 'win32' ? 'win32' : 'darwin') as AppPlatform
+  const currentPlatform = currentAppPlatform()
   const pendingPaths: string[] = []
   const queuedPaths = new Set<string>()
   // 限制并发读取，避免对慢磁盘/网络卷同时打开过多文件；队列使用 pop 实现 DFS。
@@ -805,7 +806,7 @@ export async function applySnapshot(options: ApplySnapshotOptions): Promise<Appl
   const snapshotDirectoryPaths = Object.keys(snapshotDirectories)
   const snapshotSymlinkPaths = Object.keys(snapshotSymlinks)
   const pathSeparator = process.platform === 'win32' ? '\\' : '/'
-  const currentPlatform = (process.platform === 'win32' ? 'win32' : 'darwin') as AppPlatform
+  const currentPlatform = currentAppPlatform()
 
   /**
    * 在已排序的绝对路径数组中二分查找 rootPath 的后代。
@@ -1187,7 +1188,7 @@ export async function reconcileSnapshotState(options: {
     ),
   )
   const pathSeparator = process.platform === 'win32' ? '\\' : '/'
-  const currentPlatform = (process.platform === 'win32' ? 'win32' : 'darwin') as AppPlatform
+  const currentPlatform = currentAppPlatform()
   const result: ReconcileSnapshotStateResult = {
     directoriesRemoved: 0,
     errors: [],
@@ -1302,8 +1303,7 @@ export async function restoreShellConfigs(
   options: { allowElevation?: boolean; platform?: AppPlatform; missingPaths?: string[] } = {},
 ): Promise<number> {
   const objectsDir = join(baseDir, 'objects')
-  const currentPlatform =
-    options.platform ?? ((process.platform === 'win32' ? 'win32' : 'darwin') as AppPlatform)
+  const currentPlatform = options.platform ?? currentAppPlatform()
   let count = 0
   const errors: string[] = []
 

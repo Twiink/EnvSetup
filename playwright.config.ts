@@ -13,6 +13,7 @@ export default defineConfig({
   timeout: 30_000,
   // 真实安装会修改系统环境，禁止多个用例并发运行。
   fullyParallel: false,
+  workers: 1,
   use: {
     // 只在失败时保留诊断材料，减少测试产物体积。
     screenshot: 'only-on-failure',

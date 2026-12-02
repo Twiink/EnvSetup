@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, win32 } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
 import type { DatabaseService } from './databaseService'
 import { execFileAsync } from './exec'
 
@@ -9,7 +9,7 @@ import { execFileAsync } from './exec'
  * 数据库登录启动配置的生成与注册。
  *
  * macOS 使用当前用户的 LaunchAgent plist，Windows 使用当前用户登录计划任务；
- * 两者都只启动本任务登记的数据目录和配置文件，不注册系统级服务。启动 ID 由
+ * Linux 使用用户级 systemd；各平台只启动本任务登记的数据目录和配置文件。启动 ID 由
  * 数据目录哈希生成，保证同一数据目录幂等、不同目录互不覆盖。
  */
 
@@ -77,10 +77,38 @@ export function windowsDatabaseStartupCommand(service: DatabaseService, enabled:
   ].join('; ')
 }
 
+/** systemd 字符串同时转义路径中的引号、换行、百分号与变量替换。 */
+const systemdQuote = (value: string) =>
+  `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%').replace(/\n/g, '\\n').replace(/\r/g, '\\r')}"`
+
+export function databaseSystemdUnit(service: DatabaseService): string {
+  return `[Unit]
+Description=EnvSetup ${service.tool}
+
+[Service]
+Type=simple
+WorkingDirectory=${systemdQuote(service.dataDir)}
+ExecStart=${[service.serverPath, ...databaseStartupArguments(service)].map((value) => systemdQuote(value).replace(/\$/g, '$$$$')).join(' ')}
+Restart=no
+
+[Install]
+WantedBy=default.target
+`
+}
+
+function linuxUnitPath(service: DatabaseService): string {
+  return join(
+    process.env.XDG_CONFIG_HOME || join(homedir(), '.config'),
+    'systemd',
+    'user',
+    `${databaseStartupId(service)}.service`,
+  )
+}
+
 /**
  * 注册或撤销当前用户的数据库登录启动项。
  *
- * macOS 写 LaunchAgent plist，Windows 注册当前用户计划任务；其他平台仅在
+ * macOS 写 LaunchAgent plist，Windows 注册当前用户计划任务，Linux 写用户 systemd；其他平台仅在
  * 尝试开启时抛错，关闭操作可安全忽略。
  */
 export async function configureDatabaseAutostart(
@@ -101,11 +129,52 @@ export async function configureDatabaseAutostart(
       ['-NoProfile', '-Command', windowsDatabaseStartupCommand(service, enabled)],
       { timeout: 30_000 },
     )
-  } else if (enabled) throw new Error('Database login startup supports macOS and Windows only.')
+  } else if (process.platform === 'linux') {
+    const file = linuxUnitPath(service)
+    const name = `${databaseStartupId(service)}.service`
+    if (!enabled) {
+      try {
+        await readFile(file)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+        throw error
+      }
+      await execFileAsync('systemctl', ['--user', 'disable', name], { timeout: 30_000 })
+      await rm(file, { force: true })
+    } else {
+      await mkdir(dirname(file), { recursive: true })
+      await writeFile(file, databaseSystemdUnit(service), { mode: 0o600 })
+      await execFileAsync('systemctl', ['--user', 'daemon-reload'], { timeout: 30_000 })
+      // 不使用 --now：运行中的实例由服务面板管理，避免重复启动。
+      await execFileAsync('systemctl', ['--user', 'enable', file], { timeout: 30_000 })
+    }
+    await execFileAsync('systemctl', ['--user', 'daemon-reload'], { timeout: 30_000 })
+  } else if (enabled)
+    throw new Error('Database login startup supports macOS, Windows and Linux only.')
 }
 
 /** 比较磁盘上的自启配置与当前服务参数是否一致；文件缺失视为未注册。 */
 export async function isDatabaseAutostartRegistered(service: DatabaseService): Promise<boolean> {
+  if (process.platform === 'linux') {
+    try {
+      if ((await readFile(linuxUnitPath(service), 'utf8')) !== databaseSystemdUnit(service))
+        return false
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+      throw error
+    }
+    try {
+      const { stdout } = await execFileAsync(
+        'systemctl',
+        ['--user', 'is-enabled', `${databaseStartupId(service)}.service`],
+        { timeout: 10_000 },
+      )
+      return stdout.trim() === 'enabled'
+    } catch (error) {
+      if ((error as { code?: number }).code === 1) return false
+      throw error
+    }
+  }
   if (process.platform === 'darwin') {
     try {
       return (

@@ -1,3 +1,4 @@
+import { linuxPackageCommand } from '../core/linuxPackages'
 import { createDownloadReporter, reportInstallationPhase } from '../core/progress'
 /**
  * MySQL 安装插件（官方归档/包管理器 + 本地服务初始化）。
@@ -109,6 +110,7 @@ function buildDirectArchiveFileName(input: MysqlPluginParams): string {
     return `mysql-${selectedVersion}-winx64.zip`
   }
 
+  if (input.platform === 'linux') return `mysql-${selectedVersion}-linux-glibc2.28-x86_64.tar.xz`
   const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64'
   return `mysql-${selectedVersion}-macos15-${arch}.tar.gz`
 }
@@ -124,7 +126,7 @@ function buildDirectArchiveUrl(input: MysqlPluginParams): string {
 
 /** 从归档文件名去掉扩展名，得到官方压缩包展开后的目录名。 */
 function buildDirectExtractedDirName(input: MysqlPluginParams): string {
-  return buildDirectArchiveFileName(input).replace(/\.tar\.gz$|\.zip$/u, '')
+  return buildDirectArchiveFileName(input).replace(/\.tar\.(?:gz|xz)$|\.zip$/u, '')
 }
 
 /**
@@ -133,6 +135,7 @@ function buildDirectExtractedDirName(input: MysqlPluginParams): string {
  * 直装流下载官方归档；包管理器流下载 Homebrew/Scoop bootstrap 脚本。
  */
 function buildDownloadPlan(input: MysqlPluginParams): DownloadArtifact[] {
+  if (input.platform === 'linux' && input.mysqlManager === 'package') return []
   if (input.mysqlManager === 'mysql') {
     return [
       {
@@ -142,9 +145,11 @@ function buildDownloadPlan(input: MysqlPluginParams): DownloadArtifact[] {
         official: true,
         fileName: buildDirectArchiveFileName(input),
         note:
-          input.platform === 'darwin'
-            ? 'Download the official MySQL Community Server macOS archive.'
-            : 'Download the official MySQL Community Server Windows noinstall archive.',
+          input.platform === 'linux'
+            ? 'Download the official MySQL Community Server Linux archive.'
+            : input.platform === 'darwin'
+              ? 'Download the official MySQL Community Server macOS archive.'
+              : 'Download the official MySQL Community Server Windows noinstall archive.',
       },
     ]
   }
@@ -205,11 +210,11 @@ function toMysqlParams(input: PluginExecutionInput): MysqlPluginParams {
     )
   }
 
-  if (input.platform !== 'darwin' && input.platform !== 'win32') {
+  if (input.platform !== 'darwin' && input.platform !== 'win32' && input.platform !== 'linux') {
     throw new Error(
       translate(locale, {
-        'zh-CN': 'mysql-env 仅支持 darwin 和 win32',
-        en: 'mysql-env supports only darwin and win32',
+        'zh-CN': 'mysql-env 仅支持 darwin、win32 和 linux',
+        en: 'mysql-env supports only darwin, win32 and linux',
       }),
     )
   }
@@ -249,7 +254,7 @@ function buildDarwinDirectCommands(
   return [
     `mkdir -p ${quoteShell(installPaths.installRootDir)}`,
     `rm -rf ${quoteShell(installPaths.standaloneMysqlDir)} ${quoteShell(extractedDir)}`,
-    `tar -xzf ${quoteShell(archivePath)} -C ${quoteShell(installPaths.installRootDir)}`,
+    `tar -xf ${quoteShell(archivePath)} -C ${quoteShell(installPaths.installRootDir)}`,
     `mv ${quoteShell(extractedDir)} ${quoteShell(installPaths.standaloneMysqlDir)}`,
     `chmod +x ${quoteShell(`${installPaths.standaloneMysqlBinDir}/mysql`)} ${quoteShell(`${installPaths.standaloneMysqlBinDir}/mysqld`)}`,
     `export MYSQL_HOME=${quoteShell(installPaths.standaloneMysqlDir)} && export PATH="${installPaths.standaloneMysqlBinDir}:$PATH" && ${quoteShell(`${installPaths.standaloneMysqlBinDir}/mysql`)} --version`,
@@ -314,6 +319,8 @@ function buildInstallCommands(
   input: MysqlPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
 ): string[] {
+  if (input.platform === 'linux' && input.mysqlManager === 'package')
+    return [linuxPackageCommand('mysql', 'install')]
   if (input.mysqlManager === 'mysql') {
     return input.platform === 'win32'
       ? buildWin32DirectCommands(input, resolvedDownloads)
@@ -358,6 +365,8 @@ function buildWin32VerifyCommands(input: MysqlPluginParams): string[] {
 
 /** 按平台选择 MySQL 客户端版本验证命令。 */
 function buildVerifyCommands(input: MysqlPluginParams): string[] {
+  if (input.platform === 'linux' && input.mysqlManager === 'package')
+    return ['/usr/bin/mysql --version']
   return input.platform === 'win32'
     ? buildWin32VerifyCommands(input)
     : buildDarwinVerifyCommands(input)
@@ -369,6 +378,8 @@ function buildVerifyCommands(input: MysqlPluginParams): string[] {
  * 直装流依赖快照协调目录；包管理器流卸载公式/包并清理 MySQL shim。
  */
 function buildRollbackCommands(input: MysqlPluginParams): string[] {
+  if (input.platform === 'linux' && input.mysqlManager === 'package')
+    return [linuxPackageCommand('mysql', 'uninstall')]
   if (input.mysqlManager === 'mysql') {
     return []
   }
