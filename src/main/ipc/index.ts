@@ -681,17 +681,7 @@ async function finalizeBackgroundTask(
     }
   }
 
-  taskCache.set(nextTask.id, nextTask)
   await persistTask(nextTask, paths.tasksDir)
-  emitTaskProgress({
-    taskId: nextTask.id,
-    pluginId: 'task',
-    type: 'task_done',
-    message: `Task ${nextTask.status}`,
-    timestamp: new Date().toISOString(),
-    taskSnapshot: nextTask,
-  })
-
   return nextTask
 }
 
@@ -780,6 +770,18 @@ async function beginTaskExecution(options: {
     .finally(() => {
       runningTaskControllers.delete(runningTask.id)
       runningTaskExecutions.delete(runningTask.id)
+    })
+    .then((nextTask) => {
+      // 界面收到完成通知后可以立即关闭，退出守卫此时必须看到任务已结束。
+      emitTaskProgress({
+        taskId: nextTask.id,
+        pluginId: 'task',
+        type: 'task_done',
+        message: `Task ${nextTask.status}`,
+        timestamp: new Date().toISOString(),
+        taskSnapshot: nextTask,
+      })
+      return nextTask
     })
 
   runningTaskControllers.set(runningTask.id, controller)

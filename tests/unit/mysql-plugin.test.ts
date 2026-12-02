@@ -115,7 +115,7 @@ describe('mysql env plugin', () => {
     })
 
     expect(result.version).toBe('8.4.8')
-    expect(result.commands.join('\n')).toContain('scoop install mysql@8.4.8')
+    expect(result.commands.join('\n')).toContain('scoop install mysql@8.4.8; exit $LASTEXITCODE')
     expect(result.commands.join('\n')).not.toContain('New-Item -ItemType Directory -Force')
     expect(result.rollbackCommands?.join('\n')).toContain('scoop uninstall mysql')
     expect(result.envChanges).toEqual(
@@ -123,6 +123,28 @@ describe('mysql env plugin', () => {
         expect.objectContaining({ key: 'PATH', value: '%USERPROFILE%\\scoop\\shims' }),
       ]),
     )
+  })
+
+  it('verifies a Scoop install with the client in the active package directory', async () => {
+    const input = {
+      mysqlManager: 'package',
+      mysqlVersion: '8.4.8',
+      installRootDir: 'C:\\envsetup\\mysql',
+      platform: 'win32' as const,
+    }
+    const installResult = await mysqlEnvPlugin.install({ ...input, dryRun: true })
+    const result = await mysqlEnvPlugin.verify({ ...input, dryRun: false, installResult })
+
+    expect(execFileMock).toHaveBeenLastCalledWith(
+      'powershell',
+      expect.arrayContaining([
+        expect.stringContaining('& $scoop prefix mysql'),
+        expect.stringContaining("$mysqlBin = Join-Path $prefix 'bin\\mysql.exe'"),
+        expect.stringContaining('& $mysqlBin --version; exit $LASTEXITCODE'),
+      ]),
+      expect.any(Function),
+    )
+    expect(result).toMatchObject({ status: 'verified_success', version: '8.4.8' })
   })
 
   it('returns localized dry-run verify copy in english for direct installs', async () => {

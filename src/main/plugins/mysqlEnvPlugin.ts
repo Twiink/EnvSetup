@@ -311,7 +311,7 @@ function buildWin32PackageCommands(
   const resolveScoopCmd = buildResolveScoopCommand()
   const packageToken = resolveMysqlScoopPackage(input)
   return [
-    `${resolveScoopCmd}; if (-not $scoop) { function Get-ExecutionPolicy { 'ByPass' }; & ${quotePowerShell(installerPath)} -RunAsAdmin:$false; ${resolveScoopCmd}; if (-not $scoop) { throw 'Scoop bootstrap failed.' } }; & $scoop install ${packageToken}`,
+    `${resolveScoopCmd}; if (-not $scoop) { function Get-ExecutionPolicy { 'ByPass' }; & ${quotePowerShell(installerPath)} -RunAsAdmin:$false; ${resolveScoopCmd}; if (-not $scoop) { throw 'Scoop bootstrap failed.' } }; & $scoop install ${packageToken}; exit $LASTEXITCODE`,
   ]
 }
 
@@ -349,7 +349,7 @@ function buildDarwinVerifyCommands(input: MysqlPluginParams): string[] {
   ]
 }
 
-/** Windows 验证命令：直装走固定 bin，Scoop 走 shim 候选。 */
+/** Windows 验证命令：直装走固定 bin，Scoop 使用当前安装目录中的客户端。 */
 function buildWin32VerifyCommands(input: MysqlPluginParams): string[] {
   const installPaths = resolveMysqlInstallPaths(input)
 
@@ -360,7 +360,16 @@ function buildWin32VerifyCommands(input: MysqlPluginParams): string[] {
   }
 
   return [
-    `${buildResolveScoopCommand()}; if (-not $scoop) { throw 'Scoop not found.' }; $shimDir = Split-Path $scoop -Parent; $mysqlCandidates = @((Join-Path $shimDir 'mysql.exe'), (Join-Path $shimDir 'mysql.cmd'), (Join-Path $shimDir 'mysqld.exe'), (Join-Path $shimDir 'mysqld.cmd')); $mysqlBin = $mysqlCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1; if (-not $mysqlBin) { throw 'Failed to locate MySQL shim.' }; & $mysqlBin --version`,
+    [
+      buildResolveScoopCommand(),
+      "if (-not $scoop) { throw 'Scoop not found.' }",
+      '$prefix = (& $scoop prefix mysql | Out-String).Trim()',
+      "if ($LASTEXITCODE -ne 0 -or $prefix -match '[\\r\\n]' -or -not [System.IO.Path]::IsPathRooted($prefix)) { throw 'Scoop could not locate the installed MySQL package.' }",
+      "$mysqlBin = Join-Path $prefix 'bin\\mysql.exe'",
+      "if (-not (Test-Path -LiteralPath $mysqlBin -PathType Leaf)) { throw 'MySQL client not found in the Scoop package.' }",
+      '& $mysqlBin --version',
+      'exit $LASTEXITCODE',
+    ].join('; '),
   ]
 }
 

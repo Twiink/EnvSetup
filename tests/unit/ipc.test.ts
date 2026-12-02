@@ -7,7 +7,12 @@ import { tmpdir } from 'node:os'
 import { join, normalize, resolve } from 'node:path'
 
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { InstallTask, Primitive, Snapshot } from '../../src/main/core/contracts'
+import type {
+  InstallTask,
+  Primitive,
+  Snapshot,
+  TaskProgressEvent,
+} from '../../src/main/core/contracts'
 import type { CreateTaskInput } from '../../src/main/core/task'
 
 type IpcHandler = (event: unknown, ...args: unknown[]) => Promise<unknown> | unknown
@@ -792,6 +797,13 @@ describe('registerIpcHandlers', () => {
   it('starts task in background, returns running state immediately, then finalizes on success', async () => {
     const snapshotMod = await import('../../src/main/core/snapshot')
     const taskMod = await import('../../src/main/core/task')
+    const { hasActiveOperations } = await import('../../src/main/ipc/index')
+    const activeAtCompletion: boolean[] = []
+    send.mockImplementation((channel, event: TaskProgressEvent) => {
+      if (channel === 'task:progress' && event.taskId === 'task-1' && event.type === 'task_done') {
+        activeAtCompletion.push(hasActiveOperations())
+      }
+    })
 
     const result = await handlers.get('task:start')?.({}, 'task-1')
 
@@ -823,6 +835,7 @@ describe('registerIpcHandlers', () => {
       )
       expect(snapshotMod.markSnapshotDeletable).toHaveBeenCalledWith('/tmp/snapshots', 'snapshot-1')
     })
+    expect(activeAtCompletion).toEqual([false])
   })
 
   it('does not start installation when its rollback snapshot fails', async () => {
