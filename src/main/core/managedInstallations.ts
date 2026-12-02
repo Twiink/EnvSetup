@@ -188,14 +188,16 @@ export async function uninstallPlan(
   platform: AppPlatform,
   removeData: boolean,
 ) {
-  const targets = installationPaths(plugin, platform)
   const manager = managerOf(plugin)
+  const packageManaged = isPackage(manager)
+  // apt owns the binaries. Only application-managed data belongs in the snapshot.
+  const targets = platform === 'linux' && packageManaged ? [] : installationPaths(plugin, platform)
   const root = String(plugin.params.installRootDir ?? '')
   const version = String(plugin.params[`${prefixOf(plugin)}Version`] ?? versionOf(plugin))
   const path = platform === 'win32' ? win32 : posix
   const commands: string[] = []
   const metadataPaths: string[] = []
-  if (isPackage(manager)) {
+  if (packageManaged) {
     // 显式卸载只调用所选包的官方命令，保留共享管理器。
     commands.push(packageActionCommand(plugin, platform, 'uninstall'))
   } else if (manager === 'nvm') {
@@ -241,7 +243,7 @@ export async function uninstallPlan(
   }
   const dataDir = plugin.params.dataDir
   if (removeData && typeof dataDir === 'string') targets.push(dataDir)
-  const removePaths = isPackage(manager)
+  const removePaths = packageManaged
     ? removeData && typeof dataDir === 'string'
       ? [dataDir]
       : []

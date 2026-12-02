@@ -352,12 +352,19 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run --auto-servernum npm run test:e2e:dev
 
-      - name: Run desktop E2E on macOS and Windows
-        if: runner.os != 'Linux'
+      - name: Run desktop E2E on macOS
+        if: runner.os == 'macOS'
         run: npm run test:e2e:dev
 
       - name: Build unpacked packaged app
         run: npm run pack
+
+      - name: Run desktop E2E against the unpacked app on Windows
+        if: runner.os == 'Windows'
+        env:
+          DEBUG: pw:browser
+          ENVSETUP_PACKAGED_RUN: '1'
+        run: npm run test:e2e:ui
 
       - name: Prepare Linux package baseline for packaged E2E
         if: runner.os == 'Linux'

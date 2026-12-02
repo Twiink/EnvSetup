@@ -433,7 +433,9 @@ describe('resumable downloads', () => {
     const [download] = await downloadArtifacts({ ...options, fetchImpl })
     expect(fetchImpl).toHaveBeenCalledWith(
       options.downloads[0].url,
-      expect.objectContaining({ headers: { Range: 'bytes=3-', 'If-Range': '"same-file"' } }),
+      expect.objectContaining({
+        headers: { 'Accept-Encoding': 'identity', Range: 'bytes=3-', 'If-Range': '"same-file"' },
+      }),
     )
     expect(await readFile(download.localPath)).toEqual(Buffer.from([1, 2, 3, 4, 5]))
   })
@@ -458,6 +460,25 @@ describe('resumable downloads', () => {
     const [download] = await downloadArtifacts({ ...options, fetchImpl })
     expect(await readFile(download.localPath, 'utf8')).toBe('fresh')
     expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+  it('restarts without Range when a resume response uses compression', async () => {
+    const options = await interrupted()
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('partial', {
+          status: 206,
+          headers: { 'content-encoding': 'gzip', 'content-range': 'bytes 3-4/5' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response('fresh'))
+    const [download] = await downloadArtifacts({ ...options, fetchImpl })
+    expect(fetchImpl).toHaveBeenNthCalledWith(
+      2,
+      options.downloads[0].url,
+      expect.objectContaining({ headers: { 'Accept-Encoding': 'identity' } }),
+    )
+    expect(await readFile(download.localPath, 'utf8')).toBe('fresh')
   })
   it('rejects inconsistent Content-Range without promoting partial bytes into the cache', async () => {
     const options = await interrupted()

@@ -352,14 +352,20 @@ async function downloadArtifact(options: {
     signal: options.signal,
     headers: offset ? { Range: `bytes=${offset}-`, 'If-Range': validator! } : undefined,
   })
-  if (response.status === 416) {
+  // Fetch 自动解码正文。压缩响应头的长度和 Range 都以传输字节为准。
+  const encoding = response.headers.get('content-encoding')?.trim().toLowerCase()
+  const encoded = Boolean(encoding && encoding !== 'identity')
+  const partialResponse = response.status === 206
+  if (response.status === 416 || (offset > 0 && partialResponse && encoded)) {
     await response.body?.cancel()
     await rm(partial, { force: true })
     await rm(metadata, { force: true })
     return downloadArtifact(options)
   }
-  const range = response.headers.get('content-range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/)
-  if (response.status === 206 && (!range || Number(range[1]) !== offset)) {
+  const range = partialResponse
+    ? response.headers.get('content-range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/)
+    : undefined
+  if (partialResponse && (encoded || !range || Number(range[1]) !== offset)) {
     await response.body?.cancel()
     await rm(partial, { force: true })
     await rm(metadata, { force: true })
@@ -368,8 +374,8 @@ async function downloadArtifact(options: {
       'Server returned an invalid resume range; retry the download.',
     )
   }
-  if (response.status !== 206) offset = 0
-  const length = Number(response.headers.get('content-length')) || undefined
+  if (!partialResponse) offset = 0
+  const length = encoded ? undefined : Number(response.headers.get('content-length')) || undefined
   const total = range ? Number(range[3]) : length
   const started = Date.now()
   let received = offset
@@ -395,9 +401,8 @@ async function downloadArtifact(options: {
     await rm(metadata, { force: true })
     return downloadArtifact(options)
   }
-  await writeFile(metadata, JSON.stringify({ validator: nextValidator ?? validator }), {
-    mode: 0o600,
-  })
+  const resumeValidator = encoded ? undefined : (nextValidator ?? (offset ? validator : undefined))
+  await writeFile(metadata, JSON.stringify({ validator: resumeValidator }), { mode: 0o600 })
   const file = await open(partial, offset ? 'a' : 'w', 0o600)
   report()
   const reader = response.body?.getReader()
@@ -472,13 +477,15 @@ async function fetchDownloadPayload(options: {
   signal?: AbortSignal
   headers?: Record<string, string>
 }): Promise<Response> {
+  // 请求未压缩的传输编码，让 Range 偏移与缓存文件中的字节一致。
+  const headers = { 'Accept-Encoding': 'identity', ...options.headers }
   // 第一步只请求规划器给出的 URL；内容类型不是 JSON 时它就是最终文件响应。
   const initialResponse = await fetchWithRetry({
     url: options.download.url,
     fetchImpl: options.fetchImpl,
     retryCount: options.retryCount,
     signal: options.signal,
-    headers: options.headers,
+    headers,
   })
 
   const contentType = initialResponse.headers.get('content-type') ?? ''
@@ -510,7 +517,7 @@ async function fetchDownloadPayload(options: {
     fetchImpl: options.fetchImpl,
     retryCount: options.retryCount,
     signal: options.signal,
-    headers: options.headers,
+    headers,
   })
 }
 

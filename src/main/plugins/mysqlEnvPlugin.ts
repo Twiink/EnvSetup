@@ -236,12 +236,12 @@ function toMysqlParams(input: PluginExecutionInput): MysqlPluginParams {
 }
 
 /**
- * macOS 直装命令。
+ * macOS 与 Linux 直装命令。
  *
- * 解压官方 tar.gz 并移动为稳定目录；只修改用户安装根中的 MySQL 文件，
+ * 解压官方归档并移动为稳定目录；只修改用户安装根中的 MySQL 文件，
  * 不注册系统服务，服务初始化由 databaseInstall 负责。
  */
-function buildDarwinDirectCommands(
+function buildPosixDirectCommands(
   input: MysqlPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
 ): string[] {
@@ -250,11 +250,12 @@ function buildDarwinDirectCommands(
     resolveDownloadedArtifactPath(resolvedDownloads, 'mysql') ??
     `${installPaths.installRootDir}/${buildDirectArchiveFileName(input)}`
   const extractedDir = `${installPaths.installRootDir}/${buildDirectExtractedDirName(input)}`
+  const tarFlags = input.platform === 'linux' ? '-xf' : '-xzf'
 
   return [
     `mkdir -p ${quoteShell(installPaths.installRootDir)}`,
     `rm -rf ${quoteShell(installPaths.standaloneMysqlDir)} ${quoteShell(extractedDir)}`,
-    `tar -xf ${quoteShell(archivePath)} -C ${quoteShell(installPaths.installRootDir)}`,
+    `tar ${tarFlags} ${quoteShell(archivePath)} -C ${quoteShell(installPaths.installRootDir)}`,
     `mv ${quoteShell(extractedDir)} ${quoteShell(installPaths.standaloneMysqlDir)}`,
     `chmod +x ${quoteShell(`${installPaths.standaloneMysqlBinDir}/mysql`)} ${quoteShell(`${installPaths.standaloneMysqlBinDir}/mysqld`)}`,
     `export MYSQL_HOME=${quoteShell(installPaths.standaloneMysqlDir)} && export PATH="${installPaths.standaloneMysqlBinDir}:$PATH" && ${quoteShell(`${installPaths.standaloneMysqlBinDir}/mysql`)} --version`,
@@ -324,7 +325,7 @@ function buildInstallCommands(
   if (input.mysqlManager === 'mysql') {
     return input.platform === 'win32'
       ? buildWin32DirectCommands(input, resolvedDownloads)
-      : buildDarwinDirectCommands(input, resolvedDownloads)
+      : buildPosixDirectCommands(input, resolvedDownloads)
   }
 
   return input.platform === 'win32'

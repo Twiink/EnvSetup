@@ -8,16 +8,10 @@ import path from 'node:path'
 import { createServer } from 'node:net'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import {
-  test,
-  expect,
-  _electron as electron,
-  type ElectronApplication,
-  type Page,
-} from '@playwright/test'
+import { test, expect, type ElectronApplication, type Page } from '@playwright/test'
 import { stopDatabasesInPaths } from '../../src/main/core/databaseService'
 import { inspectInstalledPackage } from '../../src/main/core/packageInstall'
-import { resolvePackagedExecutable } from '../helpers/electron'
+import { launchChineseApp } from '../helpers/electron'
 
 const isRealRun = process.env.ENVSETUP_REAL_RUN === '1'
 const isMac = process.platform === 'darwin'
@@ -299,30 +293,13 @@ async function launchRealRunApp(
   const dataDir = makeDataDir(path.basename(installRoot))
   await fs.rm(dataDir, { recursive: true, force: true })
   if (isLinux) await fs.mkdir(path.join(dataDir, 'home'), { recursive: true })
-  const executablePath = await resolvePackagedExecutable()
-  const app = await electron.launch({
-    args: [...(executablePath ? [] : ['.']), ...(isLinux ? ['--no-sandbox'] : [])],
-    cwd: process.cwd(),
-    executablePath,
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '',
-      ENVSETUP_REAL_RUN: '1',
-      ...(process.env.ENVSETUP_PACKAGED_RUN
-        ? { ENVSETUP_PACKAGED_RUN: process.env.ENVSETUP_PACKAGED_RUN }
-        : {}),
-      ...(isLinux ? { HOME: path.join(dataDir, 'home') } : {}),
-      ENVSETUP_INSTALL_ROOT: installRoot,
-      ENVSETUP_DATA_DIR: dataDir,
-    },
+  const { app, page } = await launchChineseApp(dataDir, {
+    ENVSETUP_REAL_RUN: '1',
+    ...(isLinux ? { HOME: path.join(dataDir, 'home') } : {}),
+    ENVSETUP_INSTALL_ROOT: installRoot,
   })
-  if (process.env.ENVSETUP_PACKAGED_RUN === '1')
-    expect(await app.evaluate(({ app }) => app.isPackaged)).toBe(true)
-  const page = await app.firstWindow()
   pageInstallRoots.set(page, installRoot)
   appInstallRoots.set(app, installRoot)
-  await page.evaluate(() => localStorage.setItem('envsetup.locale', 'zh-CN'))
-  await page.reload()
   return { app, page, dataDir }
 }
 

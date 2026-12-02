@@ -5,61 +5,22 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import {
-  test,
-  expect,
-  _electron as electron,
-  type ElectronApplication,
-  type Page,
-} from '@playwright/test'
+import { test, expect, type Page } from '@playwright/test'
+import { launchChineseApp } from '../helpers/electron'
 
 const nativePlatform = ['darwin', 'win32', 'linux'].includes(process.platform)
 
 test.describe.configure({ timeout: 120_000 })
 
-function resolveDevElectronExecutable(): string {
-  if (process.platform === 'darwin') {
-    return path.join(
-      process.cwd(),
-      'node_modules',
-      'electron',
-      'dist',
-      'Electron.app',
-      'Contents',
-      'MacOS',
-      'Electron',
-    )
-  }
-
-  if (process.platform === 'win32') {
-    return path.join(process.cwd(), 'node_modules', 'electron', 'dist', 'electron.exe')
-  }
-
-  return path.join(process.cwd(), 'node_modules', 'electron', 'dist', 'electron')
-}
-
-async function launchZhApp(
-  env?: NodeJS.ProcessEnv,
-): Promise<{ app: ElectronApplication; page: Page }> {
+async function launchZhApp() {
   const dataDir = path.join(
     process.env.RUNNER_TEMP ?? os.tmpdir(),
     `envsetup-dev-data-${Date.now()}-${Math.random().toString(16).slice(2)}`,
   )
-  const app = await electron.launch({
-    executablePath: resolveDevElectronExecutable(),
-    args: ['.', ...(process.platform === 'linux' ? ['--no-sandbox'] : [])],
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '',
-      ENVSETUP_SKIP_NETWORK_CHECKS: '1',
-      ENVSETUP_DATA_DIR: dataDir,
-      ...env,
-    },
+  return launchChineseApp(dataDir, {
+    ENVSETUP_REAL_RUN: '0',
+    ENVSETUP_SKIP_NETWORK_CHECKS: '1',
   })
-  const page = await app.firstWindow()
-  await page.evaluate(() => localStorage.setItem('envsetup.locale', 'zh-CN'))
-  await page.reload()
-  return { app, page }
 }
 
 function makeInstallRoot(name: string): string {
@@ -482,65 +443,65 @@ test('user can select template and create task', async () => {
   await app.close()
 })
 
-test('user can run Node.js action flow in dev dry-run mode', async () => {
+test('user can run Node.js action flow in dry-run mode', async () => {
   test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
-  const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
+  const { app, page } = await launchZhApp()
   await selectNodeTemplate(page)
   await runDryRunFlow(page)
   await app.close()
 })
 
-test('user can run Java action flow in dev dry-run mode', async () => {
+test('user can run Java action flow in dry-run mode', async () => {
   test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
-  const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
+  const { app, page } = await launchZhApp()
   await selectJavaTemplate(page)
   await runDryRunFlow(page)
   await app.close()
 })
 
-test('user can run Python action flow in dev dry-run mode', async () => {
+test('user can run Python action flow in dry-run mode', async () => {
   test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
-  const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
+  const { app, page } = await launchZhApp()
   await selectPythonTemplate(page)
   await runDryRunFlow(page)
   await app.close()
 })
 
-test('user can run Git action flow in dev dry-run mode', async () => {
+test('user can run Git action flow in dry-run mode', async () => {
   test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
-  const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
+  const { app, page } = await launchZhApp()
   await selectGitTemplate(page)
   await runDryRunFlow(page)
   await app.close()
 })
 
-test('user can run MySQL action flow in dev dry-run mode', async () => {
+test('user can run MySQL action flow in dry-run mode', async () => {
   test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
-  const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
+  const { app, page } = await launchZhApp()
   await selectMysqlTemplate(page)
   await runDryRunFlow(page)
   await app.close()
 })
 
-test('user can run Redis action flow in dev dry-run mode', async () => {
+test('user can run Redis action flow in dry-run mode', async () => {
   test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
-  const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
+  const { app, page } = await launchZhApp()
   await selectRedisTemplate(page)
   await runDryRunFlow(page)
   await app.close()
 })
 
-test('user can run Maven action flow in dev dry-run mode', async () => {
+test('user can run Maven action flow in dry-run mode', async () => {
   test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
-  const { app, page } = await launchZhApp({ ENVSETUP_REAL_RUN: undefined as never })
+  const { app, page } = await launchZhApp()
   await selectMavenTemplate(page)
   await runDryRunFlow(page)
   await app.close()
 })
 
-test.describe('dev dry-run rollback', () => {
+test.describe('dry-run rollback', () => {
   for (const testCase of dryRunRollbackCases) {
-    test(`${testCase.name} rollback remains simulated in dev mode`, async () => {
+    test(`${testCase.name} rollback remains simulated in dry-run mode`, async () => {
       const installRoot = makeInstallRoot(`${testCase.templateId}-rollback`)
       const markerPath = path.join(installRoot, 'marker.txt')
       await fs.rm(installRoot, { recursive: true, force: true })
@@ -667,7 +628,7 @@ test.describe('ui shell (platform independent)', () => {
   })
 
   test('bootstrap exposes every built-in template and non-empty version lists', async () => {
-    const { app, page } = await launchZhApp({ ENVSETUP_SKIP_NETWORK_CHECKS: '1' })
+    const { app, page } = await launchZhApp()
     try {
       const bootstrap = await page.evaluate(() => window.envSetup.loadBootstrap())
       expect(bootstrap.templates.map((template) => template.id).sort()).toEqual([

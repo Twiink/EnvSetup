@@ -1,8 +1,12 @@
 import { access, readdir } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
+import { _electron as electron, expect } from '@playwright/test'
+
+const require = createRequire(import.meta.url)
 
 /** 显式指定打包模式时必须找到产物，禁止静默回退到开发 Electron。 */
-export async function resolvePackagedExecutable(): Promise<string | undefined> {
+async function resolvePackagedExecutable(): Promise<string | undefined> {
   if (process.env.ENVSETUP_ELECTRON_EXECUTABLE) return process.env.ENVSETUP_ELECTRON_EXECUTABLE
   if (process.env.ENVSETUP_PACKAGED_RUN !== '1') return undefined
   const dist = join(process.cwd(), 'dist')
@@ -38,4 +42,42 @@ export async function resolvePackagedExecutable(): Promise<string | undefined> {
     }
   }
   throw new Error(`Packaged ${process.platform} executable not found under ${dist}`)
+}
+
+export async function launchChineseApp(dataDir: string, overrides: NodeJS.ProcessEnv) {
+  const packagedExecutable = await resolvePackagedExecutable()
+  const executablePath = packagedExecutable ?? (require('electron') as string)
+  await access(executablePath)
+  const env = Object.fromEntries(
+    Object.entries({ ...process.env, ...overrides, ENVSETUP_DATA_DIR: dataDir }).filter(
+      (entry): entry is [string, string] =>
+        entry[0].toUpperCase() !== 'ELECTRON_RUN_AS_NODE' && entry[1] !== undefined,
+    ),
+  )
+  const app = await electron.launch({
+    cwd: process.cwd(),
+    executablePath,
+    args: [
+      ...(packagedExecutable ? [] : [process.cwd()]),
+      ...(process.platform === 'linux' ? ['--no-sandbox'] : []),
+    ],
+    env,
+  })
+  try {
+    if (process.env.ENVSETUP_PACKAGED_RUN === '1') {
+      expect(await app.evaluate(({ app }) => app.isPackaged)).toBe(true)
+    }
+    const page = await app.firstWindow()
+    // The renderer persists its current locale. Use the UI after it mounts so an initial
+    // locale effect cannot overwrite a test's write to localStorage.
+    await page.getByRole('button', { name: /^(English|简体中文)$/ }).waitFor()
+    const switchToChinese = page.getByRole('button', { name: '简体中文', exact: true })
+    if (await switchToChinese.isVisible()) await switchToChinese.click()
+    await expect(page.getByRole('button', { name: 'English', exact: true })).toBeVisible()
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
+    return { app, page }
+  } catch (error) {
+    await app.close().catch(() => undefined)
+    throw error
+  }
 }

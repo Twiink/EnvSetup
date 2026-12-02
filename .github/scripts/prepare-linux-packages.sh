@@ -3,11 +3,12 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == Linux ]]
 case "${ENVSETUP_CI_TOOL:-all}" in
-  git) packages=(git) ;;
+  # Ubuntu can retain a newer git-man from the runner image after removing git.
+  git) packages=(git git-man) ;;
   mysql) packages=(mysql-server mysql-server-8.0 mysql-client mysql-client-8.0 mysql-server-core-8.0 mysql-client-core-8.0) ;;
   redis) packages=(redis-server redis-tools) ;;
   maven) packages=(maven) ;;
-  all) packages=(git mysql-server mysql-server-8.0 mysql-client mysql-client-8.0 mysql-server-core-8.0 mysql-client-core-8.0 redis-server redis-tools maven) ;;
+  all) packages=(git git-man mysql-server mysql-server-8.0 mysql-client mysql-client-8.0 mysql-server-core-8.0 mysql-client-core-8.0 redis-server redis-tools maven) ;;
   *) exit 0 ;;
 esac
 sudo systemctl stop mysql redis-server 2>/dev/null || true

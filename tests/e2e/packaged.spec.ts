@@ -1,29 +1,18 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test, expect, _electron as electron } from '@playwright/test'
-import { resolvePackagedExecutable } from '../helpers/electron'
+import { test, expect } from '@playwright/test'
+import { launchChineseApp } from '../helpers/electron'
 
 test('packaged app loads templates, persists bundles and switches language', async () => {
   test.skip(process.env.ENVSETUP_PACKAGED_RUN !== '1', 'Requires a packaged application')
   test.setTimeout(120_000)
   const dataDir = await mkdtemp(join(tmpdir(), 'envsetup-packaged-'))
-  const app = await electron.launch({
-    executablePath: await resolvePackagedExecutable(),
-    args: process.platform === 'linux' ? ['--no-sandbox'] : [],
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '',
-      ENVSETUP_DATA_DIR: dataDir,
-      ENVSETUP_REAL_RUN: '0',
-      ENVSETUP_SKIP_NETWORK_CHECKS: '1',
-    },
+  const { app, page } = await launchChineseApp(dataDir, {
+    ENVSETUP_REAL_RUN: '0',
+    ENVSETUP_SKIP_NETWORK_CHECKS: '1',
   })
   try {
-    expect(await app.evaluate(({ app }) => app.isPackaged)).toBe(true)
-    const page = await app.firstWindow()
-    await page.evaluate(() => localStorage.setItem('envsetup.locale', 'zh-CN'))
-    await page.reload()
     await expect(page.getByRole('heading', { name: '一套选好，一起开工。' })).toBeVisible({
       timeout: 60_000,
     })

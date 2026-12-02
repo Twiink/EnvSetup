@@ -101,14 +101,39 @@ describe('downloadArtifacts', () => {
     expect(fetchImpl).toHaveBeenNthCalledWith(
       1,
       'https://www.memurai.com/api/request-download-link?version=windows-redis',
+      expect.objectContaining({ headers: { 'Accept-Encoding': 'identity' } }),
     )
     expect(fetchImpl).toHaveBeenNthCalledWith(
       2,
       'https://download.memurai.com/Memurai-Developer/4.2.2/Memurai-for-Redis-v4.2.2.msi?Expires=123',
+      expect.objectContaining({ headers: { 'Accept-Encoding': 'identity' } }),
     )
     expect(download.cacheHit).toBe(false)
     const cached = await readFile(download.localPath)
     expect(cached.toString()).toBe('signed-installer-content')
+  })
+
+  it('caches a decoded Homebrew script even when the server reports the encoded length', async () => {
+    const cacheDir = await mkdtemp(join(tmpdir(), 'envsetup-download-'))
+    const script = '#!/bin/bash\nprintf "ready\\n"\n'
+    const [download] = await downloadArtifacts({
+      cacheDir,
+      downloads: [
+        {
+          kind: 'installer',
+          tool: 'homebrew',
+          url: 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh',
+          official: true,
+        },
+      ],
+      // Fetch exposes the decoded body and preserves the compressed response headers.
+      fetchImpl: vi.fn().mockResolvedValue(
+        new Response(script, {
+          headers: { 'content-encoding': 'gzip', 'content-length': '12' },
+        }),
+      ),
+    })
+    expect(await readFile(download.localPath, 'utf8')).toBe(script)
   })
 
   it('rejects untrusted download host', async () => {

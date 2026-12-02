@@ -1,24 +1,18 @@
-import { test, expect, _electron as electron } from '@playwright/test'
+import { test, expect } from '@playwright/test'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { launchChineseApp } from '../helpers/electron'
 
 test('combined task runs through real IPC and restores the workbench after reload', async () => {
   const testInfo = test.info()
   test.setTimeout(120_000)
   const dataDir = await mkdtemp(join(tmpdir(), 'envsetup-bundle-e2e-'))
-  const app = await electron.launch({
-    args: ['.', '--no-sandbox'],
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '',
-      ENVSETUP_REAL_RUN: '0',
-      ENVSETUP_SKIP_NETWORK_CHECKS: '1',
-      ENVSETUP_DATA_DIR: dataDir,
-    },
+  const { app, page } = await launchChineseApp(dataDir, {
+    ENVSETUP_REAL_RUN: '0',
+    ENVSETUP_SKIP_NETWORK_CHECKS: '1',
   })
   try {
-    const page = await app.firstWindow()
     await expect(page.getByRole('heading', { name: '一套选好，一起开工。' })).toBeVisible({
       timeout: 60_000,
     })
