@@ -133,6 +133,9 @@ export async function installDatabaseService(
     ...paths,
     serverPath,
     clientPath,
+    ...(tool === 'mysql' && input.platform === 'linux' && packageManager
+      ? { mysqlFilesDir: path.join(paths.dataDir, 'files') }
+      : {}),
     signal: input.signal,
   })
   // 自启是模板显式选项；关闭时也要确保不残留上次任务的登录启动配置。

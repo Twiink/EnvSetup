@@ -90,6 +90,28 @@ describe('Linux installation plans', () => {
     expect(featurePlan.downloads[0].url).toContain('/binary/latest/21/ga/linux/')
   })
 
+  it.each(['jdk', 'sdkman'])(
+    'downloads the complete release tag for Linux %s',
+    async (javaManager) => {
+      const plan = await java.install({ ...base, javaManager, javaVersion: '25.0.5.1+2' })
+      expect(plan.downloads[0].url).toContain('/binary/version/jdk-25.0.5.1%2B2/linux/')
+    },
+  )
+
+  it('installs the requested Python in its own Linux environment for a saved base selection', async () => {
+    const plan = await python.install({
+      ...base,
+      pythonManager: 'conda',
+      pythonVersion: '3.12.10',
+      condaEnvName: 'base',
+    })
+    expect(plan.commands.join('\n')).toContain("-n 'envsetup' python=3.12.10 pip")
+    expect(plan.commands.join('\n')).toContain("conda run -n 'envsetup' python --version")
+    expect(plan.paths.condaEnvDir).toBe('/home/demo/tools/envs/envsetup')
+    expect(plan.context?.condaEnvName).toBe('envsetup')
+    expect(plan.envChanges[0].value).toContain('conda activate "envsetup"')
+  })
+
   it('activates the Linux SDKMAN installation using the same version directory as the installer', () => {
     const plugin = createTask({
       templateId: 'java-template',
@@ -230,6 +252,8 @@ describe('Linux installation plans', () => {
       )
       if (template.id === 'git-template')
         expect(resolved.fields['git.gitManager'].enum).toEqual(['git', 'package'])
+      if (template.id === 'python-template')
+        expect(resolved.fields['python.condaEnvName'].value).toBe('envsetup')
     }
   })
 })

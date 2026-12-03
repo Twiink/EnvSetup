@@ -12,6 +12,7 @@ import { prepareExtractedArchive } from '../core/archiveCache'
 import { buildJavaEnvChanges, resolveJavaInstallPaths } from '../core/platform'
 import { downloadArtifacts, validateOfficialDownloads } from '../core/download'
 import { execFileAsync } from '../core/exec'
+import { resolveTemurinTarget } from '../core/javaVersions'
 import type {
   AppLocale,
   DownloadArtifact,
@@ -170,34 +171,27 @@ async function prepareInstallSources(
 
 /** 从 Temurin 版本号中提取 feature 版本，例如把 `21.0.6+7` 提取为 `21`。 */
 function extractFeatureVersion(version: string): string {
-  return version.split('.')[0]
-}
-
-/** Adoptium 的架构名与 Node/系统名称不同：macOS ARM 使用 `aarch64`。 */
-function resolveTemurinArch(): string {
-  return process.arch === 'x64' ? 'x64' : 'aarch64'
+  return version.replace(/^jdk-/, '').split(/[.+]/)[0]
 }
 
 /**
  * 生成 Temurin 下载地址。
  *
- * 使用 latest GA 接口 + 选择版本的主 feature：版本可以在同一 feature 内滚动，
- * 但 API 返回的实际补丁版本仍需在 verify 阶段通过 `java -version` 确认。
+ * Linux 的完整版本按发布标签下载。主版本选择和其他平台使用该版本线的最新 GA。
  */
 function buildTemurinBinaryUrl(input: JavaPluginParams): string {
   const featureVersion = extractFeatureVersion(input.javaVersion)
-  const os = input.platform === 'win32' ? 'windows' : input.platform === 'linux' ? 'linux' : 'mac'
-  const arch = input.platform === 'win32' ? 'x64' : resolveTemurinArch()
+  const { os, architecture } = resolveTemurinTarget(input.platform)
+  const target = `${os}/${architecture}/jdk/hotspot/normal/eclipse`
   if (input.platform === 'linux') {
-    // 版本列表可能包含 Adoptium 的 semver 后缀（+7.0.LTS），归档 tag 使用 +7。
+    // 兼容旧任务保存的 Adoptium semver 后缀（+7.0.LTS）。
     const release = input.javaVersion
       .replace(/^jdk-/, '')
       .replace(/(\+\d+)(?:\.0)?(?:[.-]LTS)?$/i, '$1')
-    if (/^\d+$/.test(release))
-      return `${ADOPTIUM_BINARY_BASE_URL}/${featureVersion}/ga/${os}/${arch}/jdk/hotspot/normal/eclipse`
-    return `https://api.adoptium.net/v3/binary/version/jdk-${encodeURIComponent(release)}/${os}/${arch}/jdk/hotspot/normal/eclipse`
+    if (!/^\d+$/.test(release))
+      return `https://api.adoptium.net/v3/binary/version/jdk-${encodeURIComponent(release)}/${target}`
   }
-  return `${ADOPTIUM_BINARY_BASE_URL}/${featureVersion}/ga/${os}/${arch}/jdk/hotspot/normal/eclipse`
+  return `${ADOPTIUM_BINARY_BASE_URL}/${featureVersion}/ga/${target}`
 }
 
 /** 返回 Temurin 在目标平台归档的扩展名。 */

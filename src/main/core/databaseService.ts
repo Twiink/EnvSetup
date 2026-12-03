@@ -30,6 +30,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node
 import { setTimeout as delay } from 'node:timers/promises'
 import type { PluginExecutionInput } from './contracts'
 import { execFileAsync } from './exec'
+import { sanitizeLog } from './logger'
 import {
   configureDatabaseAutostart,
   databaseStartupArguments,
@@ -460,6 +461,7 @@ export async function provisionDatabaseService(options: {
   port: number
   serverPath: string
   clientPath: string
+  mysqlFilesDir?: string
   signal?: AbortSignal
 }): Promise<DatabaseService> {
   const previous = await readDatabaseService(options.dataDir)
@@ -497,7 +499,10 @@ export async function provisionDatabaseService(options: {
   }
   if (options.tool === 'mysql') {
     const credentialsDir = join(options.dataDir, 'credentials')
+    const logPath = join(options.dataDir, 'mysql.log')
     await protectDirectory(credentialsDir)
+    // 发行版的 /var/lib/mysql-files 可能不存在，或仅对系统 mysql 用户开放。
+    if (options.mysqlFilesDir) await protectDirectory(options.mysqlFilesDir)
     const rootSecret = randomBytes(24).toString('hex')
     service.clientConfigPath = join(credentialsDir, 'client.cnf')
     await writeFile(
@@ -510,16 +515,35 @@ export async function provisionDatabaseService(options: {
       `ALTER USER 'root'@'localhost' IDENTIFIED BY '${rootSecret}';\n`,
       { mode: 0o600, flag: 'wx' },
     )
-    await writeFile(
-      service.configPath,
-      `[mysqld]\nbasedir=${quotedConfigPath(dirname(dirname(options.serverPath)))}\ndatadir=${quotedConfigPath(dataPath)}\nbind-address=127.0.0.1\nport=${options.port}\nmysqlx=0\npid-file=${quotedConfigPath(join(options.dataDir, 'mysql.pid'))}\nsocket=${quotedConfigPath(join(options.dataDir, 'mysql.sock'))}\nlog-error=${quotedConfigPath(join(options.dataDir, 'mysql.log'))}\n`,
-      { mode: 0o600 },
-    )
-    await execFileAsync(
-      options.serverPath,
-      [`--defaults-file=${service.configPath}`, '--initialize-insecure'],
-      { signal: options.signal, timeout: 120_000 },
-    )
+    const config = [
+      '[mysqld]',
+      `basedir=${quotedConfigPath(dirname(dirname(options.serverPath)))}`,
+      `datadir=${quotedConfigPath(dataPath)}`,
+      'bind-address=127.0.0.1',
+      `port=${options.port}`,
+      'mysqlx=0',
+      `pid-file=${quotedConfigPath(join(options.dataDir, 'mysql.pid'))}`,
+      `socket=${quotedConfigPath(join(options.dataDir, 'mysql.sock'))}`,
+      `log-error=${quotedConfigPath(logPath)}`,
+      ...(options.mysqlFilesDir
+        ? [`secure-file-priv=${quotedConfigPath(options.mysqlFilesDir)}`]
+        : []),
+    ]
+    await writeFile(service.configPath, `${config.join('\n')}\n`, { mode: 0o600 })
+    try {
+      await execFileAsync(
+        options.serverPath,
+        [`--defaults-file=${service.configPath}`, '--initialize-insecure'],
+        { signal: options.signal, timeout: 120_000 },
+      )
+    } catch (error) {
+      if (options.signal?.aborted) throw error
+      const log = await readFile(logPath, 'utf8').catch(() => '')
+      const diagnostics = log.trim().split(/\r?\n/).slice(-8).join('\n')
+      if (!diagnostics) throw error
+      const message = error instanceof Error ? error.message : String(error)
+      throw new Error(sanitizeLog(`${message}\n${diagnostics}`), { cause: error })
+    }
   } else {
     // Redis 使用 AOF，重启后可恢复已确认的写操作；绑定 loopback 且启用保护模式。
     // dir 会改变 Redis 的工作目录，PID 和日志使用父级路径，保持在服务数据根目录。

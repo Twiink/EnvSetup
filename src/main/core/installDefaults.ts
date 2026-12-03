@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
 
 import type { AppPlatform, Primitive, ResolvedTemplate } from './contracts'
+import { DEFAULT_LINUX_CONDA_ENV_NAME } from './platform'
 
 /**
  * 根据操作系统、架构和当前用户目录补齐内置模板的安装路径。
@@ -79,7 +80,10 @@ export function applyInstallDefaults(
       ...(platform === 'darwin'
         ? { pkg: root('/Library/Frameworks/Python.framework/Versions') }
         : {}),
-      conda: root(path.join(home, 'miniconda3')),
+      conda: {
+        ...root(path.join(home, 'miniconda3')),
+        ...(platform === 'linux' ? { 'python.condaEnvName': DEFAULT_LINUX_CONDA_ENV_NAME } : {}),
+      },
     },
     git: { git: root(programs), homebrew: root(brew), scoop: root(scoop), package: root('/usr') },
     mysql: { mysql: root(programs), package: root(packageRoot) },

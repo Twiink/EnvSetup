@@ -10,6 +10,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { test, expect, type ElectronApplication, type Page } from '@playwright/test'
 import { stopDatabasesInPaths } from '../../src/main/core/databaseService'
+import { isLinuxMysqlClientInstalled } from '../../src/main/core/linuxPackages'
 import { inspectInstalledPackage } from '../../src/main/core/packageInstall'
 import { launchChineseApp } from '../helpers/electron'
 
@@ -22,6 +23,7 @@ const gitPackageVersion = isMac ? '2.33.0' : isLinux ? '2.51.1' : '2.49.1'
 const mysqlPackageVersion = '8.4.8'
 const redisPackageVersion = '7.4.7'
 const mavenPackageVersion = '3.9.11'
+const condaPythonVersion = '3.12.10'
 const pageInstallRoots = new WeakMap<Page, string>()
 const appInstallRoots = new WeakMap<ElectronApplication, string>()
 
@@ -109,8 +111,7 @@ async function runPrecheckCreateAndStart(page: Page, timeout: number): Promise<v
   if (isLinux) timeout = Math.max(timeout, 900_000)
   await openAdvancedControls(page)
   await page.getByRole('button', { name: '运行预检' }).click()
-  await expect(page.getByTestId('precheck-level-badge')).toBeVisible({ timeout: 30_000 })
-  await expect(page.getByTestId('precheck-level-badge')).toContainText(/通过|警告|阻塞/, {
+  await expect(page.getByTestId('precheck-level-badge')).toHaveText(/^(通过|警告)$/, {
     timeout: 30_000,
   })
   await page.getByRole('button', { name: '创建任务' }).click()
@@ -488,10 +489,17 @@ async function runJavaInstallFlow(page: Page, managerLabel: string) {
   await runPrecheckCreateAndStart(page, 300_000)
 }
 
-async function runPythonInstallFlow(page: Page, managerLabel: string, timeout = 300_000) {
+async function runPythonInstallFlow(
+  page: Page,
+  managerLabel: string,
+  timeout = 300_000,
+  version?: string,
+) {
   await selectToolTemplate(page, 'Python 开发环境')
   await page.locator('select[id="python.pythonManager"]').selectOption({ label: managerLabel })
-  await page.locator('select[id="python.pythonVersion"]').selectOption({ index: 0 })
+  await page
+    .locator('select[id="python.pythonVersion"]')
+    .selectOption(version ? { value: version } : { index: 0 })
   await configureTestPaths(page, 'python')
   await runPrecheckCreateAndStart(page, timeout)
 }
@@ -625,9 +633,15 @@ const realRollbackCases: RealRollbackCase[] = [
     templateId: 'python-template',
     buildOverrides: (installRoot: string) => ({
       'python.pythonManager': 'conda',
+      'python.pythonVersion': condaPythonVersion,
       'python.installRootDir': installRoot,
       'python.condaEnvName': 'base',
     }),
+    verifyInstalledState: async (installRoot: string) => {
+      await expect(
+        fs.access(path.join(installRoot, 'envs', 'envsetup', 'bin', 'python3')),
+      ).resolves.toBeUndefined()
+    },
   },
   {
     name: 'git direct',
@@ -715,9 +729,10 @@ const realRollbackCases: RealRollbackCase[] = [
           }),
           expectInstallRootAfterInstall: false,
           verifyInstalledState: async () => {
-            if (isLinux)
+            if (isLinux) {
               expect(await inspectInstalledPackage('mysql', { platform: 'linux' })).toBeDefined()
-            else
+              expect(await isLinuxMysqlClientInstalled({ platform: 'linux' })).toBe(true)
+            } else
               expect(
                 await isHomebrewFormulaInstalled(resolveMysqlHomebrewFormula(mysqlPackageVersion)),
               ).toBe(true)
@@ -914,7 +929,7 @@ test.describe('real install', () => {
     test.setTimeout(isLinux ? 1_200_000 : 600_000)
     const { app, page, dataDir } = await launchRealRunApp(makeInstallRoot('python-conda'))
     try {
-      await runPythonInstallFlow(page, '使用 Miniconda 管理 Python', 600_000)
+      await runPythonInstallFlow(page, '使用 Miniconda 管理 Python', 600_000, condaPythonVersion)
       await dumpTaskLogs(dataDir)
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
     } finally {
@@ -1005,20 +1020,43 @@ test.describe('real install', () => {
 
   test('mysql package install reaches terminal success path', async () => {
     test.setTimeout(300_000)
-    const { app, page, dataDir } = await launchRealRunApp(makeInstallRoot('mysql-package'))
+    const installRoot = makeInstallRoot('mysql-package')
+    const linuxPackageInput = { platform: 'linux' } as const
+    const linuxBaseline = isLinux
+      ? await Promise.all([
+          inspectInstalledPackage('mysql', linuxPackageInput),
+          isLinuxMysqlClientInstalled(linuxPackageInput),
+        ])
+      : undefined
+    const { app, page, dataDir } = await launchRealRunApp(installRoot)
     try {
       await runMysqlInstallFlow(page, '使用平台包管理器安装')
       await dumpTaskLogs(dataDir)
       await expect(page.getByText(/^失败$|^Failed$/)).toHaveCount(0)
-      const selectedVersion =
-        (await resolveTaskParamValue(dataDir, 'mysql.mysqlVersion')) ?? mysqlPackageVersion
-      expect(
-        await (isLinux
-          ? inspectInstalledPackage('mysql', { platform: 'linux' }).then(Boolean)
-          : isMac
+      if (linuxBaseline) {
+        expect(await inspectInstalledPackage('mysql', linuxPackageInput)).toBeDefined()
+        expect(await isLinuxMysqlClientInstalled(linuxPackageInput)).toBe(true)
+
+        // Restore the baseline so the dedicated rollback case can install its own packages.
+        const snapshotId = await resolveTaskSnapshotId(dataDir)
+        if (!snapshotId) throw new Error(`MySQL package snapshot not found in ${dataDir}`)
+        const rollbackResult = await executeRollbackViaApp(page, snapshotId, installRoot)
+        expect(rollbackResult).toMatchObject({ success: true, executionMode: 'real_run' })
+        await expect(
+          Promise.all([
+            inspectInstalledPackage('mysql', linuxPackageInput),
+            isLinuxMysqlClientInstalled(linuxPackageInput),
+          ]),
+        ).resolves.toEqual(linuxBaseline)
+      } else {
+        const selectedVersion =
+          (await resolveTaskParamValue(dataDir, 'mysql.mysqlVersion')) ?? mysqlPackageVersion
+        expect(
+          await (isMac
             ? isHomebrewFormulaInstalled(resolveMysqlHomebrewFormula(selectedVersion))
             : isScoopPackageInstalled('mysql')),
-      ).toBe(true)
+        ).toBe(true)
+      }
     } finally {
       await dumpTaskLogs(dataDir)
       await closeRealRunApp(app)
@@ -1156,6 +1194,12 @@ test.describe('real rollback via built Electron app IPC', () => {
           expect(rollbackResult.directoriesRemoved).toBeGreaterThanOrEqual(1)
         }
         await expect(fs.access(installRoot)).rejects.toThrow()
+        if (isLinux && testCase.name === 'mysql package') {
+          await expect(isLinuxMysqlClientInstalled({ platform: 'linux' })).resolves.toBe(
+            baseline?.packageClientExistedBefore === true,
+          )
+          await expect(fs.access(`${installRoot}-mysql-data`)).rejects.toThrow()
+        }
         if (baseline?.packageExistedBefore === true) {
           const tool = testCase.templateId.replace(/-template$/, '') as
             | 'git'

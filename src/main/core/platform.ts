@@ -481,12 +481,15 @@ export function buildSdkmanInitSnippet(sdkmanDir: string): string {
 // Python 环境路径与环境变量
 // ============================================================
 
+export const DEFAULT_LINUX_CONDA_ENV_NAME = 'envsetup'
+
 /** Python 直装目录与管理器环境目录；Conda 环境可能位于 root/envs 下。 */
 export type PythonInstallPaths = {
   installRootDir: string
   standalonePythonDir: string
   standalonePythonBinDir: string
   condaDir: string
+  condaEnvName: string
   condaEnvDir: string
 }
 
@@ -503,7 +506,14 @@ export function resolvePythonInstallPaths(input: PythonPluginParams): PythonInst
           input.platform === 'linux' ? `python-${input.pythonVersion}` : `Python${series.join('')}`,
         )
   const condaDir = pathApi.normalize(input.installRootDir)
-  const condaEnvName = input.condaEnvName ?? 'base'
+  const requestedEnv = input.condaEnvName ?? 'base'
+  // Linux 的 Miniconda base 保留包管理器所依赖的 Python 与插件。
+  const condaEnvName =
+    input.platform === 'linux' &&
+    input.pythonManager === 'conda' &&
+    (!requestedEnv || requestedEnv === 'base')
+      ? DEFAULT_LINUX_CONDA_ENV_NAME
+      : requestedEnv
 
   return {
     installRootDir: input.installRootDir,
@@ -511,6 +521,7 @@ export function resolvePythonInstallPaths(input: PythonPluginParams): PythonInst
     standalonePythonBinDir:
       input.platform === 'win32' ? standalonePythonDir : pathApi.join(standalonePythonDir, 'bin'),
     condaDir,
+    condaEnvName,
     condaEnvDir: condaEnvName === 'base' ? condaDir : pathApi.join(condaDir, 'envs', condaEnvName),
   }
 }
@@ -518,7 +529,7 @@ export function resolvePythonInstallPaths(input: PythonPluginParams): PythonInst
 /**
  * 生成 Python 环境变量。
  *
- * 直装同时暴露解释器目录和 Windows 的 Scripts；Conda 在 macOS 通过 profile
+ * 直装同时暴露解释器目录和 Windows 的 Scripts；Conda 在 macOS/Linux 通过 profile
  * 初始化并激活目标环境，在 Windows 则把环境目录、Scripts、Library/bin 和 condabin
  * 全部加入 PATH，覆盖常见的原生包与命令行工具位置。
  */
@@ -554,7 +565,7 @@ export function buildPythonEnvChanges(input: PythonPluginParams): EnvChange[] {
             key: 'python-env:init',
             value: buildCondaInitSnippet(
               installPaths.condaDir,
-              input.condaEnvName ?? 'base',
+              installPaths.condaEnvName,
               target.endsWith('.zshrc') ? 'zsh' : 'bash',
             ),
             scope: 'user',

@@ -84,7 +84,11 @@ describe('installDatabaseService', () => {
       'mysql',
     )
     expect(provisionDatabaseService).toHaveBeenCalledWith(
-      expect.objectContaining({ serverPath: '/usr/sbin/mysqld', clientPath: '/usr/bin/mysql' }),
+      expect.objectContaining({
+        serverPath: '/usr/sbin/mysqld',
+        clientPath: '/usr/bin/mysql',
+        mysqlFilesDir: '/home/demo/mysql/files',
+      }),
     )
   })
   it('skips provisioning during dry-run or without a data directory', async () => {

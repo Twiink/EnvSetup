@@ -198,29 +198,15 @@ export function buildExecutionInput(
   }
 }
 
-/** 识别标准 AbortSignal 错误；文本兜底只用于子进程封装的取消场景。 */
+/** 仅识别结构化的取消错误。部分安装程序用 Aborting 报告失败。 */
 function isAbortError(error: unknown): boolean {
-  if (!error) {
-    return false
-  }
-
   if (error instanceof Error && error.name === 'AbortError') {
     return true
   }
 
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === 'ABORT_ERR'
-  ) {
-    return true
-  }
-
-  // 某些子进程封装不会保留 AbortError 名称，只留下包含 abort 的文本；
-  // 该兜底只用于任务取消，不能替代正常错误分类。
-  const message = error instanceof Error ? error.message : String(error)
-  return message.toLowerCase().includes('abort')
+  return (
+    typeof error === 'object' && error !== null && 'code' in error && error.code === 'ABORT_ERR'
+  )
 }
 
 /** 生成带稳定名称和错误码的用户取消异常。 */

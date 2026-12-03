@@ -541,6 +541,26 @@ describe('executeTask', () => {
     expect(result.plugins[0].lastResult?.version).toBe('2.0.0')
   })
 
+  it('reports a MySQL initialization abort as an installation failure', async () => {
+    const task = makeTask(['mysql-env'])
+    const error = '[ERROR] Failed to access directory for --secure-file-priv. Aborting'
+    const result = await executeTask({
+      task,
+      registry: {
+        'mysql-env': {
+          install: vi.fn().mockRejectedValue(new Error(error)),
+          verify: vi.fn(),
+        },
+      },
+      platform: 'linux',
+      tasksDir,
+      dryRun: true,
+    })
+
+    expect(result.status).toBe('failed')
+    expect(result.plugins[0]).toMatchObject({ errorCode: 'PLUGIN_EXECUTION_FAILED', error })
+  })
+
   it('cancels execution when abort signal is triggered during install', async () => {
     const task = makeTask(['cancel-plugin'])
     const controller = new AbortController()

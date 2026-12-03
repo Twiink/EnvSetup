@@ -42,32 +42,51 @@ describe('javaVersions', () => {
       expect(result).toEqual([...DEFAULT_JAVA_LTS_VERSIONS])
     })
 
-    it('returns versions from API when fetch succeeds', async () => {
-      const fakeFetch = vi.fn().mockImplementation(async (url: string) => {
+    it('lists target JDKs by release tag even when the semver encodes the patch number', async () => {
+      const fetchMock = vi.fn().mockImplementation(async (url: string) => {
         if (url.includes('available_releases')) {
           return {
             ok: true,
-            json: async () => ({ available_lts_releases: [21, 17] }),
+            json: async () => ({ available_lts_releases: [21, 25, 17] }),
           }
         }
-        // assets endpoint for each feature version
+        if (url.includes('/latest/25/')) {
+          return {
+            ok: true,
+            json: async () => [
+              {
+                release_name: 'jdk-25.0.5.1+2',
+                version: { semver: '25.0.5+100000002.0.LTS' },
+              },
+            ],
+          }
+        }
         if (url.includes('/latest/21/')) {
           return {
             ok: true,
-            json: async () => [{ version: { semver: '21.0.6+7' } }],
+            json: async () => [{ release_name: 'jdk-21.0.6+7' }],
           }
         }
         if (url.includes('/latest/17/')) {
           return {
             ok: true,
-            json: async () => [{ version: { semver: '17.0.14+7' } }],
+            json: async () => [{ release_name: 'jdk-17.0.14+7' }],
           }
         }
         return { ok: false }
-      }) as unknown as typeof fetch
+      })
 
-      const result = await listJavaLtsVersions(fakeFetch)
-      expect(result).toEqual(['21.0.6+7', '17.0.14+7'])
+      const result = await listJavaLtsVersions(fetchMock as unknown as typeof fetch)
+      expect(result).toEqual(['25.0.5.1+2', '21.0.6+7', '17.0.14+7'])
+      const query = new URL(fetchMock.mock.calls[1][0]).searchParams
+      expect(query.get('image_type')).toBe('jdk')
+      expect(query.get('vendor')).toBe('eclipse')
+      expect(query.get('os')).toBe(
+        process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'mac' : 'linux',
+      )
+      expect(query.get('architecture')).toBe(
+        process.platform === 'win32' || process.arch === 'x64' ? 'x64' : 'aarch64',
+      )
     })
   })
 

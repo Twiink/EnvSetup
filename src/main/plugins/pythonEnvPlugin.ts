@@ -293,12 +293,12 @@ function buildDarwinPkgCommands(
 }
 
 /**
- * macOS Conda 安装命令。
+ * macOS/Linux Conda 安装命令。
  *
  * Miniconda 静默安装到 `-p` 目标；base 环境直接安装/更新 Python，
  * 命名环境则创建独立 env，最终用 conda run 验证版本。
  */
-function buildDarwinCondaCommands(
+function buildPosixCondaCommands(
   input: PythonPluginParams,
   resolvedDownloads?: DownloadResolvedArtifact[],
 ): string[] {
@@ -312,7 +312,7 @@ function buildDarwinCondaCommands(
         ? 'Miniconda3-latest-Linux-x86_64.sh'
         : `Miniconda3-latest-MacOSX-${resolvePythonArch()}.sh`,
     ) ?? `${installPaths.installRootDir}-installer.sh`
-  const condaEnvName = input.condaEnvName ?? 'base'
+  const { condaEnvName } = installPaths
 
   const commands = [`mkdir -p ${quoteShell(dirname(installPaths.installRootDir))}`]
 
@@ -386,7 +386,7 @@ function buildWindowsCondaCommands(
       'miniconda',
       'Miniconda3-latest-Windows-x86_64.exe',
     ) ?? `${installPaths.installRootDir}-installer.exe`
-  const condaEnvName = input.condaEnvName ?? 'base'
+  const { condaEnvName } = installPaths
   const condaCommandResolver = [
     `$condaCandidates = @([System.IO.Path]::GetFullPath(${quotePowerShell(`${installPaths.condaDir}\\Scripts\\conda.exe`)}), [System.IO.Path]::GetFullPath(${quotePowerShell(`${installPaths.condaDir}\\_conda.exe`)}), [System.IO.Path]::GetFullPath(${quotePowerShell(`${installPaths.condaDir}\\condabin\\conda.bat`)}))`,
     '$condaCommand = $condaCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1',
@@ -434,7 +434,7 @@ export function buildInstallCommands(
   choicesPath?: string,
 ): string[] {
   if (input.platform === 'linux') {
-    if (input.pythonManager === 'conda') return buildDarwinCondaCommands(input, resolvedDownloads)
+    if (input.pythonManager === 'conda') return buildPosixCondaCommands(input, resolvedDownloads)
     const paths = resolvePythonInstallPaths(input)
     const archive =
       resolveDownloadedArtifactPath(resolvedDownloads, 'python') ??
@@ -452,7 +452,7 @@ export function buildInstallCommands(
     ]
   }
   if (input.platform === 'darwin') {
-    if (input.pythonManager === 'conda') return buildDarwinCondaCommands(input, resolvedDownloads)
+    if (input.pythonManager === 'conda') return buildPosixCondaCommands(input, resolvedDownloads)
     // macOS 使用官方原生安装器，保持框架的标准安装位置。
     return buildDarwinPkgCommands(input, resolvedDownloads, choicesPath)
   }
@@ -468,9 +468,12 @@ export function buildInstallCommands(
  * 除版本和 pip 外，还执行 pythonDevelopmentCheck：创建 venv、构建并离线安装
  * 最小 wheel、导入 ssl/sqlite3/ctypes，覆盖“解释器能运行但开发环境不完整”的情况。
  */
-function buildVerifyCommands(input: PythonPluginParams): string[] {
+function buildVerifyCommands(input: PythonPluginParams, installedCondaEnvDir?: string): string[] {
   const paths = resolvePythonInstallPaths(input)
-  const root = input.pythonManager === 'conda' ? paths.condaEnvDir : paths.standalonePythonDir
+  const root =
+    input.pythonManager === 'conda'
+      ? installedCondaEnvDir || paths.condaEnvDir
+      : paths.standalonePythonDir
   const executable = input.platform === 'win32' ? `${root}\\python.exe` : `${root}/bin/python3`
   const code = Buffer.from(pythonDevelopmentCheck()).toString('base64')
   const verify = `import base64; exec(base64.b64decode('${code}'))`
@@ -577,7 +580,7 @@ const pythonEnvPlugin = {
       `manager=${params.pythonManager}`,
       `version=${params.pythonVersion}`,
       `installRoot=${params.installRootDir}`,
-      `condaEnvName=${params.condaEnvName ?? 'base'}`,
+      `condaEnvName=${installPaths.condaEnvName}`,
       `mode=${params.dryRun ? 'dry-run' : 'real-run'}`,
     ]
 
@@ -698,7 +701,7 @@ const pythonEnvPlugin = {
         ...context,
         pythonManager: params.pythonManager,
         pythonVersion: params.pythonVersion,
-        condaEnvName: params.condaEnvName ?? 'base',
+        condaEnvName: installPaths.condaEnvName,
       },
     }
   },
@@ -732,7 +735,7 @@ const pythonEnvPlugin = {
     }
 
     const verifyOutput = await runCommands(
-      buildVerifyCommands(params),
+      buildVerifyCommands(params, input.installResult.paths.condaEnvDir),
       params.platform,
       input.onProgress,
       input.signal,

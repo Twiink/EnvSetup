@@ -2,6 +2,8 @@
  * 拉取并规范化可安装的 Java 与 LTS 版本列表。
  */
 
+import { currentAppPlatform, type AppPlatform } from './contracts'
+
 const ADOPTIUM_RELEASES_URL = 'https://api.adoptium.net/v3/info/available_releases'
 const ADOPTIUM_LATEST_ASSETS_URL = 'https://api.adoptium.net/v3/assets/latest'
 
@@ -15,13 +17,17 @@ type AdoptiumAvailableReleases = {
 
 /** Adoptium 最新资产响应中用于提取展示版本号的字段。 */
 type AdoptiumAssetEntry = {
-  version?: {
-    semver?: unknown
-    openjdk_version?: unknown
-  }
+  release_name?: unknown
 }
 
 const FETCH_TIMEOUT_MS = 8000
+
+export function resolveTemurinTarget(platform: AppPlatform) {
+  return {
+    os: platform === 'win32' ? 'windows' : platform === 'darwin' ? 'mac' : 'linux',
+    architecture: platform === 'win32' || process.arch === 'x64' ? 'x64' : 'aarch64',
+  }
+}
 
 /**
  * 查询单个 Java 主版本线的最新 Temurin 资产版本。
@@ -36,22 +42,27 @@ async function fetchLatestVersionForFeature(
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
 
   try {
-    const response = await fetchImpl(`${ADOPTIUM_LATEST_ASSETS_URL}/${featureVersion}/hotspot`, {
-      signal: controller.signal,
+    const query = new URLSearchParams({
+      ...resolveTemurinTarget(currentAppPlatform()),
+      image_type: 'jdk',
+      vendor: 'eclipse',
     })
+    const response = await fetchImpl(
+      `${ADOPTIUM_LATEST_ASSETS_URL}/${featureVersion}/hotspot?${query}`,
+      { signal: controller.signal },
+    )
     if (!response.ok) return undefined
 
     const assets = (await response.json()) as AdoptiumAssetEntry[]
-    if (!Array.isArray(assets) || assets.length === 0) return undefined
+    if (!Array.isArray(assets)) return undefined
 
-    const version = assets[0]?.version
-    if (!version) return undefined
-
-    const semver = typeof version.semver === 'string' ? version.semver : undefined
-    const openjdkVersion =
-      typeof version.openjdk_version === 'string' ? version.openjdk_version : undefined
-
-    return semver ?? openjdkVersion ?? undefined
+    // Adoptium 的 semver 会把第四段补丁号编码进构建号。下载接口要求实际发布标签。
+    for (const asset of assets) {
+      if (typeof asset?.release_name !== 'string') continue
+      const version = asset.release_name.match(/^jdk-(\d+(?:\.\d+)*\+\d+)$/)?.[1]
+      if (version) return version
+    }
+    return undefined
   } finally {
     clearTimeout(timer)
   }
