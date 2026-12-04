@@ -295,7 +295,7 @@ async function runDryRunFlow(page: Page) {
   })
   await page.getByRole('button', { name: '开始执行' }).click()
 
-  await expect(page.getByTestId('task-status-badge')).toContainText(/成功|失败|部分成功|已取消/, {
+  await expect(page.getByTestId('task-status-badge')).toHaveText('成功', {
     timeout: 90_000,
   })
 }
@@ -480,7 +480,6 @@ test('user can run MySQL action flow in dry-run mode', async () => {
   const { app, page } = await launchZhApp()
   await selectMysqlTemplate(page)
   await runDryRunFlow(page)
-  await expect(page.getByTestId('task-status-badge')).toHaveText('成功')
   await test.step('Close the app after MySQL verification', () => app.close())
 })
 
@@ -493,11 +492,11 @@ test('user can run Redis action flow in dry-run mode', async () => {
 })
 
 test('user can run Maven action flow in dry-run mode', async () => {
-  test.skip(!nativePlatform, 'The UI install flow targets macOS and Windows.')
+  test.skip(!nativePlatform, 'The UI install flow requires a supported platform.')
   const { app, page } = await launchZhApp()
   await selectMavenTemplate(page)
   await runDryRunFlow(page)
-  await app.close()
+  await test.step('Close the app after Maven verification', () => app.close())
 })
 
 test.describe('dry-run rollback', () => {

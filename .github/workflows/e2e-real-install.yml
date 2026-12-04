@@ -297,9 +297,8 @@ jobs:
           retention-days: 7
 
   # ============================================================
-  # Job 3：打包应用 E2E 冒烟测试
-  # 先构建 unpacked 应用，再通过打包后的 Electron 二进制验证一条
-  # 代表性的真实安装 + 回滚链路；完整矩阵仍由上面的 real-install 任务负责。
+  # Job 3：通过打包后的 Electron 二进制验证真实安装和回滚。
+  # 模拟安装和桌面界面流程由 Checks 工作流运行。
   # ============================================================
   e2e:
     strategy:
@@ -348,23 +347,8 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
-      - name: Run desktop E2E on Linux
-        if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum npm run test:e2e:dev
-
-      - name: Run desktop E2E on macOS
-        if: runner.os == 'macOS'
-        run: npm run test:e2e:dev
-
       - name: Build unpacked packaged app
         run: npm run pack
-
-      - name: Run desktop E2E against the unpacked app on Windows
-        if: runner.os == 'Windows'
-        env:
-          DEBUG: pw:browser
-          ENVSETUP_PACKAGED_RUN: '1'
-        run: npm run test:e2e:ui
 
       - name: Prepare Linux package baseline for packaged E2E
         if: runner.os == 'Linux'

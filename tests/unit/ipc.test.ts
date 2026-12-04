@@ -901,6 +901,34 @@ describe('registerIpcHandlers', () => {
     expect(result.status).toBe('cancelled')
   })
 
+  it('waits for the background executor before returning a running task as cancelled', async () => {
+    const taskMod = await import('../../src/main/core/task')
+    const taskId = 'task-cancel-running'
+    let releaseExecution!: (task: InstallTask) => void
+    vi.mocked(taskMod.executeTask).mockImplementationOnce(
+      () =>
+        new Promise<InstallTask>((resolve) => {
+          releaseExecution = resolve
+        }),
+    )
+    await handlers.get('task:start')?.({}, taskId)
+
+    const [options] = vi.mocked(taskMod.executeTask).mock.calls[0]
+    const cancelling = handlers.get('task:cancel')?.({}, taskId)
+    const abortRequested = options.abortSignal?.aborted
+    releaseExecution({ ...options.task, status: 'cancelled' })
+
+    await expect(cancelling).resolves.toMatchObject({ id: taskId, status: 'cancelled' })
+    await vi.waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        'task:progress',
+        expect.objectContaining({ taskId, type: 'task_done' }),
+      ),
+    )
+    expect(abortRequested).toBe(true)
+    expect(taskMod.cancelTask).not.toHaveBeenCalled()
+  })
+
   it('retries a plugin in background with mapped execution options', async () => {
     const taskMod = await import('../../src/main/core/task')
 

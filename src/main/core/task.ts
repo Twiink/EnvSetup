@@ -134,12 +134,17 @@ function finalizeTaskStatus(task: InstallTask): TaskStatus {
   return task.status
 }
 
-/** 不可变地应用一次任务修改，并统一刷新更新时间、状态和完成时间。 */
+/** 不可变地应用一次任务修改，并刷新更新时间。 */
 function withTaskUpdate(task: InstallTask, updater: (draft: InstallTask) => void): InstallTask {
   // 使用深拷贝而不是可变更新，调用方持有的旧快照不会被后续事件意外改写。
   const draft = cloneTask(task)
   updater(draft)
   draft.updatedAt = timestamp()
+  return draft
+}
+
+/** 汇总任务级状态。执行中的插件更新保留运行状态，直到执行器收口。 */
+function updateTaskStatus(draft: InstallTask): void {
   draft.status = finalizeTaskStatus(draft)
   if (
     draft.status === 'succeeded' ||
@@ -148,7 +153,6 @@ function withTaskUpdate(task: InstallTask, updater: (draft: InstallTask) => void
   ) {
     draft.finishedAt = draft.finishedAt ?? timestamp()
   }
-  return draft
 }
 
 /** 把安装与验证结果展平为脱敏日志行，保留下载、命令和环境变更证据。 */
@@ -281,28 +285,38 @@ export function applyPluginResult(
   verifyResult: PluginVerifyResult,
 ): InstallTask {
   return withTaskUpdate(task, (draft) => {
-    const plugin = draft.plugins.find((entry) => entry.pluginId === pluginId)
-    if (!plugin) {
-      throw new Error(`Unknown plugin snapshot: ${pluginId}`)
-    }
-
-    // 安装结果可能已生成路径/回滚依据；验证版本只覆盖展示版本，不丢弃这些证据。
-    plugin.lastResult = verifyResult.version
-      ? { ...installResult, version: verifyResult.version }
-      : installResult
-    plugin.verifyResult = verifyResult
-    plugin.context = installResult.context ?? {}
-    plugin.status =
-      verifyResult.status === 'verified_success' ? 'verified_success' : installResult.status
-    plugin.error = verifyResult.error ?? installResult.error
-    plugin.errorCode = verifyResult.error
-      ? 'VERIFY_FAILED'
-      : installResult.error
-        ? 'PLUGIN_EXECUTION_FAILED'
-        : undefined
-    plugin.finishedAt = timestamp()
-    plugin.logs = [...plugin.logs, ...buildPluginLogs(installResult, verifyResult)]
+    recordPluginResult(draft, pluginId, installResult, verifyResult)
+    updateTaskStatus(draft)
   })
+}
+
+function recordPluginResult(
+  draft: InstallTask,
+  pluginId: string,
+  installResult: PluginInstallResult,
+  verifyResult: PluginVerifyResult,
+): void {
+  const plugin = draft.plugins.find((entry) => entry.pluginId === pluginId)
+  if (!plugin) {
+    throw new Error(`Unknown plugin snapshot: ${pluginId}`)
+  }
+
+  // 安装结果可能已生成路径/回滚依据；验证版本只覆盖展示版本，不丢弃这些证据。
+  plugin.lastResult = verifyResult.version
+    ? { ...installResult, version: verifyResult.version }
+    : installResult
+  plugin.verifyResult = verifyResult
+  plugin.context = installResult.context ?? {}
+  plugin.status =
+    verifyResult.status === 'verified_success' ? 'verified_success' : installResult.status
+  plugin.error = verifyResult.error ?? installResult.error
+  plugin.errorCode = verifyResult.error
+    ? 'VERIFY_FAILED'
+    : installResult.error
+      ? 'PLUGIN_EXECUTION_FAILED'
+      : undefined
+  plugin.finishedAt = timestamp()
+  plugin.logs = [...plugin.logs, ...buildPluginLogs(installResult, verifyResult)]
 }
 
 /** 原子性由“每次完整写 JSON”提供；调用方不能用部分字段覆盖任务文件。 */
@@ -373,6 +387,7 @@ export async function pauseTask(options: {
  * - 用户取消会停止后续插件，并把尚未完成的项标记为 USER_CANCELLED；
  * - 单个插件抛错只标记该插件失败，任务继续跑其他独立插件；
  * - 只有 verify 成功后才调用 applyEnvironment，防止把无效路径持久化。
+ * - 插件进度保留任务的运行状态，终态交给完成事件发布。
  */
 export async function executeTask(options: {
   task: InstallTask
@@ -397,6 +412,8 @@ export async function executeTask(options: {
   let nextTask = withTaskUpdate(options.task, (draft) => {
     draft.status = 'running'
     draft.startedAt = draft.startedAt ?? timestamp()
+    draft.finishedAt = undefined
+    draft.resultLevel = undefined
   })
   await persistTask(nextTask, options.tasksDir)
 
@@ -555,7 +572,9 @@ export async function executeTask(options: {
         await options.applyEnvironment?.(installResult, plugin.pluginId)
       }
 
-      nextTask = applyPluginResult(nextTask, plugin.pluginId, installResult, verifyResult)
+      nextTask = withTaskUpdate(nextTask, (draft) => {
+        recordPluginResult(draft, plugin.pluginId, installResult, verifyResult)
+      })
       await appendTaskLog(
         nextTask.id,
         buildPluginLogs(installResult, verifyResult),
@@ -594,7 +613,6 @@ export async function executeTask(options: {
           message: paused ? 'Task paused; download retained' : 'Task cancelled by user',
           output: paused ? 'Task paused; download retained' : 'Task cancelled by user',
           timestamp: timestamp(),
-          taskSnapshot: nextTask,
         })
         await persistTask(nextTask, options.tasksDir)
         break
@@ -641,7 +659,7 @@ export async function executeTask(options: {
 
   nextTask = withTaskUpdate(nextTask, (draft) => {
     // 所有插件收口后再统一回算任务级状态和结果等级。
-    draft.status = finalizeTaskStatus(draft)
+    updateTaskStatus(draft)
     draft.resultLevel =
       draft.status === 'succeeded'
         ? 'success'
@@ -764,6 +782,7 @@ export async function prepareTaskPluginRetry(options: {
     draft.finishedAt = undefined
     draft.resultLevel = undefined
     draft.rollbackSuggestions = undefined
+    updateTaskStatus(draft)
   })
 
   await persistTask(resetTask, options.tasksDir)

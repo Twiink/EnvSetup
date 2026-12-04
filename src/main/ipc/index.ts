@@ -1621,8 +1621,13 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle('task:cancel', async (_event, taskId: string) => {
     logInfo('ipc', 'task:cancel', { taskId })
+    const execution = runningTaskExecutions.get(taskId)
+    if (execution) {
+      // 让执行器处理取消并完成落盘，避免 IPC 先返回终态或与执行器同时写入。
+      runningTaskControllers.get(taskId)?.abort()
+      return execution
+    }
     const paths = await ensureAppPaths()
-    runningTaskControllers.get(taskId)?.abort()
     const task = await getTask(taskId, paths.tasksDir)
     const nextTask = await cancelTask({ task, tasksDir: paths.tasksDir })
     taskCache.set(nextTask.id, nextTask)

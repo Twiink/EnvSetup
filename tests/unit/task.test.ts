@@ -22,6 +22,7 @@ import type {
   InstallTask,
   PluginInstallResult,
   PluginVerifyResult,
+  TaskProgressEvent,
 } from '../../src/main/core/contracts'
 import { checkpointInstall } from '../../src/main/core/installCheckpoint'
 
@@ -427,8 +428,9 @@ describe('executeTask', () => {
     expect(result.status).toBe('failed')
   })
 
-  it('executes a plugin and produces succeeded task', async () => {
+  it('publishes succeeded only after plugin verification and task finalization', async () => {
     const task = makeTask(['test-plugin'])
+    const events: TaskProgressEvent[] = []
     const registry = {
       'test-plugin': {
         install: vi.fn().mockResolvedValue(makeInstallResult()),
@@ -442,15 +444,27 @@ describe('executeTask', () => {
       platform: 'darwin',
       tasksDir,
       dryRun: true,
+      onProgress: (event) => events.push(event),
     })
 
     expect(result.status).toBe('succeeded')
+    const pluginDone = events.find((event) => event.type === 'plugin_done')?.taskSnapshot
+    expect(pluginDone).toMatchObject({
+      status: 'running',
+      plugins: [expect.objectContaining({ status: 'verified_success' })],
+    })
+    expect(pluginDone?.finishedAt).toBeUndefined()
+    expect(events.at(-1)).toMatchObject({
+      type: 'task_done',
+      taskSnapshot: { status: 'succeeded', finishedAt: expect.any(String) },
+    })
     expect(registry['test-plugin'].install).toHaveBeenCalledOnce()
     expect(registry['test-plugin'].verify).toHaveBeenCalledOnce()
   })
 
   it('marks plugin failed when install throws', async () => {
     const task = makeTask(['err-plugin'])
+    const events: TaskProgressEvent[] = []
     const registry = {
       'err-plugin': {
         install: vi.fn().mockRejectedValue(new Error('network timeout')),
@@ -464,11 +478,16 @@ describe('executeTask', () => {
       platform: 'darwin',
       tasksDir,
       dryRun: true,
+      onProgress: (event) => events.push(event),
     })
 
     expect(result.plugins[0].status).toBe('failed')
     expect(result.plugins[0].error).toBe('network timeout')
     expect(result.status).toBe('failed')
+    expect(events.find((event) => event.type === 'command_error')?.taskSnapshot).toMatchObject({
+      status: 'running',
+      plugins: [expect.objectContaining({ status: 'failed' })],
+    })
   })
 
   it('uses structured error code when install throws coded error', async () => {
@@ -573,7 +592,7 @@ describe('executeTask', () => {
         verify: vi.fn(),
       },
     }
-    const progressEvents: string[] = []
+    const events: TaskProgressEvent[] = []
 
     const result = await executeTask({
       task,
@@ -582,15 +601,18 @@ describe('executeTask', () => {
       tasksDir,
       dryRun: true,
       abortSignal: controller.signal,
-      onProgress: (event) => {
-        progressEvents.push(event.type)
-      },
+      onProgress: (event) => events.push(event),
     })
 
     expect(result.status).toBe('cancelled')
     expect(result.plugins[0].errorCode).toBe('USER_CANCELLED')
-    expect(progressEvents).toContain('command_error')
-    expect(progressEvents).toContain('task_done')
+    const commandError = events.find((event) => event.type === 'command_error')
+    expect(commandError?.message).toBe('Task cancelled by user')
+    expect(commandError?.taskSnapshot).toBeUndefined()
+    expect(events.at(-1)).toMatchObject({
+      type: 'task_done',
+      taskSnapshot: { status: 'cancelled' },
+    })
   })
 })
 
