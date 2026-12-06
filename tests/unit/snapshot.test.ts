@@ -7,6 +7,7 @@ import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:f
 import { constants } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Snapshot } from '../../src/main/core/contracts'
 import {
   computeFileHash,
   storeObject,
@@ -287,6 +288,24 @@ describe('Snapshot - Index Creation', () => {
 describe('Snapshot - Metadata Management', () => {
   let testDir: string
 
+  async function writeSnapshotFixture(index: number): Promise<Snapshot> {
+    const snapshot: Snapshot = {
+      id: `fixture-${index}`,
+      taskId: `task-${index}`,
+      createdAt: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
+      type: 'auto',
+      trackedPaths: [],
+      files: {},
+      environment: { variables: {}, path: [] },
+      shellConfigs: {},
+      metadata: { platform: 'win32', diskUsage: 0, fileCount: 0 },
+    }
+    const snapshotsDir = join(testDir, 'snapshots')
+    await mkdir(snapshotsDir, { recursive: true })
+    await writeFile(join(snapshotsDir, `snapshot-${snapshot.id}.json`), JSON.stringify(snapshot))
+    return snapshot
+  }
+
   beforeEach(async () => {
     testDir = await mkdtemp(join(tmpdir(), 'snapshot-meta-test-'))
   })
@@ -343,56 +362,39 @@ describe('Snapshot - Metadata Management', () => {
     expect(meta.snapshots[0].canDelete).toBe(true)
   })
 
-  it(
-    'should enforce max snapshots limit by deleting oldest deletable',
-    { timeout: 10000 },
-    async () => {
-      // 创建 5 个可删除快照
-      const snapshots = []
-      for (let i = 0; i < 5; i++) {
-        const s = await createSnapshot({
-          baseDir: testDir,
-          taskId: `task-${i}`,
-          type: 'auto',
-          trackedPaths: [],
-        })
-        await updateSnapshotMeta(testDir, s)
-        await markSnapshotDeletable(testDir, s.id)
-        snapshots.push(s)
-      }
-
-      // 添加第 6 个，应触发清理
-      const newest = await createSnapshot({
-        baseDir: testDir,
-        taskId: 'task-5',
-        type: 'auto',
-        trackedPaths: [],
-      })
-      await updateSnapshotMeta(testDir, newest)
-
-      const meta = await loadSnapshotMeta(testDir)
-      expect(meta.snapshots.length).toBeLessThanOrEqual(5)
-      // 最新快照应该保留
-      expect(meta.snapshots.some((s) => s.id === newest.id)).toBe(true)
-    },
-  )
-
-  it('should not exceed limit when no deletable snapshots exist', async () => {
-    // 创建 6 个不可删除快照
+  it('should delete the oldest deletable snapshot when the limit is exceeded', async () => {
+    const snapshots: Snapshot[] = []
     for (let i = 0; i < 6; i++) {
-      const s = await createSnapshot({
-        baseDir: testDir,
-        taskId: `task-${i}`,
-        type: 'auto',
-        trackedPaths: [],
-      })
-      await updateSnapshotMeta(testDir, s)
-      // 不标记为可删除
+      const snapshot = await writeSnapshotFixture(i)
+      await updateSnapshotMeta(testDir, snapshot)
+      if (i > 0 && i < 5) {
+        await markSnapshotDeletable(testDir, snapshot.id)
+      }
+      snapshots.push(snapshot)
+    }
+
+    const [protectedSnapshot, evictedSnapshot, ...retainedSnapshots] = snapshots
+    const meta = await loadSnapshotMeta(testDir)
+    expect(meta.snapshots.map((snapshot) => snapshot.id)).toEqual(
+      [protectedSnapshot, ...retainedSnapshots].map((snapshot) => snapshot.id),
+    )
+    await expect(loadSnapshot(testDir, evictedSnapshot.id)).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+  })
+
+  it('should retain all snapshots beyond the limit when none are deletable', async () => {
+    const ids: string[] = []
+    for (let i = 0; i < 6; i++) {
+      const snapshot = await writeSnapshotFixture(i)
+      await updateSnapshotMeta(testDir, snapshot)
+      ids.push(snapshot.id)
     }
 
     const meta = await loadSnapshotMeta(testDir)
-    // 无可删除快照时，不强制删除，允许超过限制
-    expect(meta.snapshots.length).toBe(6)
+    expect(meta.snapshots.map(({ id, canDelete }) => ({ id, canDelete }))).toEqual(
+      ids.map((id) => ({ id, canDelete: false })),
+    )
   })
 
   it('should physically delete unreferenced object files after deleteSnapshot', async () => {
